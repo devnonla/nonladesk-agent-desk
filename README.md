@@ -31,7 +31,10 @@ Not an official Anthropic product. It drives the `claude` CLI you already have i
 ## Install
 
 ```bash
-nonladesk show devnonla/nonladesk-agent-desk
-nonladesk import devnonla/nonladesk-agent-desk --commit <commit from show>
+nonladesk import devnonla/nonladesk-agent-desk
 nonladesk enable agent-desk
 ```
+
+Update later with `nonladesk import agent-desk` (`nonladesk outdated` shows when a new version is out).
+
+Want to read the code first? `nonladesk show devnonla/nonladesk-agent-desk` downloads it without installing and prints the commit; `nonladesk import devnonla/nonladesk-agent-desk --commit <that commit>` then installs exactly what you read.
