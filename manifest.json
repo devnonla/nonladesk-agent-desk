@@ -1,0 +1,8 @@
+{
+  "category": "Dev Tools",
+  "description": "Agent workspace for Claude Code: chat, files, git and terminal per project, local or over SSH",
+  "icon": "Box",
+  "id": "agent-desk",
+  "name": "Agent Desk",
+  "version": "1.2.0"
+}
