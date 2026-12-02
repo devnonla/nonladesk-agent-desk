@@ -1,5 +1,16 @@
 module.exports = async function setup(ctx) {
   const { fs, path } = ctx
+  // Every message to the UI goes through the host as JSON, and the host drops one that holds half of an emoji (a lone UTF-16
+  // surrogate, left when text is cut at a fixed length): the whole session list then never arrives. Repair such strings first.
+  const wellFormed = (v) => {
+    if (typeof v === 'string') return v.isWellFormed() ? v : v.toWellFormed()
+    if (!v || typeof v !== 'object' || Buffer.isBuffer(v)) return v
+    if (Array.isArray(v)) { let out = null; v.forEach((x, i) => { const y = wellFormed(x); if (y !== x) (out || (out = v.slice()))[i] = y }); return out || v }
+    let out = null
+    for (const k of Object.keys(v)) { const x = v[k]; const y = wellFormed(x); if (y !== x) (out || (out = { ...v }))[k] = y }
+    return out || v
+  }
+  { const send = ctx.ipc.send.bind(ctx.ipc); ctx.ipc.send = (ch, data) => send(ch, wellFormed(data)) }
   // Top-level keys of a YAML frontmatter block (skills, agents, commands). Handles block scalars (`description: >-` or `|`
   // with the text on the indented lines below), plain values that wrap onto indented lines, and quotes. Nested maps and
   // lists under a key are skipped. Not a full YAML parser: enough for the fields we show.

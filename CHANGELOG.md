@@ -1,5 +1,9 @@
 # Changelog
 
+## [1.5.1] - 2026-12-02
+
+- Fixed: a chat could show only the message you just sent, with its history and Claude's reply missing. When a long tool output was cut at its size limit in the middle of an emoji, the host dropped the whole session list. Every message to the UI now has such half characters repaired first.
+
 ## [1.5.0] - 2026-12-02
 
 - **Anatomy** has list tabs next to the Flow: **Skills**, **MCP**, **Memory**, **Subagents** and **Tools**, so you no longer open nodes in the Flow to see them. Tab order: Skills, MCP, Memory, Subagents, Tools, System prompt, Flow; Anatomy opens on Skills.
