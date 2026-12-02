@@ -377,7 +377,7 @@ function attachImeFix(term, host) {
   host.addEventListener('focusout', onBlur, true)
   return () => { cur.dispose(); wp.dispose(); host.removeEventListener('beforeinput', onBefore, true); host.removeEventListener('input', onInput, true); host.removeEventListener('keydown', onKey, true); host.removeEventListener('focusout', onBlur, true); ov.remove() }
 }
-function ShellTerm({ ctx, id, cwd, visible, focusTick, onExit }) {
+function ShellTerm({ ctx, id, cwd, visible, open = true, focusTick, onExit }) {
   const box = useRefR(null)
   const api = useRefR({})
   const exitRef = useRefR(onExit)
@@ -413,9 +413,10 @@ function ShellTerm({ ctx, id, cwd, visible, focusTick, onExit }) {
   }, [id])
   useEffectR(() => {
     if (!visible) return
+    if (!open) { if (api.current.term) api.current.term.blur(); return }
     const r = requestAnimationFrame(() => { sync(); if (api.current.term) api.current.term.focus() })
     return () => cancelAnimationFrame(r)
-  }, [visible, focusTick])
+  }, [visible, open, focusTick])
   return <div style={{ position: 'absolute', inset: 0, padding: '4px 0 0 8px', display: visible ? 'block' : 'none' }}><div ref={box} style={{ width: '100%', height: '100%' }} /></div>
 }
 const DOCK_CSS = `
@@ -436,22 +437,33 @@ const DOCK_CSS = `
 .nd-kbd.mono{font:600 13px/1 ui-monospace,Menlo,monospace;padding-top:3px}
 `
 const DockIcon = ({ d, size = 14, sw = 2 }) => <svg viewBox="0 0 24 24" width={size} height={size} fill="none" stroke="currentColor" strokeWidth={sw} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{d}</svg>
+const dockSeen = new Set() // cwds whose dock was already shown once: switching back to that agent shows it without sliding again
 function ShellDock({ ctx, cwd, dock, setDock, height, setHeight }) {
   const { open, tabs, active, tick } = dock
+  const [shown, setShown] = useStateR(open && dockSeen.has(cwd))
+  const [dragging, setDragging] = useStateR(false)
+  useEffectR(() => {
+    if (open) dockSeen.add(cwd)
+    let r2 = 0
+    const r1 = requestAnimationFrame(() => { r2 = requestAnimationFrame(() => setShown(open)) }) // two frames: let the 0 height paint first
+    return () => { cancelAnimationFrame(r1); cancelAnimationFrame(r2) }
+  }, [open])
   const close = (id) => { ctx.ipc.send('sh-close', { id }); setDock((d) => { const left = d.tabs.filter((t) => t.id !== id); return { ...d, tabs: left, open: left.length ? d.open : false, active: d.active === id ? (left.length ? left[left.length - 1].id : null) : d.active } }) }
   const add = () => setDock((d) => { const n = (d.seq || 0) + 1; const id = 'sh-' + Math.random().toString(36).slice(2, 10); return { ...d, open: true, seq: n, tabs: [...d.tabs, { id, title: 'Terminal ' + n }], active: id, tick: (d.tick || 0) + 1 } })
   const startDrag = (e) => {
     e.preventDefault()
     const y0 = e.clientY, h0 = height
     const move = (ev) => setHeight(Math.max(120, Math.min(h0 + (y0 - ev.clientY), (window.innerHeight || 800) - 220)))
-    const up = () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); document.body.style.userSelect = '' }
+    const up = () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); document.body.style.userSelect = ''; setDragging(false) }
+    setDragging(true)
     document.body.style.userSelect = 'none'
     window.addEventListener('mousemove', move); window.addEventListener('mouseup', up)
   }
   return (
-    <div style={{ flexShrink: 0, height: open ? height : 0, display: open ? 'flex' : 'none', flexDirection: 'column', background: TERM_THEMES.dark.background, position: 'relative' }}>
+    <div style={{ flexShrink: 0, height: shown ? height : 0, overflow: 'hidden', background: TERM_THEMES.dark.background, position: 'relative', transition: dragging ? 'none' : 'height .32s cubic-bezier(.22,1,.36,1)' }}>
       <style>{DOCK_CSS}</style>
-      <div onMouseDown={startDrag} style={{ position: 'absolute', left: 0, right: 0, top: -3, height: 6, cursor: 'row-resize', zIndex: 5 }} />
+      {shown ? <div onMouseDown={startDrag} style={{ position: 'absolute', left: 0, right: 0, top: 0, height: 5, cursor: 'row-resize', zIndex: 5 }} /> : null}
+      <div style={{ height, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
       <div className="nd-dock-bar">
         {tabs.map((t) => (
           <div key={t.id} className={'nd-tab' + (t.id === active ? ' on' : '')} onClick={() => setDock((d) => ({ ...d, active: t.id, tick: (d.tick || 0) + 1 }))}
@@ -467,7 +479,8 @@ function ShellDock({ ctx, cwd, dock, setDock, height, setHeight }) {
         <button type="button" className="nd-btn" onClick={() => setDock((d) => ({ ...d, open: false }))} title="Hide panel"><DockIcon size={15} d={<path d="m6 9 6 6 6-6" />} /></button>
       </div>
       <div style={{ position: 'relative', flex: 1, minHeight: 0, overflow: 'hidden', paddingTop: 4 }}>
-        {tabs.map((t) => <ShellTerm key={t.id} ctx={ctx} id={t.id} cwd={cwd} visible={open && t.id === active} focusTick={tick} onExit={() => close(t.id)} />)}
+        {tabs.map((t) => <ShellTerm key={t.id} ctx={ctx} id={t.id} cwd={cwd} visible={t.id === active} open={open} focusTick={tick} onExit={() => close(t.id)} />)}
+      </div>
       </div>
     </div>
   )
@@ -700,7 +713,7 @@ function Composer({ draftKey, commands, busy, disabled, placeholder, toolbar, at
                   <button type="button" title="Add to queue (Enter): sent when this turn ends" disabled={!canSend} onClick={() => submit(false)} style={{ ...circle, background: 'transparent', color: canSend ? 'var(--foreground)' : 'var(--muted-foreground)', opacity: canSend ? 1 : 0.5, cursor: canSend ? 'pointer' : 'default' }}>
                     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M20 6v6a2 2 0 0 1-2 2H5M9 10l-4 4 4 4" /></svg>
                   </button>
-                  <button type="button" title="Send now (⌘Enter): Claude reads it right away, without waiting for this turn to end" disabled={!canSend} onClick={() => submit(true)} style={{ ...circle, background: canSend ? 'var(--foreground)' : 'var(--muted)', color: canSend ? 'var(--background)' : 'var(--muted-foreground)', cursor: canSend ? 'pointer' : 'default' }}>
+                  <button type="button" title="Send now (⌘Enter): Claude reads it as soon as its current step ends (a running command is not stopped: use Stop for that)" disabled={!canSend} onClick={() => submit(true)} style={{ ...circle, background: canSend ? 'var(--foreground)' : 'var(--muted)', color: canSend ? 'var(--background)' : 'var(--muted-foreground)', cursor: canSend ? 'pointer' : 'default' }}>
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"><path d="M12 19V5M5.5 11.5 12 5l6.5 6.5" /></svg>
                   </button>
                 </>
@@ -1387,7 +1400,9 @@ function CCTool({ msg, generating }) {
           <span style={{ width: 18, flexShrink: 0, textAlign: 'right' }}>⎿</span>
           <div style={{ minWidth: 0, flex: 1, maxHeight: 420, overflowY: 'auto', fontFamily: MONO, fontSize: 12.5 }}>
             {name === 'Read' && /\.(png|jpe?g|gif|webp)$/i.test(inp.file_path || '') ? <div style={{ padding: '2px 0 6px' }}><ChatImage src={inp.file_path} /></div>
-              : lines.length ? lines.map((l, i) => <div key={i} style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{l || ' '}</div>) : <div>(no output)</div>}
+              : lines.length ? lines.map((l, i) => <div key={i} style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{l || ' '}</div>)
+              : running ? <div style={{ fontFamily: 'inherit' }}>Still running. Claude Code hands over the output only when the command ends; "What's running?" under the chat shows what it is doing now.</div>
+              : <div>(no output)</div>}
           </div>
         </div>
       ) : null}
@@ -1433,9 +1448,21 @@ const STATUS_CSS = '@keyframes ca-breath{0%,100%{transform:scale(.55);opacity:.5
   + '@keyframes ca-orbit{0%,100%{opacity:1}50%{opacity:.25}}'
   + '.ca-orbit i{width:5px;height:5px;border-radius:50%;background:#d97757;display:block;animation:ca-orbit 1s linear infinite}'
   + '.ca-orbit i:nth-child(1){animation-delay:0s}.ca-orbit i:nth-child(2){animation-delay:.25s}.ca-orbit i:nth-child(4){animation-delay:.5s}.ca-orbit i:nth-child(3){animation-delay:.75s}'
-function StatusLine({ cwd, chat, phase }) {
+function StatusLine({ ctx, cwd, chat, phase }) {
   const [, tick] = useStateR(0)
+  const [showProcs, setShowProcs] = useStateR(false)
+  const [procs, setProcs] = useStateR(null)
   useEffectR(() => { if (!busyStart[cwd]) busyStart[cwd] = Date.now(); const t = setInterval(() => tick((x) => x + 1), 1000); return () => { clearInterval(t) } }, [cwd])
+  useEffectR(() => { setShowProcs(false); setProcs(null) }, [cwd])
+  // "What's running?": the claude process's children, refreshed every 3s while open
+  useEffectR(() => {
+    if (!showProcs || !ctx) return
+    const off = ctx.ipc.on('proc-tree', (d) => { if (d.cwd === cwd) setProcs(d) })
+    const ask = () => ctx.ipc.send('proc-tree', { cwd })
+    ask()
+    const t = setInterval(ask, 3000)
+    return () => { clearInterval(t); off && off() }
+  }, [showProcs, cwd])
   const pending = [...chat].reverse().find((m) => m.kind === 'tool' && m.result === null)
   let text = 'Thinking'
   if (pending) {
@@ -1454,17 +1481,38 @@ function StatusLine({ cwd, chat, phase }) {
     const t = pending && Date.parse(pending.ts)
     at = stepStart[cwd] = { key, t: t && t <= Date.now() ? t : Date.now() }
   }
-  const time = fmtSecs(Math.max(0, Math.round((Date.now() - at.t) / 1000)))
+  const secs = Math.max(0, Math.round((Date.now() - at.t) / 1000))
+  const time = fmtSecs(secs)
+  // a command past a minute and a half is usually a git hook, a build or tests, or something waiting for input that never comes
+  const slow = pending && pending.name === 'Bash' && secs >= 90
   const dots = pending
     ? <span className="ca-orbit" style={{ display: 'grid', gridTemplateColumns: '5px 5px', gap: 4, flexShrink: 0 }}><i /><i /><i /><i /></span>
     : <span className="ca-think" style={{ display: 'flex', alignItems: 'center', gap: 3, flexShrink: 0 }}><i /><i /><i /></span>
+  const link = { marginLeft: 12, color: slow ? '#b45309' : 'var(--muted-foreground)', textDecoration: 'underline', textUnderlineOffset: 3, cursor: 'pointer', fontSize: 13 }
   return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0, fontSize: 14, color: 'var(--muted-foreground)', lineHeight: 1.5, padding: '2px 0 2px 2px', whiteSpace: 'nowrap' }}>
-      <style>{STATUS_CSS}</style>
-      <span style={{ width: 16, display: 'flex', justifyContent: 'center', flexShrink: 0 }}>{dots}</span>
-      {pending
-        ? <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{text}<span style={{ marginLeft: 10, fontVariantNumeric: 'tabular-nums' }}>{time}</span></span>
-        : <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}><span style={{ fontVariantNumeric: 'tabular-nums' }}>{time}</span><span style={{ margin: '0 8px' }}>·</span>{text}</span>}
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0, fontSize: 14, color: 'var(--muted-foreground)', lineHeight: 1.5, padding: '2px 0 2px 2px', whiteSpace: 'nowrap' }}>
+        <style>{STATUS_CSS}</style>
+        <span style={{ width: 16, display: 'flex', justifyContent: 'center', flexShrink: 0 }}>{dots}</span>
+        {pending
+          ? <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{text}<span style={{ marginLeft: 10, fontVariantNumeric: 'tabular-nums', color: slow ? '#b45309' : undefined }}>{time}</span>
+            {ctx ? <span onClick={() => setShowProcs(!showProcs)} style={link}>{showProcs ? 'Hide' : slow ? 'Taking long · what\'s running?' : 'What\'s running?'}</span> : null}</span>
+          : <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}><span style={{ fontVariantNumeric: 'tabular-nums' }}>{time}</span><span style={{ margin: '0 8px' }}>·</span>{text}</span>}
+      </div>
+      {pending && showProcs ? (
+        <div style={{ marginLeft: 30, padding: '8px 10px', borderRadius: 10, background: '#16161e', border: '1px solid #2a2b36', fontFamily: MONO, fontSize: 11.5, lineHeight: 1.55, color: '#a9b1d6', maxHeight: 240, overflow: 'auto' }}>
+          {!procs ? <div style={{ color: '#565f89' }}>Looking…</div>
+            : procs.error ? <div style={{ color: '#f7768e' }}>{procs.error}</div>
+            : !procs.procs.length ? <div style={{ color: '#565f89' }}>Claude has no child process right now (it is waiting on the model or a tool that runs inside it).</div>
+            : procs.procs.map((p) => (
+              <div key={p.pid} title={p.cmd} style={{ display: 'flex', gap: 10, whiteSpace: 'nowrap' }}>
+                <span style={{ color: '#565f89', width: 64, flexShrink: 0, textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>{p.etime}</span>
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', paddingLeft: p.depth * 14 }}>{p.depth ? <span style={{ color: '#565f89' }}>└ </span> : null}{p.cmd}</span>
+              </div>
+            ))}
+          <div style={{ marginTop: 6, color: '#565f89', fontFamily: 'inherit', whiteSpace: 'normal' }}>Live from ps, every 3s. Stop ends the whole turn; a message you send now is read only after this step.</div>
+        </div>
+      ) : null}
     </div>
   )
 }
@@ -2060,9 +2108,10 @@ function Inner({ ctx }) {
   const onChatScroll = () => {
     const el = scrollRef.current
     if (!el) return
-    const near = el.scrollHeight - el.scrollTop - el.clientHeight < 80
-    stickRef.current = near
-    setShowJump((v) => (v === !near ? v : !near))
+    const gap = el.scrollHeight - el.scrollTop - el.clientHeight
+    stickRef.current = gap < 80
+    const far = gap > Math.max(400, el.clientHeight) // only offer the jump once the reader is about a screen up
+    setShowJump((v) => (v === far ? v : far))
   }
   const jumpBottom = () => { stickRef.current = true; setShowJump(false); const el = scrollRef.current; if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' }) }
   useEffect(() => {
@@ -2070,6 +2119,13 @@ function Inner({ ctx }) {
     if (el && stickRef.current) el.scrollTop = el.scrollHeight
   }, [chat, busy])
   useEffect(() => { stickRef.current = true; setShowJump(false) }, [cur && cur.cwd]) // opening an agent starts at the bottom
+  useEffect(() => {
+    const el = scrollRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(() => { if (stickRef.current) el.scrollTop = el.scrollHeight })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [cur && cur.cwd, viewMode])
 
   // after a reload: reopen the agent that was open (its Chat/Terminal mode is restored from viewModes)
   useEffect(() => {
@@ -2793,23 +2849,36 @@ function Inner({ ctx }) {
                 ) : null}
                 <ChatList chat={chat} limit={chatLimit} onMore={showMoreChat} />
                 {taskList.length && (taskList.some((t) => t.status !== 'completed') || (busy && taskTouchedNow)) ? <TaskCard tasks={taskList} /> : null}
-                {busy ? <StatusLine cwd={cur.cwd} chat={chat} phase={phases[cur.cwd]} /> : null}
+                {busy ? <StatusLine ctx={ctx} cwd={cur.cwd} chat={chat} phase={phases[cur.cwd]} /> : null}
                 <div ref={endRef} />
               </div>
             </div>
-            {showJump ? <button type="button" onClick={jumpBottom} style={{ position: 'absolute', left: '50%', bottom: 12, transform: 'translateX(-50%)', display: 'flex', alignItems: 'center', gap: 6, padding: '6px 12px', borderRadius: 999, border: '1px solid var(--border)', background: 'var(--background)', color: 'var(--foreground)', fontSize: 12, cursor: 'pointer', boxShadow: '0 2px 8px rgba(0,0,0,.12)', fontFamily: 'inherit' }}>↓ {busy ? 'New message, scroll down' : 'Scroll to bottom'}</button> : null}
+            {showJump ? <button type="button" onClick={jumpBottom} aria-label="Scroll to bottom" title="Scroll to bottom" style={{ position: 'absolute', left: '50%', bottom: 12, transform: 'translateX(-50%)', display: 'flex', alignItems: 'center', justifyContent: 'center', width: 32, height: 32, padding: 0, borderRadius: 999, border: '1px solid var(--border)', background: 'var(--background)', color: 'var(--foreground)', cursor: 'pointer', boxShadow: '0 2px 8px rgba(0,0,0,.12)' }}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 5v14M19 12l-7 7-7-7" /></svg></button> : null}
             </div>
 
-            <div style={{ flexShrink: 0, padding: '8px 24px 12px' }}>
+            <div style={{ flexShrink: 0, padding: '8px 24px 12px', position: 'relative' }}>
+              {(() => {
+                const d = docks[cur.cwd], on = !!(d && d.open)
+                return (
+                  <div style={{ position: 'absolute', left: 24, right: 24, bottom: 0, pointerEvents: 'none' }}><div style={{ maxWidth: 764, margin: '0 auto' }}>{/* same frame as the input box, so the tab lines up with its left edge */}
+                  <button type="button" className={'ad-term-tab' + (on ? ' on' : '')} onClick={toggleDock} aria-label={on ? 'Hide terminal' : 'Show terminal'} title={(on ? 'Hide terminal' : 'Show terminal') + ' · Ctrl+`'}>
+                    <style>{'.ad-term-tab{position:relative;z-index:2;pointer-events:auto;display:flex;align-items:center;gap:5px;height:21px;padding:0 8px 0 7px;border:1px solid var(--border);border-bottom:none;border-radius:7px 7px 0 0;background:var(--muted);color:var(--muted-foreground);font:500 11px/1 system-ui,-apple-system,sans-serif;cursor:pointer;transition:color .15s,background .15s}.ad-term-tab:hover{color:var(--foreground)}.ad-term-tab.on{background:#1b1b1b;border-color:#2b2b2b;color:#a9a9b8}.ad-term-tab.on:hover{color:#e0def4}'}</style>
+                    <DockIcon size={12} sw={2} d={<><rect x="3" y="4" width="18" height="16" rx="3" /><path d="m7.5 10 2.5 2-2.5 2" /><path d="M12.5 15h4" /></>} />
+                    <span>Terminal</span>
+                    <DockIcon size={11} sw={2.4} d={on ? <path d="m6 9 6 6 6-6" /> : <path d="m6 15 6-6 6 6" />} />
+                  </button>
+                  </div></div>
+                )
+              })()}
               <div style={{ maxWidth: 764, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 8 }}>
                 {(queues[cur.cwd] || []).length ? (
                   <div style={{ margin: '0 16px', display: 'flex', flexDirection: 'column', gap: 4 }}>
-                    <div style={{ fontSize: 11, color: 'var(--muted-foreground)' }}>Queue · sent one by one when Claude finishes this turn · Send now hands it over right away</div>
+                    <div style={{ fontSize: 11, color: 'var(--muted-foreground)' }}>Queue · sent one by one when Claude finishes this turn · Send now: Claude reads it after its current step (a running command keeps running; Stop ends it)</div>
                     {queues[cur.cwd].map((q, i) => (
                       <div key={i} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '4px 10px', borderRadius: 8, background: 'var(--muted)', fontSize: 12.5 }}>
                         <span style={{ color: 'var(--muted-foreground)' }}>{i + 1}.</span>
                         <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{q.text}{q.imgs && q.imgs.length ? ' · ' + q.imgs.length + ' images' : ''}</span>
-                        <button type="button" onClick={() => sendQueuedNow(cur.cwd, i)} title="Send now: Claude reads it right away, without waiting for this turn to end" style={{ border: 'none', borderRadius: 6, padding: '2px 8px', background: 'var(--foreground)', color: 'var(--background)', fontSize: 11.5, fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit', flexShrink: 0 }}>Send now</button>
+                        <button type="button" onClick={() => sendQueuedNow(cur.cwd, i)} title="Send now: Claude reads it after its current step, without waiting for the whole turn (a running command is not stopped)" style={{ border: 'none', borderRadius: 6, padding: '2px 8px', background: 'var(--foreground)', color: 'var(--background)', fontSize: 11.5, fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit', flexShrink: 0 }}>Send now</button>
                         <span onClick={() => setQueues((m) => ({ ...m, [cur.cwd]: (m[cur.cwd] || []).filter((_, k) => k !== i) }))} style={{ cursor: 'pointer', color: 'var(--muted-foreground)', padding: '0 4px' }} title="Remove from queue">✕</span>
                       </div>
                     ))}

@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.4.2] - 2026-12-02
+
+- **What's running?** next to "Running a command 4m 20s": the live process tree under Claude (local, or on the SSH host), refreshed every 3s. A command that seems stuck shows what it waits on (a git hook running `tsc`, a build, a prompt). Past 90s the timer turns amber and the link says it is taking long.
+- A running tool card no longer says "(no output)": it says the command is still running (Claude Code hands over a command's output only when it ends).
+- Fixed: the chat could spin forever after a message that never reached Claude (SSH host unreachable, folder gone, any error while sending). It now stops and shows the error.
+- Fixed: a message could wait forever, with nothing on screen, behind an old `claude` process that did not exit. Agent Desk now waits 8s, stops it, and reports it if it still hangs.
+- Fixed: a turn could stay "working" after `claude` had exited when a process it started kept its output pipe open.
+- Send now says what it does: Claude reads the message after its current step; a running command keeps running (Stop ends it).
+- Vietnamese text in the live status no longer breaks when a stream chunk splits a character.
+- Fixed (SSH agents): every reload or quit left the backend's ssh calls running as orphans. Each kept a channel on the shared connection to the host, and sshd allows only a few (MaxSessions, 10 by default): after a few reloads every new ssh call was refused or hung, and chat, files and git all froze. Agent Desk now kills its short ssh calls when its backend stops, kills ones that ignore SIGTERM, and runs at most 4 short ssh calls per host at once.
+- A Claude probe (slash commands, Anatomy) that fails on a slow host is not retried for a minute, instead of starting another 30s ssh on every call.
+- **Terminal** tab on the left under the message box: shows or hides the terminal panel (same as Ctrl+`). It sits on the panel's top edge and takes no room. The panel now slides up and down smoothly, and the chat stays on the latest message while it resizes.
+- The scroll-to-bottom button is a small arrow icon and only shows once you are about a screen above the latest message.
+
 ## [1.4.1] - 2026-12-02
 
 - Git changes shows how each repo stands against its remote: **↑N** commits not pushed, **↓N** commits on the remote not pulled, **local** for a branch with no upstream, **gone** when the upstream branch was deleted. The card border takes the badge's colour. Opening the tab and Rescan run `git fetch` first (never prompts; a repo that needs a password just stays unfetched).

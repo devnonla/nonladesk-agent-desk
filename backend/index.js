@@ -47,14 +47,36 @@ module.exports = async function setup(ctx) {
   }
   const sshCmd = (dest, script, tty, master) => [...sshArgs(dest, tty, master), 'sh -c ' + q(script)]
   const sshSpawn = (dest, script, opts, master) => ctx.childProcess.spawn('ssh', sshCmd(dest, script, false, master), { cwd: ctx.homePath, env: claudeEnv(), stdio: ['pipe', 'pipe', 'pipe'], ...(opts || {}) })
+  // Short-lived children (ssh calls, the init probe) are tracked: the cleanup kills them, so a reload or quit never leaves ssh clients
+  // behind. An orphaned ssh client keeps its channel on the shared connection, and sshd allows only a few per connection (MaxSessions,
+  // 10 by default): a handful of leftovers and every later ssh call is refused or hangs, which froze the app.
+  const kids = new Set()
+  const own = (p) => { kids.add(p); p.on('exit', () => kids.delete(p)); return p }
+  const killHard = (p) => {
+    try { p.kill('SIGTERM') } catch (e) {}
+    ctx.setTimeout(() => { try { if (p.exitCode === null && p.signalCode === null) p.kill('SIGKILL') } catch (e) {} }, 2000)
+  }
+  // at most a few short ssh calls per host at once (polls, git, files, probes): with the chat run and the terminals they stay under MaxSessions
+  const SSH_MAX = 4
+  const sshSlots = {} // dest -> { n, wait: [] }
+  const sshSlot = (dest) => new Promise((resolve) => {
+    const s = sshSlots[dest] || (sshSlots[dest] = { n: 0, wait: [] })
+    const release = () => { s.n--; const next = s.wait.shift(); if (next) next() }
+    const take = () => { s.n++; resolve(release) }
+    if (s.n < SSH_MAX) take(); else s.wait.push(take)
+  })
   // run a script on the host: { code, out: Buffer, err }. code 255 = ssh itself failed (host down, auth…)
-  const sshExec = (dest, script, { input, timeout = 30000 } = {}) => new Promise((resolve) => {
+  const sshExec = async (dest, script, opts) => {
+    const release = await sshSlot(dest)
+    try { return await sshExec1(dest, script, opts) } finally { release() }
+  }
+  const sshExec1 = (dest, script, { input, timeout = 30000 } = {}) => new Promise((resolve) => {
     let p
-    try { p = sshSpawn(dest, script, null, true) } catch (e) { return resolve({ code: 255, out: Buffer.alloc(0), err: e.message }) }
+    try { p = own(sshSpawn(dest, script, null, true)) } catch (e) { return resolve({ code: 255, out: Buffer.alloc(0), err: e.message }) }
     const out = [], err = []
     let fin = false, exitCode, outEnded = false
     const end = (code) => { if (fin) return; fin = true; clearTimeout(t); resolve({ code, out: Buffer.concat(out), err: Buffer.concat(err).toString().trim() }) }
-    const t = setTimeout(() => { try { p.kill() } catch (e) {} ; end(255) }, timeout)
+    const t = setTimeout(() => { killHard(p); end(255) }, timeout)
     // done = exited + stdout drained (not 'close': a master that ssh forks off may keep stderr open)
     const maybe = () => { if (exitCode !== undefined && outEnded) ctx.setTimeout(() => end(exitCode), 0) }
     p.stdout.on('data', (d) => out.push(d))
@@ -450,6 +472,7 @@ module.exports = async function setup(ctx) {
     // Live phase from the event stream → frontend spins the matching node in the flow
     const phase = (ph, detail) => ctx.ipc.send('phase', { cwd, phase: ph, detail: detail || '' })
     let obuf = '', lastPhase = 'claude'
+    p.stdout.setEncoding('utf8') // a chunk may end in the middle of a UTF-8 character (Vietnamese text): the decoder keeps it for the next one
     p.stdout.on('data', (chunk) => {
       obuf += chunk.toString()
       let i
@@ -517,11 +540,26 @@ module.exports = async function setup(ctx) {
       flushQueue(id)
     }
     p.on('error', (e) => finish(e.message))
-    p.on('close', (code) => {
+    const onEnd = (code) => {
+      if (L.ended) return
       const e = code === 0 || L.closed ? null : (loginErr(r, err + ' ' + resultErr) || err.trim().slice(-400) || resultErr || 'exit ' + code)
       finish(e)
-    })
+    }
+    p.on('close', onEnd)
+    // 'close' waits for every stdio pipe: a process that claude started and that kept its stdout (a stray background job) would hold
+    // it open forever after claude itself exited, and the chat would spin with no end. The exit is enough after a short grace period.
+    p.on('exit', (code) => ctx.setTimeout(() => onEnd(code), 3000))
     return L
+  }
+  // wait for a closing process to exit; one that does not is stopped (Esc, then TERM / KILL). Never wait forever: a message sent
+  // while the old process hangs would otherwise go nowhere, with nothing on screen.
+  const waitExit = async (id, L) => {
+    const within = (ms) => Promise.race([L.exited.then(() => true), new Promise((res) => ctx.setTimeout(() => res(false), ms))])
+    if (await within(8000)) return
+    ctx.log('claude for ' + id + ' did not exit after its input closed: stopping it')
+    hardStop(id, L.cwd)
+    if (await within(8000)) return
+    throw new Error('The previous Claude process for this agent does not exit. Try again in a moment, or restart Agent Desk.')
   }
   // Send a message: written to the session's live process (started first if there is none). While a turn is running it is taken in mid-turn.
   const run = async (o) => {
@@ -530,9 +568,9 @@ module.exports = async function setup(ctx) {
     let L = live[id]
     if (L && !L.closed && L.sig !== sig) {
       // effort / team / tool switches are start flags: restart an idle process to apply them, keep a working one as it is
-      if (!busy.has(id) && !L.tasks.length) { await closeLive(id); L = null; o = { ...o, create: false } }
+      if (!busy.has(id) && !L.tasks.length) { closeLive(id); await waitExit(id, L); L = null; o = { ...o, create: false } }
     }
-    if (L && L.closed) { await L.exited; L = null; o = { ...o, create: false } }
+    if (L && L.closed) { await waitExit(id, L); L = null; o = { ...o, create: false } }
     if (L) {
       // model and permission mode can change on a running process
       if (MODES.includes(o.mode) && o.mode !== L.mode && !(remoteOf(L.cwd) && o.mode === 'bypassPermissions')) { ctl(L, { subtype: 'set_permission_mode', mode: o.mode }); L.mode = o.mode }
@@ -574,6 +612,53 @@ module.exports = async function setup(ctx) {
     stopped.add(id)
     ctl(L, { subtype: 'interrupt' })
     ctx.setTimeout(() => { if (busy.has(id) && live[id] === L) hardStop(id, cwd) }, 5000)
+  })
+  // What the agent's claude process is running right now: its child processes as a tree (a command that seems stuck is often a git
+  // hook, a build or a prompt waiting for input; this shows which). Local: ps here. SSH: one ssh call finds the process on the host.
+  const PS_LINE = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/
+  const procTree = (psOut, rootPid) => {
+    const kids = {}, info = {}
+    for (const line of String(psOut).split('\n')) {
+      const m = PS_LINE.exec(line)
+      if (!m) continue
+      info[m[1]] = { pid: Number(m[1]), etime: m[3], cmd: m[4] }
+      ;(kids[m[2]] = kids[m[2]] || []).push(m[1])
+    }
+    const out = []
+    const walk = (pid, depth) => {
+      for (const k of kids[pid] || []) {
+        if (out.length >= 60) return
+        const it = info[k]
+        // Claude Code's Bash tool wraps each command in `bash -c source <shell snapshot> … eval <command>`: show it short
+        const cmd = /\.claude\/shell-snapshots\//.test(it.cmd) ? 'bash (Claude Code runs the command in this shell)' : it.cmd.slice(0, 400)
+        out.push({ pid: it.pid, etime: it.etime, depth, cmd })
+        walk(k, depth + 1)
+      }
+    }
+    walk(String(rootPid), 0)
+    return out
+  }
+  ctx.ipc.on('proc-tree', async ({ cwd }) => {
+    const reply = (o) => ctx.ipc.send('proc-tree', { cwd, ...o })
+    try {
+      const id = await sessionOf(cwd)
+      const pr = id && runProc[id]
+      if (!pr) return reply({ procs: [], error: 'No Claude process is running for this agent' })
+      const r = remoteOf(cwd)
+      if (r) {
+        const res = await sshExec(r.dest, 'P=$(pgrep -f ' + q('[-]-(resume|session-id) ' + id) + ' | head -n 1); [ -n "$P" ] || { echo NONE; exit 0; }; echo "$P"; ps -eo pid=,ppid=,etime=,args=', { timeout: 20000 })
+        if (res.code !== 0) return reply({ procs: [], error: sshFail(res, r.dest) })
+        const s = res.out.toString()
+        const nl = s.indexOf('\n')
+        const head = (nl < 0 ? s : s.slice(0, nl)).trim()
+        if (head === 'NONE') return reply({ procs: [], error: 'Claude is not running on ' + r.dest })
+        return reply({ procs: procTree(s.slice(nl + 1), head) })
+      }
+      ctx.childProcess.execFile('ps', ['-axo', 'pid=,ppid=,etime=,command='], { timeout: 10000, maxBuffer: 8 * 1024 * 1024 }, (err, out) => {
+        if (err) return reply({ procs: [], error: 'ps failed: ' + err.message })
+        reply({ procs: procTree(out, pr.pid) })
+      })
+    } catch (e) { reply({ procs: [], error: String(e && e.message || e) }) }
   })
   // Stop one background task (a background command or agent) without touching the conversation
   // Output of a background task that has ended: the tail of its output file (on the host for an SSH agent)
@@ -929,6 +1014,11 @@ module.exports = async function setup(ctx) {
   const queued = {} // session id -> message sent while Claude was still busy: runs when the current one ends
   const chatSend = async ({ cwd, text, name, mode, model, effort, images }, fromQueue) => {
     if (!text || !cwd) return
+    // the UI shows the agent as working from the moment it sends: a message that never reaches Claude must end that, or it spins forever
+    const fail = (msg) => ctx.ipc.send('send-done', { cwd, error: msg })
+    try { await chatSend1({ cwd, text, name, mode, model, effort, images }, fromQueue, fail) } catch (e) { fail('Could not send to Claude: ' + (e && e.message || e)) }
+  }
+  const chatSend1 = async ({ cwd, text, name, mode, model, effort, images }, fromQueue, fail) => {
     const r = remoteOf(cwd)
     let rstate = null
     if (r) {
@@ -936,13 +1026,13 @@ module.exports = async function setup(ctx) {
       const store0 = await getPeople()
       const sid = store0[cwd] && store0[cwd].sessionId
       const res = await sshExec(r.dest, '[ -d ' + q(r.path) + ' ] && echo D; ' + (sid ? '[ -f ' + rSessFile(r.path, sid) + ' ] && echo F; ' : '') + '[ "$(id -u)" = 0 ] && [ -z "$IS_SANDBOX" ] && echo R; true', { timeout: 25000 })
-      if (res.code !== 0) return ctx.ipc.send('error', sshFail(res, r.dest))
+      if (res.code !== 0) return fail(sshFail(res, r.dest))
       rstate = res.out.toString()
-      if (!/D/.test(rstate)) return ctx.ipc.send('error', 'The folder of this agent no longer exists on ' + r.dest)
+      if (!/D/.test(rstate)) return fail('The folder of this agent no longer exists on ' + r.dest)
     }
     const files = fromQueue ? [] : r ? await saveImagesRemote(r.dest, images) : saveImages(images)
     if (files.length) text = text + '\n\n' + files.map((f) => '@' + f).join(' ')
-    if (!r && !fs.existsSync(cwd)) return ctx.ipc.send('error', 'The folder of this agent no longer exists')
+    if (!r && !fs.existsSync(cwd)) return fail('The folder of this agent no longer exists')
     const store = await getPeople()
     let b = store[cwd]
     let create = false
@@ -1040,12 +1130,12 @@ module.exports = async function setup(ctx) {
   const claudeInitRaw = (cwd) => new Promise((resolve) => {
     const bin = fs.existsSync(path.join(ctx.homePath, '.local', 'bin', 'claude')) ? path.join(ctx.homePath, '.local', 'bin', 'claude') : 'claude'
     let done = false, buf = ''
-    const finish = (v) => { if (done) return; done = true; try { p.kill() } catch (e) {} ; resolve(v) }
+    const finish = (v) => { if (done) return; done = true; killHard(p); resolve(v) }
     const iargs = ['-p', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--model', 'haiku', '--max-turns', '1', '--', '.']
     const r = remoteOf(cwd)
-    const p = r
+    const p = own(r
       ? sshSpawn(r.dest, RTOKEN + 'cd ' + q(r.path) + ' || exit 3; ' + RCLAUDE_RUN + iargs.join(' ') + ' </dev/null')
-      : ctx.childProcess.spawn(bin, iargs, { cwd, env: claudeEnv() })
+      : ctx.childProcess.spawn(bin, iargs, { cwd, env: claudeEnv() }))
     if (r) pushToken(p)
     p.stdout.on('data', (chunk) => {
       buf += chunk.toString()
@@ -1066,16 +1156,19 @@ module.exports = async function setup(ctx) {
   const initRuns = {} // cwd -> the init run in progress (several callers share one)
   const claudeInit = async (cwd, force) => {
     const c = initCache[cwd]
-    if (!force && c && Date.now() - c.at < 10 * 60 * 1000) return c.init
+    if (!force && c && c.init && Date.now() - c.at < 10 * 60 * 1000) return c.init
+    // a probe that failed (host slow or unreachable) is not retried for a minute: every list / anatomy call would start one more ssh
+    if (!force && c && c.failedAt && Date.now() - c.failedAt < 60 * 1000) return c.init || null
     if (!initRuns[cwd]) initRuns[cwd] = claudeInitRaw(cwd).finally(() => { delete initRuns[cwd] })
     const init = await initRuns[cwd]
-    if (init) initCache[cwd] = { ...(initCache[cwd] || {}), at: Date.now(), init }
+    if (init) initCache[cwd] = { ...(initCache[cwd] || {}), at: Date.now(), init, failedAt: 0 }
+    else initCache[cwd] = { ...(initCache[cwd] || {}), failedAt: Date.now() }
     return init || (c && c.init) || null
   }
   ctx.ipc.on('list-commands', async ({ cwd }) => {
     if (!cwd) return
     const c = initCache[cwd]
-    if (c) ctx.ipc.send('commands', { cwd, list: c.list || [] })
+    if (c && c.list) ctx.ipc.send('commands', { cwd, list: c.list })
     const init = await claudeInit(cwd)
     let list = init && init.slash_commands ? init.slash_commands : remoteOf(cwd) ? [] : scanCommands(cwd)
     list = [...new Set(list.filter((n) => n && !n.startsWith('_')))].sort((x, y) => x.localeCompare(y))
@@ -1765,5 +1858,5 @@ module.exports = async function setup(ctx) {
   }
   adoptOrphans().catch((e) => ctx.log('adopt failed', e.message))
   ctx.log('Agent Desk backend ready:', dir)
-  return () => { if (setupProc) { try { setupProc.kill() } catch (e) {} } ; for (const k of Object.keys(terms)) { try { terms[k].p.kill() } catch (e) {} } ; for (const k of Object.keys(shells)) { try { shells[k].p.kill() } catch (e) {} } ; ctx.log('cleanup') }
+  return () => { if (setupProc) { try { setupProc.kill() } catch (e) {} } ; for (const k of Object.keys(terms)) { try { terms[k].p.kill() } catch (e) {} } ; for (const k of Object.keys(shells)) { try { shells[k].p.kill() } catch (e) {} } ; for (const p of kids) { try { p.kill('SIGKILL') } catch (e) {} } ; ctx.log('cleanup') }
 }
