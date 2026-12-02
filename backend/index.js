@@ -932,7 +932,7 @@ module.exports = async function setup(ctx) {
   ctx.ipc.on('ssh-browse', async ({ dest, dir }) => {
     const d = destOk(dest)
     if (!d) return ctx.ipc.send('ssh-browse', { dest, error: 'Invalid host. Use an ssh config alias or user@host[:port]' })
-    const res = await sshExec(d, 'cd ' + rq(dir || '~') + ' 2>/dev/null || { echo NODIR; exit 0; }; pwd; echo "$HOME"; ls -1ApL 2>/dev/null | grep "/$"', { timeout: 20000 })
+    const res = await sshExec(d, 'cd ' + rq(dir || '~') + ' 2>/dev/null || { echo NODIR; exit 0; }; pwd; echo "$HOME"; ls -1ApL 2>/dev/null | grep "/$"; exit 0', { timeout: 20000 }) // grep exits 1 when there are no subfolders: an empty folder is still a valid pick
     if (res.code !== 0) return ctx.ipc.send('ssh-browse', { dest: d, error: sshFail(res, d) })
     const lines = res.out.toString('utf8').split('\n').filter(Boolean)
     if (lines[0] === 'NODIR') return ctx.ipc.send('ssh-browse', { dest: d, dir, error: 'Folder not found on ' + d + ': ' + dir })

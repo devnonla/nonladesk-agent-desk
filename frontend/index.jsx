@@ -1,4 +1,4 @@
-import { useState as useStateR, useEffect as useEffectR, useRef as useRefR, useLayoutEffect as useLayoutEffectR, memo } from 'react'
+import { useState as useStateR, useEffect as useEffectR, useRef as useRefR, useLayoutEffect as useLayoutEffectR, useMemo as useMemoR, memo } from 'react'
 import 'https://cdn.jsdelivr.net/npm/@xterm/xterm@6.0.0/css/xterm.css'
 import { Terminal } from '@xterm/xterm@6.0.0'
 import { FitAddon } from '@xterm/addon-fit@0.11.0'
@@ -614,7 +614,7 @@ const BranchIcon = ({ size = 14 }) => <svg {...svgProps(size)}><circle cx="6" cy
 const GitMark = () => <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><rect x="4.2" y="4.2" width="15.6" height="15.6" rx="2.6" transform="rotate(45 12 12)" fill="#e5533c" /><g stroke="#fff" strokeWidth="1.7" strokeLinecap="round" fill="none"><path d="M9.5 8.5l5 5M11 10v5" /></g><circle cx="11" cy="15.5" r="1.4" fill="#fff" /><circle cx="14.8" cy="13.8" r="1.4" fill="#fff" /><circle cx="9.4" cy="8.4" r="1.3" fill="#fff" /></svg>
 // ── Message box (own implementation, Claude-desktop style): "+" · auto-growing text · send / stop, "/" command menu, toolbar under it ──
 const drafts = {} // agent folder -> unsent text
-function Composer({ draftKey, commands, busy, disabled, placeholder, toolbar, attach, onRemoveAttach, onPickFiles, onSend, onStop }) {
+const Composer = memo(function Composer({ draftKey, commands, busy, disabled, placeholder, toolbar, attach, onRemoveAttach, onPickFiles, onSend, onStop }) {
   // onSend(text, now): now = send at once even while Claude is working (it reads it mid-turn) instead of queueing it
   const [text, setText] = useStateR(drafts[draftKey] || '')
   const [caret, setCaret] = useStateR(0)
@@ -627,16 +627,29 @@ function Composer({ draftKey, commands, busy, disabled, placeholder, toolbar, at
   useEffectR(() => { setText(drafts[draftKey] || ''); setMenuOff(false); setTimeout(() => ta.current && ta.current.focus(), 50) }, [draftKey])
   // grow with the text; empty = exactly one line (the placeholder must never decide the height). Re-measured when the box is resized,
   // otherwise a measure taken while the window was still narrow (right after a reload) stays stuck.
-  const fit = () => { const el = ta.current; if (!el) return; if (!el.value) { el.style.height = '30px'; return } el.style.height = 'auto'; el.style.height = Math.min(el.scrollHeight, 220) + 'px' }
-  useEffectR(fit, [text])
+  // Runs as a layout effect (before paint) so a new or removed line never shows one frame at the old height.
+  const fit = () => {
+    const el = ta.current; if (!el) return
+    const cur = el.style.height
+    if (!el.value) { if (cur !== '30px') el.style.height = '30px'; return }
+    // Measuring collapses the textarea to one line for a moment. Pin its row's height meanwhile, so the chat above is never
+    // resized mid-measure: that resize would clamp the chat's scroll position and nothing would put it back (the jumpy scroll).
+    const row = el.parentNode
+    if (row) row.style.height = row.offsetHeight + 'px'
+    el.style.height = 'auto'
+    const h = Math.min(el.scrollHeight, 220) + 'px'
+    el.style.height = h
+    if (row) row.style.height = ''
+  }
+  useLayoutEffectR(fit, [text])
   useEffectR(() => { const el = ta.current; if (!el || typeof ResizeObserver === 'undefined') return; let w = el.clientWidth; const ro = new ResizeObserver(() => { if (el.clientWidth !== w) { w = el.clientWidth; fit() } }); ro.observe(el); return () => ro.disconnect() }, [])
   // "/name" right before the caret (start of text or after whitespace)
   const m = /(^|\s)\/([^\s/]*)$/.exec(text.slice(0, caret))
   const q = m ? m[2].toLowerCase() : null
-  const matches = q === null || menuOff ? [] : commands.filter((n) => !q || n.toLowerCase().includes(q)).sort((x, y) => (x.toLowerCase().startsWith(q) ? 0 : 1) - (y.toLowerCase().startsWith(q) ? 0 : 1)).slice(0, 60)
+  const matches = useMemoR(() => (q === null || menuOff ? [] : commands.filter((n) => !q || n.toLowerCase().includes(q)).sort((x, y) => (x.toLowerCase().startsWith(q) ? 0 : 1) - (y.toLowerCase().startsWith(q) ? 0 : 1)).slice(0, 60)), [q, menuOff, commands])
   useEffectR(() => { setSel(0) }, [q])
   useEffectR(() => { const el = listRef.current && listRef.current.children[sel]; if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest' }) }, [sel, matches.length])
-  const change = (v) => { setText(v); drafts[draftKey] = v; setMenuOff(false) }
+  const change = (v) => { setText(v); drafts[draftKey] = v; if (menuOff) setMenuOff(false) }
   const pick = (name) => {
     const at = caret - (m[2].length + 1)
     const next = text.slice(0, at) + '/' + name + ' ' + text.slice(caret)
@@ -698,8 +711,9 @@ function Composer({ draftKey, commands, busy, disabled, placeholder, toolbar, at
             </Dropdown>
             <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple style={{ display: 'none' }} onChange={(e) => { if (e.target.files && e.target.files.length) onPickFiles(e.target.files); e.target.value = '' }} />
             <textarea ref={ta} value={text} rows={1} disabled={disabled} placeholder={placeholder}
+              spellCheck={false} autoCorrect="off" autoCapitalize="off" autoComplete="off"
               onChange={(e) => { change(e.target.value); setCaret(e.target.selectionStart) }}
-              onSelect={(e) => setCaret(e.target.selectionStart)}
+              onSelect={(e) => { const c = e.target.selectionStart; if (c !== caret) setCaret(c) }}
               onKeyDown={onKeyDown} onFocus={() => setFocus(true)} onBlur={() => setFocus(false)}
               style={{ flex: 1, minWidth: 0, resize: 'none', border: 'none', outline: 'none', background: 'transparent', color: 'inherit', font: 'inherit', fontSize: 15, lineHeight: '22px', padding: '4px 0', maxHeight: 220 }} />
             {showStop ? (
@@ -729,7 +743,7 @@ function Composer({ draftKey, commands, busy, disabled, placeholder, toolbar, at
       <div style={{ display: 'flex', justifyContent: 'flex-end', padding: '0 6px' }}>{toolbar}</div>
     </div>
   )
-}
+})
 const BOT_COLORS = ['#d9744f', '#e3a72f', '#e05aa0', '#4f8fd9', '#4fae7a', '#8a6fd1', '#3fb3b0']
 const botHash = (name) => { let h = 0; for (const ch of String(name || '')) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return h }
 const botColor = (name) => BOT_COLORS[botHash(name) % BOT_COLORS.length]
@@ -2247,7 +2261,15 @@ function Inner({ ctx }) {
       </span>
     </Tooltip>
   )
-  const toolbar = (
+  // Composer is memo'd: give it stable callbacks (they read the latest closures through a ref) and a toolbar that only
+  // changes with model/effort, so streaming replies and polling don't re-render the message box while you type.
+  const composerCb = useRef({})
+  composerCb.current = { send, addImages, stop: () => { const c = curRef.current; if (c) ctx.ipc.send('chat-stop', { cwd: c.cwd }) } }
+  const composerSend = useCallback((t, now) => composerCb.current.send(t, now), [])
+  const composerPick = useCallback((fs) => composerCb.current.addImages(fs), [])
+  const composerStop = useCallback(() => composerCb.current.stop(), [])
+  const composerRemoveAttach = useCallback((id) => setAttach((l) => l.filter((x) => x.id !== id)), [])
+  const toolbar = useMemo(() => (
     <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
       <Dropdown trigger={['click']} placement="topLeft" menu={{
         items: [
@@ -2263,7 +2285,7 @@ function Inner({ ctx }) {
         <Button size="small" type="text">{labelOf(MODELS, model)} <span style={{ color: 'var(--muted-foreground)', marginLeft: 6 }}>{labelOf(EFFORTS, effort)}</span></Button>
       </Dropdown>
     </div>
-  )
+  ), [model, effort])
 
   useEffect(() => { setInfo(null); if (cur && !cur.missing) ctx.ipc.send('session-info', { cwd: cur.cwd }) }, [cur && cur.cwd, cur && cur.bound && cur.bound.sessionId])
 
@@ -2893,8 +2915,8 @@ function Inner({ ctx }) {
                   onDrop={(e) => { if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length && addImages(e.dataTransfer.files)) e.preventDefault() }}>
                   <Composer draftKey={cur.cwd} commands={commands} busy={busy} disabled={!!termOpen[cur.cwd]}
                     placeholder={attach.length ? 'Add a message for the image…' : 'Message Claude… (/ for commands)'}
-                    toolbar={toolbar} attach={attach} onRemoveAttach={(id) => setAttach((l) => l.filter((x) => x.id !== id))} onPickFiles={addImages}
-                    onSend={send} onStop={() => ctx.ipc.send('chat-stop', { cwd: cur.cwd })} />
+                    toolbar={toolbar} attach={attach} onRemoveAttach={composerRemoveAttach} onPickFiles={composerPick}
+                    onSend={composerSend} onStop={composerStop} />
                 </div>
               </div>
             </div>

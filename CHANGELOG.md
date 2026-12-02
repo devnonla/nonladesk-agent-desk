@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.3] - 2026-12-02
+
+- Typing in the message box feels smoother: it no longer re-renders while Claude streams a reply or the files and git panels refresh, and it resizes before the frame is drawn, so a new or removed line never flickers.
+- Fixed: typing several lines in the message box made the chat above jump and lose its scroll position.
+- The message box no longer spell-checks or auto-corrects, so Vietnamese words are not underlined or changed.
+- Fixed (SSH agents): a folder with no subfolders (an empty folder, or one with only files) could not be opened or selected when adding an SSH agent.
+
 ## [1.4.2] - 2026-12-02
 
 - **What's running?** next to "Running a command 4m 20s": the live process tree under Claude (local, or on the SSH host), refreshed every 3s. A command that seems stuck shows what it waits on (a git hook running `tsc`, a build, a prompt). Past 90s the timer turns amber and the link says it is taking long.
