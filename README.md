@@ -12,7 +12,7 @@ Not an official Anthropic product. It drives the `claude` CLI you already have i
 - **Terminal dock**: shell tabs below the chat (Ctrl+`), for local and SSH agents.
 - **Files**: browse the folder, open files in a Monaco editor, edit and save (⌘S). Files changed since the last commit open as a diff against `HEAD`: side by side when the window is wide, inline when narrow, with a Diff button to turn it off.
 - **Git changes**: modified, added and untracked files of every repo in the folder.
-- **Info & Anatomy**: session stats (tokens, models, tool calls) and a map of the agent's tools, skills, subagents and MCP servers; tools can be turned off per agent.
+- **Info & Anatomy**: session stats (tokens, models, tool calls), lists of the agent's skills, MCP servers, memory, subagents and tools, the system prompt, and a flow map of them all; tools can be turned off per agent.
 - **Teams**: group agents and give a team a shared brief.
 
 ## Requirements

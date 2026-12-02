@@ -1946,10 +1946,11 @@ function Inner({ ctx }) {
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
   }, [])
-  const [anatSub, setAnatSub] = useState('flow')
+  const [anatSub, setAnatSub] = useState('skills') // the first tab
   const [flowBig, setFlowBig] = useState(false)
   const [flowSel, setFlowSel] = useState(null) // { key, title, items, status? }
   const [anatQ, setAnatQ] = useState('')
+  const [anatOpen, setAnatOpen] = useState({}) // Anatomy › MCP: servers whose tool list is expanded
   const [rightW, setRightW] = useState(340)
   useEffect(() => { ctx.storage.get('rightWidth').then((v) => { const n = Number(v); if (n >= 260) setRightW(Math.min(n, 700)) }).catch(() => {}) }, [])
   const [git, setGit] = useState(null)
@@ -2338,10 +2339,17 @@ function Inner({ ctx }) {
     for (const p of Object.keys(gitStatusOf)) { let c = p; while (true) { const i = c.lastIndexOf('/'); if (i <= 0) break; c = c.slice(0, i); m[c] = true } }
     return m
   }, [gitStatusOf])
-  // The tree in the file viewer is rooted at the project folder for project files, otherwise at the folder that holds the file
-  // (e.g. the memory directory), so a memory / skill / agent file opens next to its siblings.
+  // The tree beside the viewer: the project for a project file; for a file outside it, the folder that holds it when that folder
+  // belongs to the file (a memory folder, a skill folder, the agents folder), so it opens next to its siblings. A CLAUDE.md outside
+  // the project sits in a general folder (~/.claude, another repo): it opens on its own, without a tree.
   const openFile = (p, root) => {
-    const r = root || (cur && p.startsWith(cur.cwd.replace(/\/$/, '') + '/') ? cur.cwd : p.slice(0, p.lastIndexOf('/')) || '/')
+    const inProject = !!cur && p.startsWith(cur.cwd.replace(/\/$/, '') + '/')
+    if (!root && !inProject && /\/CLAUDE(\.local)?\.md$/i.test(p)) {
+      setExplorer({ active: p, root: null, solo: true })
+      if (!IMG_RE.test(p)) ctx.ipc.send('read-file', { path: p })
+      return
+    }
+    const r = root || (inProject ? cur.cwd : p.slice(0, p.lastIndexOf('/')) || '/')
     setExplorer({ active: p, root: r }) // one file at a time
     if (!IMG_RE.test(p)) ctx.ipc.send('read-file', { path: p }) // images are shown by ExplorerImage
     ctx.ipc.send('list-dir', { path: r })
@@ -2520,11 +2528,15 @@ function Inner({ ctx }) {
   })()
 
   const ANAT_TABS = [
-    { key: 'flow', label: 'Flow', emoji: '🗺️', hint: 'The path from when you type a prompt to when Claude replies.' },
+    { key: 'skills', label: 'Skills', emoji: '✨', hint: 'Skills Claude can load.' },
+    { key: 'mcp', label: 'MCP', emoji: '🔌', hint: 'MCP servers and their tools.' },
     { key: 'memory', label: 'Memory', emoji: '🧠', hint: 'CLAUDE.md and auto memory loaded into the session.' },
+    { key: 'agents', label: 'Subagents', emoji: '🤖', hint: 'Subagents Claude can hand work to.' },
+    { key: 'tools', label: 'Tools', emoji: '🛠️', hint: 'Built-in tools, each with an on / off switch.' },
     { key: 'prompt', label: 'System prompt', emoji: '📜', hint: 'Exactly what Claude Code sent to the model on the latest turn of this session.' },
+    { key: 'flow', label: 'Flow', emoji: '🗺️', hint: 'The path from when you type a prompt to when Claude replies.' },
   ]
-  const countOf = (k) => !anat ? '' : k === 'flow' ? '' : k === 'prompt' ? '' : k === 'mcp' ? anat.mcp.length : (anat[k] || []).length
+  const countOf = (k) => !anat ? '' : k === 'flow' ? '' : k === 'prompt' ? '' : k === 'mcp' ? (anat.mcp || []).length : k === 'tools' ? (anat.tools || []).filter((t) => !t.startsWith('mcp__')).length : (anat[k] || []).length
   const aq = anatQ.toLowerCase()
   const match = (...xs) => !aq || xs.some((x) => String(x || '').toLowerCase().includes(aq))
   const card = { border: '1px solid ' + T.border, borderRadius: 12, padding: '10px 12px', display: 'flex', gap: 10, alignItems: 'flex-start' }
@@ -2563,14 +2575,146 @@ function Inner({ ctx }) {
           <AnatomyFlow anat={anat} off={cur.disabledTools} name={dName(cur)} sub={labelOf(MODELS, model) + ' · ' + labelOf(EFFORTS, effort)} onPick={setAnatSub} onSelect={(l, a) => setFlowSel(l ? { ...l, anchor: a } : null)} selected={flowSel && flowSel.key} phase={phases[cur.cwd]} />{selPanel}</div>
       </div>
     )
-    if (anatSub === 'memory') {
-      const items = anat.memory.filter((m) => match(m.path, m.scope))
-      if (!items.length) return <div style={{ fontSize: 13, color: T.mute }}>No CLAUDE.md or memory yet.</div>
+    // ── list tabs (Skills, MCP, Memory, Subagents, Tools): one look for all of them.
+    // Level 1: section header (11.5 semibold, muted). Level 2: a row = marker in the tab's colour (same lightness everywhere),
+    // name (system font 14, medium, full colour), one lighter line under it (12, muted and faded) and a small tag on the right (11).
+    // No hover tooltips: click opens the file.
+    const ACCENT = { skills: '#db2777', mcp: '#0891b2', memory: '#9333ea', agents: '#0d9488', tools: '#2563eb' }
+    const nameSt = { fontSize: 14, fontWeight: 500, lineHeight: '20px', ...ellipsis, minWidth: 0 }
+    const subSt = { fontSize: 12, lineHeight: '18px', color: 'color-mix(in srgb, var(--muted-foreground) 78%, var(--background))', ...ellipsis, minWidth: 0 }
+    const tagSt = { fontSize: 11, lineHeight: '20px', color: T.mute, flexShrink: 0 }
+    const marker = (color, dim) => (
+      <span style={{ width: 16, height: 20, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+        <span style={{ width: 9, height: 9, borderRadius: 2.5, border: '1.5px solid ' + color, opacity: dim ? 0.3 : 0.6 }} />
+      </span>
+    )
+    const empty = (t) => <div style={{ fontSize: 12, color: T.mute, padding: '0 4px' }}>{aq ? 'Nothing matches the filter.' : t}</div>
+    // fold = a key in anatOpen: the section starts collapsed and its header toggles it
+    const section = (title, n, kids, fold) => {
+      const shut = !!fold && !anatOpen[fold]
       return (
-        <div style={{ border: '1px solid ' + T.border, borderRadius: 12, padding: '6px 0' }}>
-          <MemTree node={buildPathTree(items)} depth={0} onOpen={openFile} />
+        <div key={title} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <div onClick={fold ? () => setAnatOpen((o) => ({ ...o, [fold]: !o[fold] })) : undefined}
+            style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 11.5, fontWeight: 600, color: T.mute, padding: '0 4px', textTransform: 'capitalize', cursor: fold ? 'pointer' : 'default', userSelect: 'none' }}>
+            {fold ? <span style={{ display: 'flex', transform: shut ? 'none' : 'rotate(90deg)', transition: 'transform .12s' }}><svg {...svgProps(12)} strokeWidth={2.2}><path d="m9 6 6 6-6 6" /></svg></span> : null}
+            <span>{title} <span style={{ fontWeight: 400 }}>· {n}</span></span>
+          </div>
+          {shut ? null : <div style={{ border: '1px solid ' + T.border, borderRadius: 12, padding: 4, display: 'flex', flexDirection: 'column' }}>{kids}</div>}
         </div>
       )
+    }
+    const row = (key, { icon, name, tag, desc, file, off, right, onClick, indent }) => {
+      const click = onClick || (file ? () => openFile(file) : undefined)
+      return (
+        <div key={key} className={click ? 'ca-row' : undefined} onClick={click}
+          style={{ display: 'flex', gap: 10, alignItems: desc ? 'flex-start' : 'center', padding: '6px 8px 6px ' + (8 + (indent || 0)) + 'px', borderRadius: 8, cursor: click ? 'pointer' : 'default' }}>
+          {icon}
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+              <span style={{ ...nameSt, color: off ? T.mute : T.fg, textDecoration: off ? 'line-through' : 'none' }}>{name}</span>
+              {tag ? <span style={{ ...tagSt, marginLeft: 'auto' }}>{tag}</span> : null}
+            </div>
+            {desc ? <div style={subSt}>{desc}</div> : null}
+          </div>
+          {right ? <span onClick={(e) => e.stopPropagation()} style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0, alignSelf: 'center' }}>{right}</span> : null}
+        </div>
+      )
+    }
+    const toolSwitch = (full, label) => <Switch on={!full.every((t) => offTools.has(t))} title={(full.every((t) => offTools.has(t)) ? 'Turn on ' : 'Turn off ') + label} onChange={(v) => toggleTools(full, !v)} />
+    const toolRow = (full, label, color, indent) => {
+      const off = offTools.has(full)
+      return row(full, { icon: marker(color, off), name: label, off, indent, right: toolSwitch([full], label) })
+    }
+    const kb = (n) => (n >= 1024 ? Math.round(n / 1024) + ' KB' : n + ' B')
+    const home = (p) => String(p || '').replace(/^\/Users\/[^/]+/, '~')
+
+    if (anatSub === 'skills') {
+      const all = (anat.skills || []).filter((k) => match(k.name, k.desc, k.source))
+      if (!all.length) return empty('No skills.')
+      return SKILL_GROUPS.map(([g, label]) => {
+        const list = all.filter((k) => skillGroup(k.source, k.name) === g)
+        if (!list.length) return null
+        // the group header already says project / user / built-in; a plugin skill names its plugin
+        return section(label, list.length, list.map((k) => row('k-' + g + k.name, {
+          icon: marker(ACCENT.skills), name: '/' + k.name, tag: g === 'plugin' ? k.source : null, desc: k.desc || 'No description.', file: k.file,
+        })), g === 'built-in' && all.some((k) => skillGroup(k.source, k.name) !== 'built-in') ? 'skills:built-in' : null) // built-in starts collapsed only when there are other skills to see first
+      })
+    }
+    if (anatSub === 'mcp') {
+      const servers = (anat.mcp || []).map((m) => {
+        const pre = 'mcp__' + mcpKey(m.name) + '__'
+        const tools = (anat.tools || []).filter((t) => t.startsWith(pre))
+        const hit = match(m.name, m.status, m.source)
+        return { m, pre, tools, shown: hit ? tools : tools.filter((t) => match(t.slice(pre.length))), hit }
+      }).filter((x) => x.hit || x.shown.length)
+      if (!servers.length) return empty('No MCP servers.')
+      return section('Servers', servers.length, servers.map(({ m, pre, tools, shown }) => {
+        const open = !!anatOpen[m.name] || (!!aq && shown.length > 0)
+        const onN = tools.filter((t) => !offTools.has(t)).length
+        const sc = MCP_COLORS[m.status] || '#64748b'
+        const desc = (
+          <span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+            <span style={{ width: 6, height: 6, borderRadius: 3, background: sc, flexShrink: 0 }} />
+            <span style={{ color: sc, flexShrink: 0 }}>{m.status}</span>
+            {tools.length ? <span style={{ flexShrink: 0 }}>· {onN === tools.length ? tools.length : onN + '/' + tools.length} tool{tools.length === 1 ? '' : 's'}</span> : null}
+            {m.source ? <span style={{ ...ellipsis, minWidth: 0 }}>· {m.source}</span> : null}
+          </span>
+        )
+        return (
+          <div key={m.name}>
+            {row('m-' + m.name, {
+              icon: marker(ACCENT.mcp, m.status !== 'connected'), name: m.name, desc,
+              onClick: tools.length ? () => setAnatOpen((o) => ({ ...o, [m.name]: !o[m.name] })) : undefined,
+              right: tools.length ? <>{toolSwitch(tools, 'all ' + m.name + ' tools')}<span style={{ display: 'flex', color: T.mute, transform: open ? 'rotate(90deg)' : 'none', transition: 'transform .12s' }}><svg {...svgProps(14)}><path d="m9 6 6 6-6 6" /></svg></span></> : null,
+            })}
+            {open ? shown.map((t) => toolRow(t, t.slice(pre.length), ACCENT.mcp, 26)) : null}
+          </div>
+        )
+      }))
+    }
+    if (anatSub === 'memory') {
+      const items = (anat.memory || []).filter((m) => match(m.path, m.scope))
+      if (!items.length) return empty('No CLAUDE.md or memory yet.')
+      const scopes = [...new Set(items.map((m) => m.scope || 'other'))]
+      return scopes.map((sc) => {
+        const list = items.filter((m) => (m.scope || 'other') === sc)
+        // a small tree: one row per folder, its files under it by file name (MEMORY.md / CLAUDE.md first)
+        const dirOf = (f) => f.slice(0, f.lastIndexOf('/'))
+        const dirs = [...new Set(list.map((m) => dirOf(m.path)))]
+        const first = (n) => (/^(MEMORY|CLAUDE)\.md$/i.test(n) ? 0 : 1)
+        return section(sc, list.length, dirs.map((d) => (
+          <div key={d}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '6px 8px', minWidth: 0 }}>
+              <span style={{ width: 16, height: 20, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}><FolderFill size={15} open /></span>
+              {/* the end of a long path matters most: cut it on the left */}
+              <span style={{ ...subSt, flex: 1, direction: 'rtl', textAlign: 'left' }}>{'\u200E' + home(d)}</span>
+            </div>
+            {list.filter((m) => dirOf(m.path) === d).map((m) => m.path.split('/').pop()).sort((x, y) => first(x) - first(y) || x.localeCompare(y)).map((n) => row('f-' + d + '/' + n, {
+              icon: marker(ACCENT.memory), name: n, tag: kb((list.find((m) => m.path === d + '/' + n) || {}).size || 0), file: d + '/' + n, indent: 26,
+            }))}
+          </div>
+        )))
+      })
+    }
+    if (anatSub === 'agents') {
+      const all = (anat.agents || []).filter((a) => match(a.name, a.desc, a.source, a.tools))
+      if (!all.length) return empty('No subagents.')
+      const srcs = [...new Set(all.map((a) => a.source || 'other'))].sort((x, y) => (x === 'built-in') - (y === 'built-in') || (x === 'project' ? -1 : y === 'project' ? 1 : x === 'user' ? -1 : y === 'user' ? 1 : x.localeCompare(y)))
+      return srcs.map((src) => {
+        const list = all.filter((a) => (a.source || 'other') === src)
+        return section(src, list.length, list.map((a) => row('a-' + src + a.name, {
+          // the avatar is as tall as the two text lines, so an agent row is the same height as a skill row
+          icon: <span style={{ width: 38, height: 38, borderRadius: 19, flexShrink: 0, background: tint(botColor(a.name), 0.14), display: 'flex', alignItems: 'center', justifyContent: 'center' }}><PixelBot name={a.name} size={24} ground={false} /></span>,
+          name: a.name, desc: a.desc || 'No description.', file: a.file,
+        })), src === 'built-in' && srcs.length > 1 ? 'agents:built-in' : null) // built-in starts collapsed only when there are other agents to see first
+      })
+    }
+    if (anatSub === 'tools') {
+      const tools = (anat.tools || []).filter((t) => !t.startsWith('mcp__'))
+      const list = tools.filter((t) => match(t))
+      if (!list.length) return empty('No built-in tools.')
+      const onN = tools.filter((t) => !offTools.has(t)).length
+      return section('Built-in tools', onN + '/' + tools.length + ' on', list.map((t) => toolRow(t, t, ACCENT.tools)))
     }
     return null
   }
@@ -2589,7 +2733,6 @@ function Inner({ ctx }) {
           )
         })}
       </div>
-      {anatSub === 'flow' || anatSub === 'prompt' ? null : <SearchInput size="small" placeholder="Filter…" allowClear wait={0} onChange={(v) => setAnatQ(v || '')} />}
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8, ...(anatSub === 'flow' || anatSub === 'prompt' ? { flex: 1, minHeight: 0 } : null) }}>{anatBody()}</div>
     </div>
   )
@@ -2964,7 +3107,7 @@ function Inner({ ctx }) {
         {flowBig && anat ? <div style={{ height: 'calc(100vh - 170px)', display: 'flex', flexDirection: 'column', gap: 8 }}><div style={{ flex: 1, minHeight: 0, position: 'relative', overflow: 'hidden' }}><AnatomyFlow anat={anat} off={cur ? cur.disabledTools : null} name={cur ? dName(cur) : 'Claude'} sub={labelOf(MODELS, model) + ' · ' + labelOf(EFFORTS, effort)} big phase={cur ? phases[cur.cwd] : null} onSelect={(l, a) => setFlowSel(l ? { ...l, anchor: a } : null)} selected={flowSel && flowSel.key} onPick={(k) => { setFlowBig(false); setAnatSub(k) }} />{selPanel}</div></div> : null}
       </Modal>
 
-      <Modal open={!!explorer} footer={null} maskClosable={false} width="100vw" onCancel={closeExplorer} title={cur ? (() => { const rt = !explorer || !explorer.root || explorer.root === cur.cwd ? dName(cur) : explorer.root.replace(/^\/Users\/[^/]+/, '~'); return (
+      <Modal open={!!explorer} footer={null} maskClosable={false} width="100vw" onCancel={closeExplorer} title={cur ? (() => { const rt = explorer && explorer.solo ? explorer.active.slice(0, explorer.active.lastIndexOf('/')).replace(/^\/Users\/[^/]+/, '~') : !explorer || !explorer.root || explorer.root === cur.cwd ? dName(cur) : explorer.root.replace(/^\/Users\/[^/]+/, '~'); return (
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10, userSelect: 'none' }}>
             <FolderFill size={20} name={rt} open />
             <span style={{ fontSize: 15, fontWeight: 600, letterSpacing: '-.01em' }}>{rt}</span>
@@ -2974,10 +3117,12 @@ function Inner({ ctx }) {
         styles={{ body: { padding: 0, overflow: 'hidden' }, header: { padding: '8px 14px', background: '#dde4ec', borderBottom: '1px solid #8c959f' } }}>
         {explorer && cur ? (
           <div style={{ display: 'flex', height: 'calc(100vh - 68px)' }}>
+            {explorer.solo ? null : (
             <div style={{ width: 280, flexShrink: 0, overflowY: 'auto', borderRight: '1px solid ' + T.border, padding: '6px 4px', background: 'color-mix(in srgb, var(--muted) 45%, var(--background))' }}>
               <div style={{ padding: '4px 10px 6px', fontSize: 11, fontWeight: 600, color: T.mute, letterSpacing: '.04em', textTransform: 'uppercase' }}>{!explorer.root || explorer.root === cur.cwd ? dName(cur) : explorer.root.split('/').pop()}</div>
               {renderDir(explorer.root || cur.cwd, 0, (f) => openFile(f, explorer.root || cur.cwd), explorer.active)}
             </div>
+            )}
             <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
               {explorer.active ? (
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '9px 16px', borderBottom: '1px solid ' + T.border, background: 'color-mix(in srgb, var(--muted) 45%, var(--background))' }}>

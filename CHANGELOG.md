@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.5.0] - 2026-12-02
+
+- **Anatomy** has list tabs next to the Flow: **Skills**, **MCP**, **Memory**, **Subagents** and **Tools**, so you no longer open nodes in the Flow to see them. Tab order: Skills, MCP, Memory, Subagents, Tools, System prompt, Flow; Anatomy opens on Skills.
+- All list tabs share one look: grouped sections, a small marker in the tab's colour, the name with one muted line of description, no hover popups. Click a row to open its file.
+- Skills and Subagents are grouped by where they come from. The built-in group starts collapsed when there are other skills or agents to see first.
+- MCP: one row per server with its status, tool count and source; it expands to its tools. Each tool, and each whole server, has an on / off switch (the same setting as in the Flow). Tools: every built-in tool with its own switch.
+- Memory is shown as a small tree: each folder once, its files under it by name (MEMORY.md and CLAUDE.md first).
+- Fixed: skill, subagent and command descriptions written as YAML block text (`description: >-` or `|`, or a value wrapped onto the next lines) showed `>-` instead of the text.
+- A memory, skill or agent file opens with its own folder in the tree; a CLAUDE.md outside the project (such as `~/.claude/CLAUDE.md`) opens on its own instead of listing that whole folder.
+- The Filter box is gone from Anatomy.
+
 ## [1.4.3] - 2026-12-02
 
 - Typing in the message box feels smoother: it no longer re-renders while Claude streams a reply or the files and git panels refresh, and it resizes before the frame is drawn, so a new or removed line never flickers.

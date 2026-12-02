@@ -1,5 +1,34 @@
 module.exports = async function setup(ctx) {
   const { fs, path } = ctx
+  // Top-level keys of a YAML frontmatter block (skills, agents, commands). Handles block scalars (`description: >-` or `|`
+  // with the text on the indented lines below), plain values that wrap onto indented lines, and quotes. Nested maps and
+  // lists under a key are skipped. Not a full YAML parser: enough for the fields we show.
+  const fmMeta = (block) => {
+    const meta = {}
+    const lines = String(block || '').replace(/\r\n?/g, '\n').split('\n')
+    const unq = (v) => (/^".*"$/.test(v) ? v.slice(1, -1).replace(/\\"/g, '"') : /^'.*'$/.test(v) ? v.slice(1, -1).replace(/''/g, "'") : v)
+    for (let i = 0; i < lines.length; i++) {
+      const km = /^([A-Za-z0-9_-]+)\s*:(?:\s+(.*))?$/.exec(lines[i])
+      if (!km) continue
+      const key = km[1]
+      let v = (km[2] || '').trim()
+      const more = []
+      while (i + 1 < lines.length && (/^\s+\S/.test(lines[i + 1]) || (!lines[i + 1].trim() && i + 2 < lines.length && /^\s+\S/.test(lines[i + 2])))) more.push(lines[++i])
+      const bs = /^([>|])[+-]?\d*\s*(#.*)?$/.exec(v)
+      if (bs) {
+        const ind = Math.min(...more.filter((l) => l.trim()).map((l) => l.match(/^\s*/)[0].length), Infinity)
+        const body = more.map((l) => (l.trim() ? l.slice(ind === Infinity ? 0 : ind) : ''))
+        // folded (>): lines join with spaces, a blank line is a line break; literal (|): kept as is
+        v = bs[1] === '|' ? body.join('\n').trim() : body.join('\n').trim().split(/\n{2,}/).map((p) => p.split('\n').map((x) => x.trim()).join(' ')).join('\n')
+      } else if (!v && more.length && /^\s+(-\s|[A-Za-z0-9_-]+\s*:)/.test(more.find((l) => l.trim()) || '')) {
+        continue // a nested map or list: not a text value
+      } else if (more.length) {
+        v = [v, ...more.map((l) => l.trim())].filter(Boolean).join(' ')
+      }
+      meta[key] = unq(v)
+    }
+    return meta
+  }
   // Env for spawning `claude`: drop markers inherited when this app was started from inside a Claude Code
   // session (CLAUDE_CODE_CHILD_SESSION turns transcript saving off, ANTHROPIC_BASE_URL points at that host's proxy…)
   const claudeEnv = (extra) => {
@@ -98,10 +127,7 @@ module.exports = async function setup(ctx) {
     let body = text
     if (m) {
       body = m[2]
-      for (const line of m[1].split('\n')) {
-        const i = line.indexOf(':')
-        if (i > 0) meta[line.slice(0, i).trim()] = line.slice(i + 1).trim()
-      }
+      Object.assign(meta, fmMeta(m[1]))
     }
     return {
       id: file.replace(/\.md$/, ''),
@@ -1076,7 +1102,7 @@ module.exports = async function setup(ctx) {
       const t = fs.readFileSync(file, 'utf8').slice(0, 4000)
       const m = t.match(/^---\n([\s\S]*?)\n---/)
       const meta = {}
-      if (m) for (const line of m[1].split('\n')) { const i = line.indexOf(':'); if (i > 0) meta[line.slice(0, i).trim()] = line.slice(i + 1).trim().replace(/^["']|["']$/g, '') }
+      if (m) Object.assign(meta, fmMeta(m[1]))
       let d = meta.description || ''
       if (!d) { const body = (m ? t.slice(m[0].length) : t).split('\n').find((l) => l.trim() && !l.startsWith('#')); d = body ? body.trim() : '' }
       return { desc: d.slice(0, 160), hint: meta['argument-hint'] || '' }
@@ -1191,7 +1217,7 @@ module.exports = async function setup(ctx) {
       const t = fs.readFileSync(file, 'utf8').slice(0, 6000)
       const m = t.match(/^---\n([\s\S]*?)\n---/)
       const meta = {}
-      if (m) for (const line of m[1].split('\n')) { const i = line.indexOf(':'); if (i > 0) meta[line.slice(0, i).trim()] = line.slice(i + 1).trim().replace(/^["']|["']$/g, '') }
+      if (m) Object.assign(meta, fmMeta(m[1]))
       return meta
     } catch (e) { return {} }
   }
@@ -1240,7 +1266,7 @@ module.exports = async function setup(ctx) {
       if (res.code === 0) for (const chunk of res.out.toString('utf8').split('\x01').slice(1)) {
         const i = chunk.indexOf('\n'), f = chunk.slice(0, i), body = chunk.slice(i + 1)
         const m = body.match(/^---\n([\s\S]*?)\n---/), meta = {}
-        if (m) for (const line of m[1].split('\n')) { const k = line.indexOf(':'); if (k > 0) meta[line.slice(0, k).trim()] = line.slice(k + 1).trim().replace(/^["']|["']$/g, '') }
+        if (m) Object.assign(meta, fmMeta(m[1]))
         const scope = f.startsWith(rm.path + '/') ? 'project' : 'user'
         const file = 'ssh://' + rm.dest + f
         if (/\/skills\/[^/]+\/SKILL\.md$/.test(f)) { const n = f.split('/').slice(-2)[0]; if (!found.skills[n] || scope === 'project') found.skills[n] = { desc: meta.description || '', source: scope, file } }
