@@ -7,8 +7,9 @@ Not an official Anthropic product. It drives the `claude` CLI you already have i
 ## Features
 
 - **Agents per folder**: add a local folder or a folder on an SSH host; each keeps its Claude Code session, name, avatar and team.
-- **Chat**: send messages to `claude`, see tool calls, thinking and replies as they stream; stop a run, clear the conversation, queue a message while it is busy.
+- **Chat**: send messages to `claude`, see tool calls, thinking and replies as they stream; stop a run, clear the conversation, queue a message while it is busy or send it right away (Claude reads it mid-turn). Claude Code's task list shows as a card in the chat. Background commands and agents never hold the chat: they show above the input with their live output and a Stop button.
 - **Terminal**: interactive `claude` in an embedded terminal (local agents).
+- **Terminal dock**: shell tabs below the chat (Ctrl+`), for local and SSH agents.
 - **Files**: browse the folder, open files in a Monaco editor, edit and save (⌘S). Files changed since the last commit open as a diff against `HEAD`: side by side when the window is wide, inline when narrow, with a Diff button to turn it off.
 - **Git changes**: modified, added and untracked files of every repo in the folder.
 - **Info & Anatomy**: session stats (tokens, models, tool calls) and a map of the agent's tools, skills, subagents and MCP servers; tools can be turned off per agent.

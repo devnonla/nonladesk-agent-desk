@@ -168,24 +168,49 @@ module.exports = async function setup(ctx) {
   // The UI gets the full list once (and on force), afterwards only the messages that were added or changed ("session-delta").
   const sess = {} // session id -> { file, offset, rest, msgs, tools, agentIdx, dirty, seq, sent }
   const tagOf = (t, n) => { const r = new RegExp('<' + n + '>([\\s\\S]*?)</' + n + '>').exec(t); return r ? r[1].trim() : '' }
-  const newSess = (file) => ({ file, offset: 0, rest: Buffer.alloc(0), msgs: [], tools: {}, agentIdx: {}, dirty: new Set(), seq: 0, sent: false })
+  const newSess = (file) => ({ file, offset: 0, rest: Buffer.alloc(0), msgs: [], tools: {}, agentIdx: {}, notes: {}, dirty: new Set(), seq: 0, sent: false })
   const addMsg = (st, m) => { Object.defineProperty(m, '_i', { value: st.msgs.length, enumerable: false, writable: true }); st.msgs.push(m); st.dirty.add(m); return m }
+  // A background task ended (Claude Code's <task-notification>). An agent's result goes onto its Agent call; any other task (Bash
+  // run_in_background…) becomes one "bgnote" message (finished / stopped / failed, what it ran, where its output is). It is written twice:
+  // queued (a queue-operation line, the only trace when it ended while Claude was idle) and taken in (a user message): first one wins.
+  const bgNote = (st, raw, ts) => {
+    const tid = tagOf(raw, 'task-id')
+    const am = st.agentIdx[tid]
+    if (am) {
+      const num = (n) => { const v = Number(tagOf(raw, n)); return Number.isFinite(v) && tagOf(raw, n) !== '' ? v : null }
+      if (num('subagent_tokens') != null) am.stats = { tokens: num('subagent_tokens'), tools: num('tool_uses'), ms: num('duration_ms'), model: am.stats && am.stats.model }
+      am.done = { status: tagOf(raw, 'status'), summary: tagOf(raw, 'summary'), result: tagOf(raw, 'result').slice(0, 30000) }
+      st.dirty.add(am)
+      return true
+    }
+    if (!tid) return false
+    if (st.notes[tid]) return true
+    const tool = st.tools[tagOf(raw, 'tool-use-id')]
+    let inp = {}
+    try { inp = (tool && JSON.parse(tool.input)) || {} } catch (e) {}
+    st.notes[tid] = addMsg(st, { role: 'system', kind: 'bgnote', taskId: tid, status: tagOf(raw, 'status'), summary: tagOf(raw, 'summary'), file: tagOf(raw, 'output-file'), command: String(inp.command || '').slice(0, 2000), desc: String(inp.description || ''), ts })
+    return true
+  }
   const parseLine = (st, line) => {
     if (!line || line.startsWith('{"type":"api-request') || line.startsWith('{"type":"attachment')) return
+    if (line.startsWith('{"type":"queue-operation"')) {
+      if (!line.includes('task-notification') || !line.includes('"enqueue"')) return
+      let qo; try { qo = JSON.parse(line) } catch (e) { return }
+      if (qo.operation === 'enqueue' && typeof qo.content === 'string' && qo.content.includes('<task-notification>')) bgNote(st, qo.content, qo.timestamp)
+      return
+    }
+    if (line.includes('"queued_command"')) {
+      // a message sent while Claude was working ("Send now"): Claude Code takes it in mid-turn and saves it as an attachment, not a user message
+      let a; try { a = JSON.parse(line) } catch (e) { return }
+      const at = a && a.type === 'attachment' && !a.isSidechain && a.attachment
+      if (at && at.type === 'queued_command' && (at.commandMode || 'prompt') === 'prompt') { const t = clean(resText(at.prompt)); if (t) addMsg(st, { role: 'user', kind: 'text', text: t.slice(0, 30000), ts: a.timestamp || at.timestamp }) }
+      return
+    }
     if (!line.includes('"role":')) return
     let o; try { o = JSON.parse(line) } catch (e) { return }
     if ((o.type !== 'user' && o.type !== 'assistant') || o.isSidechain || o.isMeta || !o.message) return // isMeta = text Claude Code injects itself (skill body…)
-    // a finished background agent reports back as a user message: attach it to the Agent call instead of showing a loose notice
-    const takeNote = (raw) => {
-      if (o.type !== 'user' || typeof raw !== 'string' || !raw.includes('<task-notification>')) return false
-      const m = st.agentIdx[tagOf(raw, 'task-id')]
-      if (!m) return false
-      const num = (n) => { const v = Number(tagOf(raw, n)); return Number.isFinite(v) && tagOf(raw, n) !== '' ? v : null }
-      if (num('subagent_tokens') != null) m.stats = { tokens: num('subagent_tokens'), tools: num('tool_uses'), ms: num('duration_ms'), model: m.stats && m.stats.model }
-      m.done = { status: tagOf(raw, 'status'), summary: tagOf(raw, 'summary'), result: tagOf(raw, 'result').slice(0, 30000) }
-      st.dirty.add(m)
-      return true
-    }
+    // a background task that ended reports back as a user message: see bgNote
+    const takeNote = (raw) => o.type === 'user' && typeof raw === 'string' && raw.includes('<task-notification>') && bgNote(st, raw, o.timestamp)
     const c = o.message.content
     if (typeof c === 'string') { if (takeNote(c)) return; const t = clean(c); if (t) addMsg(st, { role: o.type, kind: 'text', text: t.slice(0, 30000), ts: o.timestamp }); return }
     if (!Array.isArray(c)) return
@@ -312,43 +337,119 @@ module.exports = async function setup(ctx) {
     } catch (e) { ctx.ipc.send('agent-tools', { agentId, msgs: [], error: e.code === 'ENOENT' ? 'Transcript of this subagent not found' : String(e.message || e) }) }
   })
 
-  const running = new Set()
-  const runCwd = {} // session id -> cwd of the run in progress
+  // ── Chat runs. A chat session has one long-lived `claude -p --input-format stream-json` process, like Claude Desktop and the Agent SDK:
+  // stdin stays open, so a message can be written at any time. A turn ends at the `result` event, not when the process exits, so a
+  // background command (Bash run_in_background, a background agent) no longer holds the chat: it keeps running inside the process,
+  // its state arrives as background_tasks_changed events, and when it finishes Claude starts a turn by itself to look at the result.
+  // A message written while a turn is in progress is taken in mid-turn ("Send now"); Claude Code saves it as a queued_command attachment.
+  const running = new Set() // sessions with a claude process (chat or terminal): never a second process on the same session
+  const busy = new Set() // chat sessions whose turn is in progress
+  const runCwd = {} // session id -> cwd of its process
   const runProc = {} // session id -> child process (or {pid} of an adopted one)
+  const live = {} // session id -> stream-json process we own: { p, cwd, sig, mode, model, tasks, idle, poll, closed, exited }
   const stopped = new Set() // sessions the user stopped: not an error
   const enc = (cwd) => cwd.replace(/[^a-zA-Z0-9]/g, '-')
   const MODES = ['bypassPermissions', 'acceptEdits', 'auto', 'plan']
   const MODELS = ['opus', 'fable', 'sonnet', 'haiku']
   const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
-  const run = ({ id, cwd, text, create, name, mode, model, effort, extra }) => {
+  const IDLE_MS = 5 * 60 * 1000 // a process with no turn and no background task is closed after this (the next message starts a new one)
+  let ctlSeq = 0
+  // control request on the process's stdin; onReply(response, error) gets the matching control_response
+  const ctl = (L, request, onReply) => {
+    const rid = 'ad-' + (++ctlSeq)
+    if (onReply) { L.replies[rid] = onReply; setTimeout(() => { if (L.replies[rid]) { delete L.replies[rid]; onReply(null, 'No answer from Claude') } }, 10000) }
+    try { L.p.stdin.write(JSON.stringify({ type: 'control_request', request_id: rid, request }) + '\n') } catch (e) {}
+  }
+  // what a background task runs, from its tool call: the Bash command, or an agent's description
+  const taskWhat = (inp) => { if (!inp || typeof inp !== 'object') return ''; return String(inp.command || inp.prompt || inp.description || '').slice(0, 2000) }
+  const busyList = () => Object.keys(runCwd).filter((k) => busy.has(k)).map((k) => runCwd[k])
+  const pushTasks = (L) => ctx.ipc.send('bg-tasks', { cwd: L.cwd, tasks: L.ended ? [] : L.tasks })
+  const armIdle = (id, L) => {
+    clearTimeout(L.idle)
+    if (busy.has(id) || L.tasks.length || L.closed) return
+    L.idle = setTimeout(() => closeLive(id), IDLE_MS)
+  }
+  const closeLive = (id) => {
+    const L = live[id]
+    if (!L) return Promise.resolve()
+    if (!L.closed) { L.closed = true; clearTimeout(L.idle); try { L.p.stdin.end() } catch (e) {} }
+    return L.exited
+  }
+  const loginErr = (r, text) => {
+    // claude on the host was never signed in (Claude Desktop passes its login per session, it does not sign the CLI in)
+    if (!r || !/not logged in|please run \/login|invalid api key|oauth token|invalid bearer|401/i.test(text)) return null
+    return claudeToken ? 'The Claude login token was refused on ' + r.dest + ' (expired or revoked). Make a new one with `claude setup-token` and paste it in Add SSH agent → Claude login.' : 'No Claude login for SSH agents yet. Open Add SSH agent → Claude login and paste a token from `claude setup-token`.'
+  }
+  const turnStart = (id, L) => {
+    if (busy.has(id)) return
+    busy.add(id)
+    clearTimeout(L.idle)
+    ctx.ipc.send('turn-start', { cwd: L.cwd })
+    clearInterval(L.poll)
+    L.poll = setInterval(() => loadSession({ cwd: L.cwd, id }), 1500)
+  }
+  // Claude Code keeps a session's task list as files (~/.claude/tasks/<session id>/<n>.json). The interactive CLI deletes them once every
+  // task is completed (at the end of that turn), so the next tasks start a new list from #1. Print mode does not, so do it here.
+  const resetDoneTasks = async (id, cwd) => {
+    if (!/^[0-9a-f-]{36}$/.test(id)) return
+    const r = remoteOf(cwd)
+    if (r) {
+      // every task file says completed (grep -L lists the ones that do not) → remove them; the .lock stays
+      await sshExec(r.dest, 'd="$HOME/.claude/tasks/' + id + '"; ls "$d"/*.json >/dev/null 2>&1 || exit 0; [ -z "$(grep -L \'"status": *"completed"\' "$d"/*.json)" ] && rm -f "$d"/*.json; true', { timeout: 20000 })
+      return
+    }
+    const d = path.join(ctx.homePath, '.claude', 'tasks', id)
+    let files
+    try { files = fs.readdirSync(d).filter((f) => /^\d+\.json$/.test(f)) } catch (e) { return }
+    if (!files.length) return
+    try { if (!files.every((f) => JSON.parse(fs.readFileSync(path.join(d, f), 'utf8')).status === 'completed')) return } catch (e) { return }
+    for (const f of files) { try { fs.unlinkSync(path.join(d, f)) } catch (e) {} }
+  }
+  const turnEnd = (id, L, error) => {
+    if (!busy.has(id)) return
+    busy.delete(id)
+    resetDoneTasks(id, L.cwd).catch(() => {})
+    clearInterval(L.poll)
+    ctx.ipc.send('phase', { cwd: L.cwd, phase: error ? 'idle' : 'reply', detail: '' })
+    if (stopped.delete(id)) error = null
+    ctx.ipc.send('send-done', { id, cwd: L.cwd, error })
+    loadSession({ cwd: L.cwd, id, force: true })
+    pushPeople()
+    armIdle(id, L)
+  }
+  const startLive = ({ id, cwd, create, name, mode, model, effort, extra }, sig) => {
     const bin = fs.existsSync(path.join(ctx.homePath, '.local', 'bin', 'claude')) ? path.join(ctx.homePath, '.local', 'bin', 'claude') : 'claude'
-    running.add(id)
-    runCwd[id] = cwd
-    let err = ''
-    const args = ['-p', create ? '--session-id' : '--resume', id, '--output-format', 'stream-json', '--verbose', '--include-hook-events']
+    const args = ['-p', create ? '--session-id' : '--resume', id, '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-hook-events']
     if (create && name) args.push('--name', name)
     if (MODES.includes(mode)) args.push('--permission-mode', mode)
     if (MODELS.includes(model)) args.push('--model', model)
     if (EFFORTS.includes(effort)) args.push('--effort', effort)
     if (extra && extra.length) args.push(...extra)
-    args.push('--', text)
     const r = remoteOf(cwd)
     // Claude Code refuses bypassPermissions as root ("cannot be used with root/sudo privileges"): a root login on the host runs in auto mode instead
+    // ssh stdin: first line is the login token (read by RTOKEN), everything after it is claude's stream-json input
     const rargs = args.map(qa).join(' ').replace('--permission-mode bypassPermissions', '--permission-mode "$PM"')
     const p = r
-      ? sshSpawn(r.dest, RTOKEN + 'cd ' + q(r.path) + ' || exit 3; PM=bypassPermissions; [ "$(id -u)" = 0 ] && [ -z "$IS_SANDBOX" ] && PM=auto; ' + RCLAUDE_RUN + rargs + ' </dev/null')
+      ? sshSpawn(r.dest, RTOKEN + 'export CLAUDE_CODE_ENABLE_TODO_TOOLS=1; cd ' + q(r.path) + ' || exit 3; PM=bypassPermissions; [ "$(id -u)" = 0 ] && [ -z "$IS_SANDBOX" ] && PM=auto; ' + RCLAUDE_RUN + rargs)
       : ctx.childProcess.spawn(bin, args, {
         cwd: fs.existsSync(cwd) ? cwd : ctx.homePath,
-        env: claudeEnv(),
-        stdio: ['ignore', 'pipe', 'pipe'],
+        // print mode leaves out the task list tools (TaskCreate / TaskUpdate…) the interactive CLI has; the chat shows that list as a card
+        env: claudeEnv({ CLAUDE_CODE_ENABLE_TODO_TOOLS: '1' }),
+        stdio: ['pipe', 'pipe', 'pipe'],
       })
+    const L = { p, cwd, sig, mode, model, tasks: [], idle: null, poll: null, closed: false, ended: false, replies: {}, toolIn: {}, taskTool: {} }
+    L.exited = new Promise((resolve) => { L.done = resolve })
+    live[id] = L
+    running.add(id)
+    runCwd[id] = cwd
     runProc[id] = p
-    if (r) pushToken(p)
-    p.stderr.on('data', (d) => { err += d })
+    p.stdin.on('error', () => {})
+    if (r) p.stdin.write(claudeToken + '\n')
+    let err = '', resultErr = ''
+    p.stderr.on('data', (d) => { err = (err + d).slice(-4000) })
     // Live phase from the event stream → frontend spins the matching node in the flow
     const phase = (ph, detail) => ctx.ipc.send('phase', { cwd, phase: ph, detail: detail || '' })
-    phase('session')
-    let obuf = '', lastPhase = 'claude', resultErr = ''
+    let obuf = '', lastPhase = 'claude'
     p.stdout.on('data', (chunk) => {
       obuf += chunk.toString()
       let i
@@ -357,13 +458,28 @@ module.exports = async function setup(ctx) {
         let d
         try { d = JSON.parse(line) } catch (e) { continue }
         if (d.type === 'system') {
-          if (d.subtype === 'init') { lastPhase = 'claude'; phase('claude', 'reading message') }
-          else if (/hook/i.test(d.subtype || '')) {
+          if (d.subtype === 'init') { turnStart(id, L); lastPhase = 'claude'; phase('claude', 'reading message') }
+          else if (d.subtype === 'background_tasks_changed') {
+            const prev = {}
+            for (const t of L.tasks) prev[t.id] = t
+            L.tasks = (Array.isArray(d.tasks) ? d.tasks : []).map((t) => {
+              const tu = L.taskTool[t.task_id]
+              return { id: t.task_id, type: t.task_type || '', description: t.description || '', since: prev[t.task_id] ? prev[t.task_id].since : Date.now(), command: tu ? taskWhat(L.toolIn[tu]) : (prev[t.task_id] && prev[t.task_id].command) || '' }
+            })
+            pushTasks(L)
+            armIdle(id, L)
+          } else if (d.subtype === 'task_started' && d.task_id && d.tool_use_id) {
+            // may come right before or after background_tasks_changed: fill in the command either way
+            L.taskTool[d.task_id] = d.tool_use_id
+            const t = L.tasks.find((x) => x.id === d.task_id)
+            if (t && !t.command) { t.command = taskWhat(L.toolIn[d.tool_use_id]); pushTasks(L) }
+          } else if (/hook/i.test(d.subtype || '')) {
             const ev = d.hook_event || d.hook_event_name || d.event || (d.hook && d.hook.event) || ''
             if (/start|progress/i.test(d.subtype) && ev) phase('hook:' + ev, d.hook_name || '')
-            else phase(lastPhase)
+            else if (busy.has(id)) phase(lastPhase)
           }
         } else if (d.type === 'assistant' && d.message && Array.isArray(d.message.content)) {
+          for (const c of d.message.content) if (c.type === 'tool_use' && c.id) L.toolIn[c.id] = c.input
           const tu = d.message.content.filter((c) => c.type === 'tool_use').pop()
           if (tu) {
             const n = tu.name || ''
@@ -371,35 +487,66 @@ module.exports = async function setup(ctx) {
             phase(lastPhase, n + (summarize(tu.input) ? ' · ' + summarize(tu.input) : ''))
           } else if (d.message.content.some((c) => c.type === 'text')) { lastPhase = 'claude'; phase('claude', 'writing reply') }
           else if (d.message.content.some((c) => c.type === 'thinking')) { lastPhase = 'claude'; phase('claude', 'thinking') }
+        } else if (d.type === 'control_response' && d.response) {
+          const cb = L.replies[d.response.request_id]
+          if (cb) { delete L.replies[d.response.request_id]; cb(d.response.subtype === 'success' ? d.response.response || {} : null, d.response.subtype === 'success' ? null : (d.response.error || 'failed')) }
         } else if (d.type === 'user') { lastPhase = 'claude'; phase('claude', 'reading tool result') }
-        else if (d.type === 'result') { lastPhase = 'stop'; phase('stop', 'turn finished'); if (d.is_error && typeof d.result === 'string') resultErr = d.result }
+        else if (d.type === 'result') {
+          lastPhase = 'stop'
+          phase('stop', 'turn finished')
+          let e = null
+          if (d.is_error) { e = (typeof d.result === 'string' && d.result) || (Array.isArray(d.errors) && d.errors.join('; ')) || d.subtype || 'error'; resultErr = e }
+          turnEnd(id, L, e ? (loginErr(r, e) || e) : null)
+        }
       }
     })
-    const poll = setInterval(() => loadSession({ cwd, id }), 1500)
-    const done = (error) => {
-      clearInterval(poll)
-      ctx.ipc.send('phase', { cwd, phase: error ? 'idle' : 'reply', detail: '' })
+    const finish = (error) => {
+      if (L.ended) return
+      L.ended = true; L.closed = true
+      clearTimeout(L.idle)
+      L.tasks = []
+      turnEnd(id, L, error)
+      clearInterval(L.poll)
       running.delete(id)
       delete runCwd[id]
       delete runProc[id]
-      if (stopped.delete(id)) error = null
-      ctx.ipc.send('send-done', { id, cwd, error })
-      loadSession({ cwd, id, force: true })
-      pushPeople()
+      if (live[id] === L) delete live[id]
+      stopped.delete(id)
+      pushTasks(L)
+      L.done()
       flushQueue(id)
     }
-    p.on('error', (e) => done(e.message))
+    p.on('error', (e) => finish(e.message))
     p.on('close', (code) => {
-      let e = code === 0 ? null : (err.trim().slice(-400) || resultErr || 'exit ' + code)
-      // claude on the host was never signed in (Claude Desktop passes its login per session, it does not sign the CLI in)
-      if (r && /not logged in|please run \/login|invalid api key|oauth token|invalid bearer|401/i.test(err + ' ' + resultErr)) e = claudeToken ? 'The Claude login token was refused on ' + r.dest + ' (expired or revoked). Make a new one with `claude setup-token` and paste it in Add SSH agent → Claude login.' : 'No Claude login for SSH agents yet. Open Add SSH agent → Claude login and paste a token from `claude setup-token`.'
-      done(e)
+      const e = code === 0 || L.closed ? null : (loginErr(r, err + ' ' + resultErr) || err.trim().slice(-400) || resultErr || 'exit ' + code)
+      finish(e)
     })
+    return L
   }
-  // Stop button: end the running `claude -p` of this agent (SIGINT first = like Esc, SIGTERM/SIGKILL if it hangs)
-  ctx.ipc.on('chat-stop', async ({ cwd }) => {
+  // Send a message: written to the session's live process (started first if there is none). While a turn is running it is taken in mid-turn.
+  const run = async (o) => {
+    const { id, text } = o
+    const sig = JSON.stringify([o.effort || '', o.extra || []])
+    let L = live[id]
+    if (L && !L.closed && L.sig !== sig) {
+      // effort / team / tool switches are start flags: restart an idle process to apply them, keep a working one as it is
+      if (!busy.has(id) && !L.tasks.length) { await closeLive(id); L = null; o = { ...o, create: false } }
+    }
+    if (L && L.closed) { await L.exited; L = null; o = { ...o, create: false } }
+    if (L) {
+      // model and permission mode can change on a running process
+      if (MODES.includes(o.mode) && o.mode !== L.mode && !(remoteOf(L.cwd) && o.mode === 'bypassPermissions')) { ctl(L, { subtype: 'set_permission_mode', mode: o.mode }); L.mode = o.mode }
+      if (MODELS.includes(o.model) && o.model !== L.model) { ctl(L, { subtype: 'set_model', model: o.model }); L.model = o.model }
+    } else L = startLive(o, sig)
+    if (!busy.has(id)) { turnStart(id, L); ctx.ipc.send('phase', { cwd: L.cwd, phase: 'session', detail: '' }) }
+    try { L.p.stdin.write(JSON.stringify({ type: 'user', message: { role: 'user', content: text } }) + '\n') } catch (e) { ctx.ipc.send('error', 'Could not send to Claude: ' + e.message) }
+  }
+  const sessionOf = async (cwd) => {
     const store = await getPeople()
-    const id = (store[cwd] && store[cwd].sessionId) || Object.keys(runCwd).find((k) => runCwd[k] === cwd)
+    return (store[cwd] && store[cwd].sessionId) || Object.keys(runCwd).find((k) => runCwd[k] === cwd)
+  }
+  // kill the process (old way, and the fallback when an interrupt is not answered): SIGINT first = like Esc, SIGTERM/SIGKILL if it hangs
+  const hardStop = (id, cwd) => {
     const pr = id && runProc[id]
     if (!pr) return
     stopped.add(id)
@@ -417,8 +564,60 @@ module.exports = async function setup(ctx) {
     sig('SIGINT')
     ctx.setTimeout(() => { if (running.has(id)) sig('SIGTERM') }, 2000)
     ctx.setTimeout(() => { if (running.has(id)) sig('SIGKILL') }, 5000)
+  }
+  // Stop button: interrupt the turn (like Esc). Background tasks keep running; the process stays.
+  ctx.ipc.on('chat-stop', async ({ cwd }) => {
+    const id = await sessionOf(cwd)
+    const L = id && live[id]
+    if (!L || L.closed) return hardStop(id, cwd)
+    if (!busy.has(id)) return
+    stopped.add(id)
+    ctl(L, { subtype: 'interrupt' })
+    ctx.setTimeout(() => { if (busy.has(id) && live[id] === L) hardStop(id, cwd) }, 5000)
   })
-  ctx.ipc.on('send', ({ project, id, cwd, text }) => { if (text && !running.has(id)) run({ id, cwd, text }) })
+  // Stop one background task (a background command or agent) without touching the conversation
+  // Output of a background task that has ended: the tail of its output file (on the host for an SSH agent)
+  ctx.ipc.on('task-output-file', async ({ cwd, file, taskId }) => {
+    const MAX = 60000
+    const reply = (o) => ctx.ipc.send('task-output-file', { taskId, ...o })
+    if (!file || !/\.output$/.test(file)) return reply({ error: 'No output file for this task' })
+    const r = remoteOf(cwd || '')
+    if (r) {
+      const res = await sshExec(r.dest, 'f=' + q(file) + '; [ -f "$f" ] || { echo NOFILE; exit 0; }; wc -c < "$f"; tail -c ' + MAX + ' "$f"', { timeout: 30000 })
+      if (res.code !== 0) return reply({ error: sshFail(res, r.dest) })
+      const i = res.out.indexOf(10)
+      const head = res.out.subarray(0, i < 0 ? res.out.length : i).toString().trim()
+      if (head === 'NOFILE') return reply({ error: 'The output is gone (Claude Code keeps it in a temporary folder)' })
+      const total = Number(head) || 0
+      return reply({ output: res.out.subarray(i + 1).toString('utf8'), total, truncated: total > MAX })
+    }
+    try {
+      const total = fs.statSync(file).size
+      const fd = fs.openSync(file, 'r')
+      const len = Math.min(total, MAX)
+      const buf = Buffer.alloc(len)
+      fs.readSync(fd, buf, 0, len, total - len)
+      fs.closeSync(fd)
+      reply({ output: buf.toString('utf8'), total, truncated: total > MAX })
+    } catch (e) { reply({ error: e.code === 'ENOENT' ? 'The output is gone (Claude Code keeps it in a temporary folder)' : String(e.message || e) }) }
+  })
+  // Live output of a background task (the panel polls it while it is open)
+  ctx.ipc.on('bg-output', async ({ cwd, taskId }) => {
+    const id = await sessionOf(cwd)
+    const L = id && live[id]
+    if (!L || L.closed || !taskId) return ctx.ipc.send('bg-output', { cwd, taskId, error: 'The task is no longer running' })
+    ctl(L, { subtype: 'get_task_output', task_id: taskId }, (res, error) => {
+      if (error) return ctx.ipc.send('bg-output', { cwd, taskId, error: String(error) })
+      const out = String(res.output || '')
+      ctx.ipc.send('bg-output', { cwd, taskId, output: out.length > 60000 ? out.slice(-60000) : out, total: res.total_bytes || out.length, truncated: !!res.truncated || out.length > 60000 })
+    })
+  })
+  ctx.ipc.on('bg-stop', async ({ cwd, taskId }) => {
+    const id = await sessionOf(cwd)
+    const L = id && live[id]
+    if (L && !L.closed && taskId) ctl(L, { subtype: 'stop_task', task_id: taskId })
+  })
+  ctx.ipc.on('send', ({ project, id, cwd, text }) => { if (text && (!running.has(id) || live[id])) run({ id, cwd, text }) })
 
   const getPeople = async () => {
     let store = {}
@@ -727,7 +926,6 @@ module.exports = async function setup(ctx) {
       ctx.ipc.send('image-data', { path: p, dataUrl: 'data:' + imgMime(p) + ';base64,' + fs.readFileSync(p).toString('base64') })
     } catch (e) { ctx.ipc.send('image-data', { path: p, error: 'could not read image' }) }
   })
-  const rootNoted = new Set() // hosts already told about the root → auto mode switch
   const queued = {} // session id -> message sent while Claude was still busy: runs when the current one ends
   const chatSend = async ({ cwd, text, name, mode, model, effort, images }, fromQueue) => {
     if (!text || !cwd) return
@@ -740,7 +938,6 @@ module.exports = async function setup(ctx) {
       const res = await sshExec(r.dest, '[ -d ' + q(r.path) + ' ] && echo D; ' + (sid ? '[ -f ' + rSessFile(r.path, sid) + ' ] && echo F; ' : '') + '[ "$(id -u)" = 0 ] && [ -z "$IS_SANDBOX" ] && echo R; true', { timeout: 25000 })
       if (res.code !== 0) return ctx.ipc.send('error', sshFail(res, r.dest))
       rstate = res.out.toString()
-      if (/R/.test(rstate) && mode === 'bypassPermissions' && !rootNoted.has(r.dest)) { rootNoted.add(r.dest); ctx.ipc.send('notice', 'You log in to ' + r.dest + ' as root, where Claude Code does not allow bypass permissions. This agent runs in Auto mode there.') }
       if (!/D/.test(rstate)) return ctx.ipc.send('error', 'The folder of this agent no longer exists on ' + r.dest)
     }
     const files = fromQueue ? [] : r ? await saveImagesRemote(r.dest, images) : saveImages(images)
@@ -756,21 +953,23 @@ module.exports = async function setup(ctx) {
       await ctx.storage.set('people', JSON.stringify(store))
       pushPeople()
     }
-    if (running.has(b.sessionId)) { queued[b.sessionId] = { cwd, text, name, mode, model, effort }; return ctx.ipc.send('notice', 'Claude is busy (possibly waiting for a background command). Your message will be sent as soon as it finishes, or press Stop to send it now.') }
+    if (running.has(b.sessionId) && !live[b.sessionId]) { queued[b.sessionId] = { cwd, text, name, mode, model, effort }; return ctx.ipc.send('notice', 'This session is still running from before a reload (or in Terminal). Your message will be sent as soon as it finishes.') }
     // the id is stored but Claude Code never wrote its file (empty terminal session, failed first run…): --resume would fail with
     // "No conversation found", so start it again under the same id instead
     if (!create && !(r ? /F/.test(rstate) : fs.existsSync(path.join(proj, enc(cwd), b.sessionId + '.jsonl')))) create = true
-    run({ id: b.sessionId, cwd, text, create, name: b.name, mode, model, effort, extra: [...(await teamArgs(cwd)), ...offArgs(store[cwd])] })
+    await run({ id: b.sessionId, cwd, text, create: create && !live[b.sessionId], name: b.name, mode, model, effort, extra: [...(await teamArgs(cwd)), ...offArgs(store[cwd])] })
   }
   ctx.ipc.on('chat-send', (d) => chatSend(d, false))
-  const flushQueue = (id) => { const q = queued[id]; if (q) { delete queued[id]; chatSend(q, true).then(() => ctx.ipc.send('running-list', Object.keys(runCwd).map((k) => runCwd[k]))) } }
+  const flushQueue = (id) => { const q = queued[id]; if (q) { delete queued[id]; chatSend(q, true).then(() => ctx.ipc.send('running-list', busyList())) } }
   // /clear: `claude -p` cannot clear a conversation, so the app starts a fresh session for this agent
   // (the old session file stays on disk, like Claude Code's own /clear)
   ctx.ipc.on('chat-clear', async ({ cwd }) => {
     const store = await getPeople()
     if (!store[cwd]) return
     const b = store[cwd]
-    if (b.sessionId && running.has(b.sessionId)) return ctx.ipc.send('error', 'Claude is replying, wait a moment and then run /clear')
+    if (b.sessionId && busy.has(b.sessionId)) return ctx.ipc.send('error', 'Claude is replying, wait a moment and then run /clear')
+    if (b.sessionId && live[b.sessionId] && live[b.sessionId].tasks.length) return ctx.ipc.send('error', 'A background task of this session is still running: stop it first, then run /clear')
+    if (b.sessionId && live[b.sessionId]) closeLive(b.sessionId)
     store[cwd] = { ...b, sessionId: null, name: null }
     await ctx.storage.set('people', JSON.stringify(store))
     pushPeople()
@@ -1284,7 +1483,7 @@ module.exports = async function setup(ctx) {
       }
       Object.assign(info, { models: Object.keys(models), userMsgs, assistantMsgs, toolCalls, inTok, outTok, cacheRead, cacheWrite, lastCtx })
     } catch (e) {}
-    info.running = running.has(b.sessionId)
+    info.running = busy.has(b.sessionId)
     ctx.ipc.send('session-info', info)
   })
 
@@ -1372,7 +1571,8 @@ module.exports = async function setup(ctx) {
       args.push('--session-id', b.sessionId, '--name', b.name)
       pushPeople()
     }
-    if (running.has(b.sessionId)) return ctx.ipc.send('term-exit', { cwd, error: 'The session is running in chat mode, wait for the reply to finish, then open Terminal' })
+    if (live[b.sessionId] && !busy.has(b.sessionId) && !live[b.sessionId].tasks.length) await closeLive(b.sessionId)
+    if (running.has(b.sessionId)) return ctx.ipc.send('term-exit', { cwd, error: live[b.sessionId] && !busy.has(b.sessionId) ? 'A background task of this session is still running in chat mode: stop it first, then open Terminal' : 'The session is running in chat mode, wait for the reply to finish, then open Terminal' })
     const bin = fs.existsSync(path.join(ctx.homePath, '.local', 'bin', 'claude')) ? path.join(ctx.homePath, '.local', 'bin', 'claude') : 'claude'
     args.push(...(await teamArgs(cwd)), ...offArgs(store[cwd]))
     const p = ctx.childProcess.spawn('python3', [ptyFile, fs.existsSync(cwd) ? cwd : ctx.homePath, bin, ...args], {
@@ -1409,6 +1609,71 @@ module.exports = async function setup(ctx) {
   ctx.ipc.on('term-close', ({ cwd }) => { const t = terms[cwd]; if (t) { t.closing = true; try { t.p.stdin.end() } catch (e) {} ; ctx.setTimeout(() => { try { t.p.kill() } catch (e) {} }, 1500) } })
   ctx.ipc.on('term-list', () => ctx.ipc.send('term-list', Object.keys(terms)))
 
+  // ── Shell terminals (bottom dock, like VS Code): any number of login shells per agent folder, keyed by tab id ──
+  const shells = {} // id -> { p, buf: Buffer[], size, cwd }
+  // ── Shell prompt: the Oh My Posh look (ohmyposh.dev) for local zsh and for remote bash / zsh (SSH agents). The user's files are never changed:
+  // zsh gets a ZDOTDIR whose rc files load the real ones from $HOME first, bash gets --rcfile; the prompt is only replaced while it is still the default one.
+  const ZSH_PROMPT = "# Agent Desk prompt (bash / zsh): an Oh My Posh theme, plain style, two lines.\n#   <icon> user on <folder> ~/full/path  <upstream><branch> [<stash> n]\n#   [<root icon>] #\nif [ -n \"$ZSH_VERSION\" ]; then __nd_o='%{'; __nd_c='%}'; else __nd_o='\\['; __nd_c='\\]'; fi\n__nd_esc() { REPLY=\"$__nd_o\"$'\\e['\"$1\"m\"$__nd_c\"; }\n__nd_esc '38;2;69;241;194'; __nd_fS=$REPLY    # session  #45F1C2\n__nd_esc '38;2;12;160;216'; __nd_fP=$REPLY    # path     #0CA0D8\n__nd_esc '38;2;20;165;174'; __nd_fG=$REPLY    # git      #14A5AE\n__nd_esc '38;2;205;94;66'; __nd_fR=$REPLY     # root     #cd5e42\n__nd_esc '38;2;205;66;119'; __nd_fH=$REPLY    # #        #CD4277\n__nd_esc '0'; __nd_rs=$REPLY\n__nd_prompt() {\n  local p b x up n\n  if [ -n \"$ZSH_VERSION\" ]; then local u='%n' w='%~'; else local u='\\u' w='\\w'; fi\n  # over SSH: user@<server IP> (the address this SSH session reached, from $SSH_CONNECTION = client port server port)\n  if [ -n \"$SSH_CONNECTION\" ]; then x=${SSH_CONNECTION#* * }; u+=\"@${x%% *}\"; fi\n  p=\"$__nd_fS\"$'\ueb99'\" $u on$__nd_fP \"$'\uf07b'\" $w \"\n  [ -n \"$__nd_shown\" ] && p=$'\\n'\"$p\"; __nd_shown=1 # a blank line between the last output and the next prompt\n  b=$(git symbolic-ref --short -q HEAD 2>/dev/null)\n  if [ -n \"$b\" ] || x=$(git rev-parse --short HEAD 2>/dev/null); then\n    case \"$(git config --get remote.origin.url 2>/dev/null)\" in\n      '') up='' ;; *github*) up=$'\uf408 ' ;; *gitlab*) up=$'\uf296 ' ;; *bitbucket*) up=$'\uf171 ' ;; *dev.azure*|*visualstudio*) up=$'\uebe8 ' ;; *) up=$'\ue5fb ' ;;\n    esac\n    if [ -n \"$b\" ]; then b=$'\ue0a0 '\"$b\"; else b=$'\uf417 '\"$x\"; fi\n    b=${b//[\\`\\$\\\\%]/}\n    n=$(git rev-list --walk-reflogs --count refs/stash 2>/dev/null)\n    [ \"${n:-0}\" -gt 0 ] 2>/dev/null && b+=\" \"$'\ueb4b'\" $n\"\n    p+=\"$__nd_fG$up$b \"\n  fi\n  p+=\"$__nd_rs\"$'\\n'\n  [ \"$EUID\" = 0 ] && p+=\"$__nd_fR\"$'\ue3bf'\" \"\n  p+=\"$__nd_fH# $__nd_rs\"\n  if [ -n \"$ZSH_VERSION\" ]; then PROMPT=$p; RPROMPT=''; else PS1=$p; fi\n}\nautoload -Uz add-zsh-hook\nadd-zsh-hook precmd __nd_prompt\n"
+  const BASH_PROMPT = "# Agent Desk bash rc: load the user's own login files first, then (only while PS1 is still a distro default) the Oh My Posh theme prompt.\n[ -r /etc/profile ] && . /etc/profile\nif [ -r \"$HOME/.bash_profile\" ]; then . \"$HOME/.bash_profile\"; elif [ -r \"$HOME/.bash_login\" ]; then . \"$HOME/.bash_login\"; elif [ -r \"$HOME/.profile\" ]; then . \"$HOME/.profile\"; fi\ncase \"$PS1\" in *'\\u@\\h'*|'\\s-\\v\\$ '|'') ;; *) return 0 2>/dev/null ;; esac\n# Agent Desk prompt (bash / zsh): an Oh My Posh theme, plain style, two lines.\n#   <icon> user on <folder> ~/full/path  <upstream><branch> [<stash> n]\n#   [<root icon>] #\nif [ -n \"$ZSH_VERSION\" ]; then __nd_o='%{'; __nd_c='%}'; else __nd_o='\\['; __nd_c='\\]'; fi\n__nd_esc() { REPLY=\"$__nd_o\"$'\\e['\"$1\"m\"$__nd_c\"; }\n__nd_esc '38;2;69;241;194'; __nd_fS=$REPLY    # session  #45F1C2\n__nd_esc '38;2;12;160;216'; __nd_fP=$REPLY    # path     #0CA0D8\n__nd_esc '38;2;20;165;174'; __nd_fG=$REPLY    # git      #14A5AE\n__nd_esc '38;2;205;94;66'; __nd_fR=$REPLY     # root     #cd5e42\n__nd_esc '38;2;205;66;119'; __nd_fH=$REPLY    # #        #CD4277\n__nd_esc '0'; __nd_rs=$REPLY\n__nd_prompt() {\n  local p b x up n\n  if [ -n \"$ZSH_VERSION\" ]; then local u='%n' w='%~'; else local u='\\u' w='\\w'; fi\n  # over SSH: user@<server IP> (the address this SSH session reached, from $SSH_CONNECTION = client port server port)\n  if [ -n \"$SSH_CONNECTION\" ]; then x=${SSH_CONNECTION#* * }; u+=\"@${x%% *}\"; fi\n  p=\"$__nd_fS\"$'\ueb99'\" $u on$__nd_fP \"$'\uf07b'\" $w \"\n  [ -n \"$__nd_shown\" ] && p=$'\\n'\"$p\"; __nd_shown=1 # a blank line between the last output and the next prompt\n  b=$(git symbolic-ref --short -q HEAD 2>/dev/null)\n  if [ -n \"$b\" ] || x=$(git rev-parse --short HEAD 2>/dev/null); then\n    case \"$(git config --get remote.origin.url 2>/dev/null)\" in\n      '') up='' ;; *github*) up=$'\uf408 ' ;; *gitlab*) up=$'\uf296 ' ;; *bitbucket*) up=$'\uf171 ' ;; *dev.azure*|*visualstudio*) up=$'\uebe8 ' ;; *) up=$'\ue5fb ' ;;\n    esac\n    if [ -n \"$b\" ]; then b=$'\ue0a0 '\"$b\"; else b=$'\uf417 '\"$x\"; fi\n    b=${b//[\\`\\$\\\\%]/}\n    n=$(git rev-list --walk-reflogs --count refs/stash 2>/dev/null)\n    [ \"${n:-0}\" -gt 0 ] 2>/dev/null && b+=\" \"$'\ueb4b'\" $n\"\n    p+=\"$__nd_fG$up$b \"\n  fi\n  p+=\"$__nd_rs\"$'\\n'\n  [ \"$EUID\" = 0 ] && p+=\"$__nd_fR\"$'\ue3bf'\" \"\n  p+=\"$__nd_fH# $__nd_rs\"\n  if [ -n \"$ZSH_VERSION\" ]; then PROMPT=$p; RPROMPT=''; else PS1=$p; fi\n}\nPROMPT_COMMAND=\"__nd_prompt${PROMPT_COMMAND:+; $PROMPT_COMMAND}\"\n"
+  const zfwd = (f) => '__nd_z=$ZDOTDIR; ZDOTDIR="$HOME"; [[ -r "$HOME/' + f + '" ]] && source "$HOME/' + f + '"; ZDOTDIR=$__nd_z; unset __nd_z\n'
+  const zshrcFor = (promptPath) => 'ZDOTDIR="$HOME"; [[ -r "$HOME/.zshrc" ]] && source "$HOME/.zshrc"\n' +
+    "if [[ \"$PROMPT\" == '%n@%m %1~ %# ' || \"$PROMPT\" == '%m%# ' ]]; then source " + promptPath + "; fi\n"
+  // remote: write the files to ~/.nonla-agent-desk/shell on the host (base64, so no quoting trouble), then start the user's login shell with them
+  const b64 = (t) => Buffer.from(t).toString('base64')
+  const RSHELL_DIR = '"$HOME/.nonla-agent-desk/shell"'
+  const rShellCmd = (rpath) => {
+    const files = { '.zshenv': zfwd('.zshenv'), '.zprofile': zfwd('.zprofile'), '.zshrc': zshrcFor('"$HOME/.nonla-agent-desk/shell/prompt.zsh"'), 'prompt.zsh': ZSH_PROMPT, 'bashrc': BASH_PROMPT }
+    return 'D=' + RSHELL_DIR + '; mkdir -p "$D" && ' + Object.keys(files).map((f) => "printf %s '" + b64(files[f]) + "' | base64 -d > \"$D/" + f + '"').join(' && ') + '; ' +
+      'cd ' + rq(rpath) + ' 2>/dev/null || cd; case "${SHELL##*/}" in zsh) ZDOTDIR="$D" exec zsh -l ;; bash) exec bash --rcfile "$D/bashrc" -i ;; *) exec "${SHELL:-/bin/sh}" -l ;; esac'
+  }
+  // Local zsh gets a colorful prompt without touching the user's files: ZDOTDIR points to a folder whose rc files load the real ones from $HOME first.
+  // The prompt is only recolored when it is still zsh's default one (a custom prompt, oh-my-zsh, p10k… is left alone).
+  const zdot = path.join(ctx.homePath, '.nonla-desk', 'agent-desk', 'zsh')
+  try {
+    fs.mkdirSync(zdot, { recursive: true })
+    fs.writeFileSync(path.join(zdot, '.zshenv'), zfwd('.zshenv'))
+    fs.writeFileSync(path.join(zdot, '.zprofile'), zfwd('.zprofile'))
+    fs.writeFileSync(path.join(zdot, 'prompt.zsh'), ZSH_PROMPT)
+    fs.writeFileSync(path.join(zdot, '.zshrc'), zshrcFor(JSON.stringify(path.join(zdot, 'prompt.zsh'))))
+  } catch (e) { ctx.log('zsh prompt setup failed', e.message) }
+  ctx.ipc.on('sh-open', ({ id, cwd, cols, rows }) => {
+    if (!id || !cwd) return
+    const old = shells[id]
+    if (old) { // tab re-mounted (agent switched): replay what it printed so far
+      ctx.ipc.send('sh-data', { id, reset: true, b64: Buffer.concat(old.buf).toString('base64') })
+      if (cols && rows) old.p.stdin.write(frame('r', Buffer.from([rows >> 8, rows & 255, cols >> 8, cols & 255])))
+      return
+    }
+    const r = remoteOf(cwd)
+    if (!r && !fs.existsSync(cwd)) return ctx.ipc.send('sh-exit', { id, error: 'The folder of this agent no longer exists' })
+    // SSH agent: a real remote login shell in the agent's folder, over ssh in the PTY (reuses the agent's shared connection when it is up)
+    const cmd = r
+      ? ['ssh', ...sshArgs(r.dest, true, false), rShellCmd(r.path)]
+      : [process.env.SHELL || '/bin/zsh', '-l']
+    const isZsh = !r && /zsh$/.test(cmd[0])
+    const p = ctx.childProcess.spawn('python3', [ptyFile, r ? ctx.homePath : cwd, ...cmd], {
+      env: { CLICOLOR: '1', LSCOLORS: 'exfxcxdxbxegedabagexex', LANG: 'en_US.UTF-8', ...process.env, ...(isZsh ? { ZDOTDIR: zdot } : {}), TERM: 'xterm-256color', COLORTERM: 'truecolor', PTY_COLS: String(cols || 100), PTY_ROWS: String(rows || 12) },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    const rec = { p, buf: [], size: 0, cwd }
+    shells[id] = rec
+    const onOut = (chunk) => {
+      rec.buf.push(chunk); rec.size += chunk.length
+      while (rec.size > TERM_KEEP && rec.buf.length > 1) rec.size -= rec.buf.shift().length
+      ctx.ipc.send('sh-data', { id, b64: chunk.toString('base64') })
+    }
+    p.stdout.on('data', onOut)
+    p.stderr.on('data', onOut)
+    p.on('close', (code) => { if (shells[id] === rec) delete shells[id]; ctx.ipc.send('sh-exit', { id, code }) })
+    p.on('error', (e) => ctx.ipc.send('sh-exit', { id, error: 'Could not run python3: ' + e.message }))
+  })
+  ctx.ipc.on('sh-input', ({ id, data }) => { const t = shells[id]; if (t && data) t.p.stdin.write(frame('d', Buffer.from(data, 'utf8'))) })
+  ctx.ipc.on('sh-resize', ({ id, cols, rows }) => {
+    const t = shells[id]
+    if (t && cols > 0 && rows > 0) t.p.stdin.write(frame('r', Buffer.from([rows >> 8, rows & 255, cols >> 8, cols & 255])))
+  })
+  ctx.ipc.on('sh-close', ({ id }) => { const t = shells[id]; if (t) { delete shells[id]; try { t.p.stdin.end() } catch (e) {} ; ctx.setTimeout(() => { try { t.p.kill() } catch (e) {} }, 1000) } })
+
   ctx.ipc.on('load', push)
   ctx.ipc.on('load-projects', pushProjects)
   ctx.ipc.on('open-url', ({ url }) => { if (/^https?:\/\//.test(url)) ctx.shell.openExternal(url) })
@@ -1438,7 +1703,7 @@ module.exports = async function setup(ctx) {
 
   // ── Reload survivors: a `claude -p` started by a previous backend keeps running after the backend is restarted.
   // Adopt it, so the UI shows it as busy, keeps following its session file and does not let a second run start on the same session.
-  ctx.ipc.on('running-list', () => ctx.ipc.send('running-list', Object.keys(runCwd).map((id) => runCwd[id])))
+  ctx.ipc.on('running-list', () => { ctx.ipc.send('running-list', busyList()); for (const id of Object.keys(live)) pushTasks(live[id]) })
   const adoptOrphans = async () => {
     const store = await getPeople()
     const byId = {}
@@ -1449,7 +1714,7 @@ module.exports = async function setup(ctx) {
       if (!m) continue
       const pid = Number(m[1]), id = m[2], cwd = byId[id]
       if (!cwd || running.has(id)) continue
-      running.add(id); runCwd[id] = cwd; runProc[id] = { pid }
+      running.add(id); busy.add(id); runCwd[id] = cwd; runProc[id] = { pid }
       ctx.log('adopted running session', id, 'pid', pid)
       ctx.ipc.send('phase', { cwd, phase: 'claude', detail: 'running (resumed after reload)' })
       const poll = setInterval(() => {
@@ -1457,7 +1722,7 @@ module.exports = async function setup(ctx) {
         let alive = true
         try { process.kill(pid, 0) } catch (e) { alive = false }
         if (alive) return
-        clearInterval(poll); running.delete(id); delete runCwd[id]; delete runProc[id]; stopped.delete(id)
+        clearInterval(poll); running.delete(id); busy.delete(id); delete runCwd[id]; delete runProc[id]; stopped.delete(id)
         ctx.ipc.send('phase', { cwd, phase: 'reply', detail: '' })
         ctx.ipc.send('send-done', { id, cwd, error: null })
         loadSession({ cwd, id, force: true })
@@ -1468,5 +1733,5 @@ module.exports = async function setup(ctx) {
   }
   adoptOrphans().catch((e) => ctx.log('adopt failed', e.message))
   ctx.log('Agent Desk backend ready:', dir)
-  return () => { if (setupProc) { try { setupProc.kill() } catch (e) {} } ; for (const k of Object.keys(terms)) { try { terms[k].p.kill() } catch (e) {} } ; ctx.log('cleanup') }
+  return () => { if (setupProc) { try { setupProc.kill() } catch (e) {} } ; for (const k of Object.keys(terms)) { try { terms[k].p.kill() } catch (e) {} } ; for (const k of Object.keys(shells)) { try { shells[k].p.kill() } catch (e) {} } ; ctx.log('cleanup') }
 }

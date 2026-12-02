@@ -2,6 +2,7 @@ import { useState as useStateR, useEffect as useEffectR, useRef as useRefR, useL
 import 'https://cdn.jsdelivr.net/npm/@xterm/xterm@6.0.0/css/xterm.css'
 import { Terminal } from '@xterm/xterm@6.0.0'
 import { FitAddon } from '@xterm/addon-fit@0.11.0'
+import { WebglAddon } from '@xterm/addon-webgl@0.19.0'
 import 'https://cdn.jsdelivr.net/npm/devnonla-ui@0.20.5/dist/nonla-ui.css'
 import 'https://cdn.jsdelivr.net/npm/@xyflow/react@12.12.0/dist/style.css'
 import { ReactFlow, Background, Controls, Handle, Position, MarkerType } from '@xyflow/react@12.12.0'
@@ -213,11 +214,23 @@ function MonacoView({ path, content, original, dark, onEdit, onSave, readOnly })
 // ── Embedded terminal running interactive `claude` (PTY lives in the backend) ──
 const b64bytes = (b64) => { const s = atob(b64); const a = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) a[i] = s.charCodeAt(i); return a }
 const TERM_THEMES = {
-  dark: { background: '#1d1f23', foreground: '#d7dae0', cursor: '#d97757', selectionBackground: 'rgba(217,119,87,.35)' },
+  dark: {}, // filled below (Solarized Dark)
   light: { background: '#ffffff', foreground: '#2b2f36', cursor: '#c8613f', selectionBackground: 'rgba(217,119,87,.28)',
     black: '#2b2f36', red: '#c0392b', green: '#1e7e34', yellow: '#9a6700', blue: '#1f5fbf', magenta: '#8e44ad', cyan: '#0e7490', white: '#6b7280',
     brightBlack: '#6b7280', brightRed: '#d9534f', brightGreen: '#28a745', brightYellow: '#b8860b', brightBlue: '#2f7de1', brightMagenta: '#a855c7', brightCyan: '#0891b2', brightWhite: '#9ca3af' },
 }
+// Powerline / Nerd Font glyphs (prompt separators, git icon) as a fallback font next to the normal monospace one
+try { const st = document.createElement('style'); st.textContent = "@font-face{font-family:'Symbols Nerd Font Mono';src:url(https://cdn.jsdelivr.net/gh/ryanoasis/nerd-fonts@v3.2.1/patched-fonts/NerdFontsSymbolsOnly/SymbolsNerdFontMono-Regular.ttf) format('truetype');font-display:swap}"; document.head.appendChild(st) } catch (e) {}
+// WebGL renderer: draws powerline arrows and box-drawing chars itself so they fill the whole cell (the DOM renderer uses font glyphs that leave gaps).
+// Falls back to the DOM renderer when WebGL is not available or its context is lost.
+const loadGl = (term) => { try { const gl = new WebglAddon(); gl.onContextLoss(() => { try { gl.dispose() } catch (e) {} }); term.loadAddon(gl) } catch (e) {} }
+// Terminal color scheme: Oh My Posh (ohmyposh.dev hero) — #151515 background, #e0def4 text, yellow / orange / blue / teal accents.
+const mk = (bg, fg, cur, sel, a) => ({ background: bg, foreground: fg, cursor: cur, cursorAccent: bg, selectionBackground: sel,
+  black: a[0], red: a[1], green: a[2], yellow: a[3], blue: a[4], magenta: a[5], cyan: a[6], white: a[7],
+  brightBlack: a[8], brightRed: a[9], brightGreen: a[10], brightYellow: a[11], brightBlue: a[12], brightMagenta: a[13], brightCyan: a[14], brightWhite: a[15] })
+Object.assign(TERM_THEMES.dark, mk('#151515', '#e0def4', '#e0def4', 'rgba(75,149,233,.35)',
+  ['#262b44', '#e5534b', '#59c9a5', '#f3ae35', '#4b95e9', '#c386f1', '#5ccfe6', '#e0def4', '#6b6f8a', '#ff6b6b', '#7ee0bf', '#ffc85c', '#6aaaf2', '#d6a4ff', '#8de3f0', '#ffffff']))
+const TERM_UI = { border: '#2b2b2b', tab: '#2b2b2b', mute: '#8b8b99', text: '#e0def4', accent: '#f3ae35' }
 function TermView({ ctx, cwd, onExit, light }) {
   const box = useRefR(null)
   const termRef = useRefR(null)
@@ -231,7 +244,7 @@ function TermView({ ctx, cwd, onExit, light }) {
   useEffectR(() => {
     setExited(null)
     ridRef.current = null
-    const term = new Terminal({ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 13, lineHeight: 1.15, cursorBlink: true, allowProposedApi: true, scrollback: 5000,
+    const term = new Terminal({ fontFamily: "ui-monospace, SFMono-Regular, Menlo, 'Symbols Nerd Font Mono', monospace", fontSize: 13, lineHeight: 1.15, cursorBlink: true, allowProposedApi: true, scrollback: 5000,
       theme: TERM_THEMES[light ? 'light' : 'dark'], minimumContrastRatio: light ? 5 : 1 })
     termRef.current = term
     // Answer color queries (OSC 10 = foreground, OSC 11 = background) so Claude Code's "auto" theme sees the real colors
@@ -244,6 +257,7 @@ function TermView({ ctx, cwd, onExit, light }) {
     const fit = new FitAddon()
     term.loadAddon(fit)
     term.open(box.current)
+    loadGl(term)
     try { fit.fit() } catch (e) {}
     term.focus()
     const offs = [
@@ -258,6 +272,7 @@ function TermView({ ctx, cwd, onExit, light }) {
         else setExited(d.error || ('Claude exited right after starting' + (d.code ? ' (code ' + d.code + ')' : '')))
       }),
     ]
+    const imeOff = attachImeFix(term, box.current)
     const sub = term.onData((data) => ctx.ipc.send('term-input', { cwd, data }))
     ctx.ipc.send('term-open', { cwd, cols: term.cols, rows: term.rows, light: !!light })
     let t = null
@@ -266,13 +281,13 @@ function TermView({ ctx, cwd, onExit, light }) {
       t = setTimeout(() => { try { fit.fit() } catch (e) {} ; ctx.ipc.send('term-resize', { cwd, cols: term.cols, rows: term.rows }) }, 80)
     })
     ro.observe(box.current)
-    return () => { offs.forEach((o) => o && o()); oscH.forEach((h) => h && h.dispose()); sub.dispose(); ro.disconnect(); clearTimeout(t); term.dispose() }
+    return () => { offs.forEach((o) => o && o()); oscH.forEach((h) => h && h.dispose()); sub.dispose(); imeOff(); ro.disconnect(); clearTimeout(t); term.dispose() }
   }, [cwd, run])
   return (
     <div style={{ position: 'relative', flex: 1, minHeight: 0, background: TERM_THEMES[light ? 'light' : 'dark'].background, padding: '6px 0 0 8px', overflow: 'hidden', borderTop: light ? '1px solid var(--border)' : 'none' }}>
       <div ref={box} style={{ width: '100%', height: '100%' }} />
       {exited ? (
-        <div style={{ position: 'absolute', left: 0, right: 0, bottom: 0, display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px', background: 'rgba(29,31,35,.92)', color: '#d7dae0', fontSize: 13, borderTop: '1px solid #33363c' }}>
+        <div style={{ position: 'absolute', left: 0, right: 0, bottom: 0, display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px', background: 'rgba(26,27,38,.92)', color: '#d7dae0', fontSize: 13, borderTop: '1px solid #33363c' }}>
           <span style={{ flex: 1 }}>{exited}</span>
           <button type="button" onClick={() => setRun((n) => n + 1)} style={{ border: 'none', borderRadius: 8, padding: '5px 12px', background: '#d97757', color: '#fff', cursor: 'pointer', fontFamily: 'inherit', fontSize: 13 }}>Run again</button>
         </div>
@@ -280,7 +295,184 @@ function TermView({ ctx, cwd, onExit, light }) {
     </div>
   )
 }
-const TEAM_COLORS = ['#d97757', '#2563eb', '#16a34a', '#9333ea', '#db2777', '#0d9488', '#ca8a04', '#64748b']
+// ── Bottom terminal dock (like VS Code): several shell tabs per agent folder, toggled with Ctrl+` ──
+// Vietnamese / Telex IMEs (macOS) type into xterm's hidden textarea with `insertText` and then `insertReplacementText` (the whole word each time,
+// "l" -> "ll"), never with composition events, so xterm sends only the first letter. Like other apps: keep the word being typed as underlined text
+// at the cursor and send it to the terminal only when it ends (space, punctuation, Enter, Tab, arrows…). Backspace edits the underlined word.
+// Listens on the xterm container in the capture phase, so it runs before xterm's own handlers on the textarea.
+function attachImeFix(term, host) {
+  const ta = term.textarea
+  const par = host && host.parentNode
+  if (!ta || !par) return () => {}
+  let pend = '', ime = false, swallowUntil = 0, swallowKey = '', passed = 0 // passed = chars of the textarea already sent to the shell as plain keys (the first letter of a word is not an IME key)
+  const ov = document.createElement('div')
+  ov.style.cssText = 'position:absolute;display:none;z-index:6;pointer-events:none;white-space:pre;font:13px ui-monospace,SFMono-Regular,Menlo,monospace;text-decoration:underline;text-decoration-color:' + TERM_THEMES.dark.blue + ';text-decoration-thickness:2px;text-underline-offset:3px;color:' + TERM_THEMES.dark.foreground + ';background:' + TERM_THEMES.dark.background
+  par.appendChild(ov)
+  const paint = () => {
+    if (!pend) { ov.style.display = 'none'; return }
+    const scr = host.querySelector('.xterm-screen')
+    if (!scr) return
+    // exact cell size from xterm's renderer when available, else from the screen size
+    let d = null
+    try { d = term._core._renderService.dimensions.css.cell } catch (e) {}
+    const sr = scr.getBoundingClientRect(), pr = par.getBoundingClientRect()
+    const cw = d && d.width ? d.width : sr.width / (term.cols || 1), ch = d && d.height ? d.height : sr.height / (term.rows || 1)
+    const b = term.buffer.active
+    ov.textContent = pend
+    // best: the cursor cell xterm really drew (exact pixels, same font); fallback: computed from the cell size
+    const cel = host.querySelector('.xterm-rows .xterm-cursor'), rows = host.querySelector('.xterm-rows')
+    if (rows) { const cs = getComputedStyle(rows); ov.style.fontFamily = cs.fontFamily; ov.style.fontSize = cs.fontSize; ov.style.letterSpacing = cs.letterSpacing }
+    else { ov.style.fontFamily = term.options.fontFamily; ov.style.fontSize = term.options.fontSize + 'px' }
+    if (cel) {
+      const r = cel.getBoundingClientRect()
+      ov.style.left = r.left - pr.left + 'px'; ov.style.top = r.top - pr.top + 'px'; ov.style.height = r.height + 'px'; ov.style.lineHeight = r.height + 'px'
+    } else {
+      ov.style.left = sr.left - pr.left + b.cursorX * cw + 'px'; ov.style.top = sr.top - pr.top + b.cursorY * ch + 'px'; ov.style.height = ch + 'px'; ov.style.lineHeight = ch + 'px'
+    }
+    ov.style.display = 'block'
+  }
+  const paintSoon = () => { paint(); requestAnimationFrame(paint); setTimeout(paint, 60) } // the shell's echo of what we just sent moves the cursor a moment later
+  const commit = () => { const t = pend; pend = ''; passed = 0; ta.value = ''; paint(); if (t) term.input(t, true) }
+  const onBefore = (e) => {
+    if (Date.now() < swallowUntil && (typeof e.data !== 'string' || e.data.length > 1 || e.data === swallowKey)) { e.stopImmediatePropagation(); return } // IME echo of a key onKey already sent
+    if (!ime) { if (e.inputType === 'insertText' && typeof e.data === 'string') passed = e.data.length; return } // not an IME key: leave it to xterm (and remember what it sent)
+    let nw = null
+    // the IME's data is the word being typed (it replaces its own marked range, not the whole textarea)
+    if (e.inputType === 'insertText' && typeof e.data === 'string') nw = pend + e.data
+    else if (e.inputType === 'insertReplacementText' && typeof e.data === 'string') nw = e.data
+    else if (e.inputType === 'deleteContentBackward') nw = pend.slice(0, -1)
+    if (nw === null) return
+    if (passed) { term.input('\x7f'.repeat(passed), true); passed = 0 } // take back the first letter xterm already sent; the whole word follows
+    e.stopImmediatePropagation()
+    if (/[^\p{L}\p{M}]/u.test(nw)) { pend = nw; setTimeout(commit, 0); return } // a digit or punctuation ends the word
+    pend = nw; paintSoon()
+  }
+  const onInput = (e) => { if (Date.now() < swallowUntil && (typeof e.data !== 'string' || e.data.length > 1 || e.data === swallowKey)) { e.stopImmediatePropagation(); return } if (ime && (e.inputType === 'insertText' || e.inputType === 'insertReplacementText' || e.inputType === 'deleteContentBackward')) e.stopImmediatePropagation() }
+  const onKey = (e) => {
+    if (['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'Process'].includes(e.key)) return
+    const k = e.key, is229 = e.keyCode === 229
+    if (is229) ime = true; else ime = false
+    // a key that ends the word (space, punctuation, Enter, Tab): send the word plus this key ourselves in one go
+    const printable = k.length === 1 && !e.ctrlKey && !e.metaKey && /[^\p{L}\p{M}\[\]]/u.test(k)
+    const out = printable && (pend || is229) ? k : pend && k === 'Enter' ? '\r' : pend && k === 'Tab' ? '\t' : null
+    if (out !== null) {
+      e.preventDefault(); e.stopImmediatePropagation()
+      const t = pend + out
+      pend = ''; passed = 0; swallowUntil = Date.now() + 120; swallowKey = k; paint(); term.input(t, true)
+      setTimeout(() => { ta.value = '' }, 0)
+      return
+    }
+    if (is229) return
+    passed = 0
+    if (pend) {
+      if (k === 'Backspace' && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); e.stopImmediatePropagation(); pend = pend.slice(0, -1); ta.value = ''; paint(); return }
+      commit() // arrows, shortcuts…: send the word first, then the key
+    } else ta.value = ''
+  }
+  const onBlur = () => { if (pend) commit() }
+  const cur = term.onCursorMove(paint), wp = term.onWriteParsed(paint)
+  host.addEventListener('beforeinput', onBefore, true)
+  host.addEventListener('input', onInput, true)
+  host.addEventListener('keydown', onKey, true)
+  host.addEventListener('focusout', onBlur, true)
+  return () => { cur.dispose(); wp.dispose(); host.removeEventListener('beforeinput', onBefore, true); host.removeEventListener('input', onInput, true); host.removeEventListener('keydown', onKey, true); host.removeEventListener('focusout', onBlur, true); ov.remove() }
+}
+function ShellTerm({ ctx, id, cwd, visible, focusTick, onExit }) {
+  const box = useRefR(null)
+  const api = useRefR({})
+  const exitRef = useRefR(onExit)
+  exitRef.current = onExit
+  const sync = () => {
+    const { term, fit } = api.current
+    if (!term || !box.current || box.current.clientWidth < 20 || box.current.clientHeight < 20) return
+    try { fit.fit() } catch (e) {}
+    ctx.ipc.send('sh-resize', { id, cols: term.cols, rows: term.rows })
+  }
+  useEffectR(() => {
+    const term = new Terminal({ fontFamily: "ui-monospace, SFMono-Regular, Menlo, 'Symbols Nerd Font Mono', monospace", fontSize: 13.5, lineHeight: 1, cursorBlink: true, allowProposedApi: true, scrollback: 5000, theme: TERM_THEMES.dark })
+    const fit = new FitAddon()
+    term.loadAddon(fit)
+    term.open(box.current)
+    loadGl(term)
+    api.current = { term, fit }
+    try { fit.fit() } catch (e) {}
+    const offs = [
+      ctx.ipc.on('sh-data', (d) => { if (d.id !== id) return; if (d.reset) term.reset(); if (d.b64) term.write(b64bytes(d.b64)) }),
+      ctx.ipc.on('sh-exit', (d) => { if (d.id === id) exitRef.current && exitRef.current(id, d.error) }),
+    ]
+    const imeOff = attachImeFix(term, box.current)
+    // batch fast keystrokes into one message and number each one, so identical messages (e.g. "l","l") are never merged or dropped
+    let pend = '', seq = 0, ft = null
+    const flush = () => { ft = null; if (pend) { const data = pend; pend = ''; ctx.ipc.send('sh-input', { id, data, seq: ++seq }) } }
+    const sub = term.onData((data) => { pend += data; if (!ft) ft = setTimeout(flush, 5) })
+    ctx.ipc.send('sh-open', { id, cwd, cols: term.cols, rows: term.rows })
+    let t = null
+    const ro = new ResizeObserver(() => { clearTimeout(t); t = setTimeout(sync, 80) })
+    ro.observe(box.current)
+    return () => { offs.forEach((o) => o && o()); sub.dispose(); imeOff(); clearTimeout(ft); flush(); ro.disconnect(); clearTimeout(t); term.dispose(); api.current = {} }
+  }, [id])
+  useEffectR(() => {
+    if (!visible) return
+    const r = requestAnimationFrame(() => { sync(); if (api.current.term) api.current.term.focus() })
+    return () => cancelAnimationFrame(r)
+  }, [visible, focusTick])
+  return <div style={{ position: 'absolute', inset: 0, padding: '4px 0 0 8px', display: visible ? 'block' : 'none' }}><div ref={box} style={{ width: '100%', height: '100%' }} /></div>
+}
+const DOCK_CSS = `
+.nd-dock-bar{flex-shrink:0;display:flex;align-items:center;height:38px;padding:0 8px;gap:4px;background:#1b1b1b;border-top:1px solid #2b2b2b;border-bottom:1px solid #232323;overflow-x:auto;scrollbar-width:none}
+.nd-dock-bar::-webkit-scrollbar{display:none}
+.nd-tab{position:relative;display:flex;align-items:center;gap:7px;height:28px;padding:0 6px 0 10px;border-radius:8px;cursor:pointer;font-size:12.5px;white-space:nowrap;color:#8b8b99;transition:background .12s,color .12s;user-select:none}
+.nd-tab:hover{background:#242424;color:#c9c7dd}
+.nd-tab.on{background:#262626;color:#e0def4;box-shadow:inset 0 0 0 1px #333}
+.nd-tab .ic{display:flex;color:#6b6f8a}
+.nd-tab.on .ic{color:#f3ae35}
+.nd-tab .x{display:flex;align-items:center;justify-content:center;width:18px;height:18px;border-radius:5px;color:#8b8b99;opacity:0;transition:opacity .12s,background .12s}
+.nd-tab:hover .x,.nd-tab.on .x{opacity:1}
+.nd-tab .x:hover{background:#3a3a3a;color:#e0def4}
+.nd-btn{display:flex;align-items:center;justify-content:center;width:28px;height:28px;border:none;border-radius:8px;background:transparent;color:#8b8b99;cursor:pointer;transition:background .12s,color .12s}
+.nd-btn:hover{background:#262626;color:#e0def4}
+.nd-keys{display:flex;align-items:center;gap:3px;margin-right:2px;color:#6b6b78;font:11px system-ui,-apple-system,sans-serif;white-space:nowrap;user-select:none}
+.nd-kbd{display:inline-flex;align-items:center;justify-content:center;min-width:20px;height:20px;padding:0 6px;box-sizing:border-box;border-radius:5px;border:1px solid #333;border-bottom-width:2px;background:#222;color:#a9a9b8;font:500 11px/1 system-ui,-apple-system,sans-serif}
+.nd-kbd.mono{font:600 13px/1 ui-monospace,Menlo,monospace;padding-top:3px}
+`
+const DockIcon = ({ d, size = 14, sw = 2 }) => <svg viewBox="0 0 24 24" width={size} height={size} fill="none" stroke="currentColor" strokeWidth={sw} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{d}</svg>
+function ShellDock({ ctx, cwd, dock, setDock, height, setHeight }) {
+  const { open, tabs, active, tick } = dock
+  const close = (id) => { ctx.ipc.send('sh-close', { id }); setDock((d) => { const left = d.tabs.filter((t) => t.id !== id); return { ...d, tabs: left, open: left.length ? d.open : false, active: d.active === id ? (left.length ? left[left.length - 1].id : null) : d.active } }) }
+  const add = () => setDock((d) => { const n = (d.seq || 0) + 1; const id = 'sh-' + Math.random().toString(36).slice(2, 10); return { ...d, open: true, seq: n, tabs: [...d.tabs, { id, title: 'Terminal ' + n }], active: id, tick: (d.tick || 0) + 1 } })
+  const startDrag = (e) => {
+    e.preventDefault()
+    const y0 = e.clientY, h0 = height
+    const move = (ev) => setHeight(Math.max(120, Math.min(h0 + (y0 - ev.clientY), (window.innerHeight || 800) - 220)))
+    const up = () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); document.body.style.userSelect = '' }
+    document.body.style.userSelect = 'none'
+    window.addEventListener('mousemove', move); window.addEventListener('mouseup', up)
+  }
+  return (
+    <div style={{ flexShrink: 0, height: open ? height : 0, display: open ? 'flex' : 'none', flexDirection: 'column', background: TERM_THEMES.dark.background, position: 'relative' }}>
+      <style>{DOCK_CSS}</style>
+      <div onMouseDown={startDrag} style={{ position: 'absolute', left: 0, right: 0, top: -3, height: 6, cursor: 'row-resize', zIndex: 5 }} />
+      <div className="nd-dock-bar">
+        {tabs.map((t) => (
+          <div key={t.id} className={'nd-tab' + (t.id === active ? ' on' : '')} onClick={() => setDock((d) => ({ ...d, active: t.id, tick: (d.tick || 0) + 1 }))}
+            onMouseDown={(e) => { if (e.button === 1) { e.preventDefault(); close(t.id) } }}>
+            <span className="ic"><DockIcon d={<><path d="m5 8 4 4-4 4" /><path d="M12 17h7" /></>} /></span>
+            <span>{t.title}</span>
+            <span className="x" title="Kill terminal" onClick={(e) => { e.stopPropagation(); close(t.id) }}><DockIcon size={12} sw={2.4} d={<path d="M6 6l12 12M18 6 6 18" />} /></span>
+          </div>
+        ))}
+        <button type="button" className="nd-btn" onClick={add} title="New terminal"><DockIcon size={15} d={<path d="M12 5v14M5 12h14" />} /></button>
+        <div style={{ flex: 1 }} />
+        <span className="nd-keys" title="Show / hide the terminal"><span className="nd-kbd">Ctrl</span><span className="nd-kbd mono">`</span></span>
+        <button type="button" className="nd-btn" onClick={() => setDock((d) => ({ ...d, open: false }))} title="Hide panel"><DockIcon size={15} d={<path d="m6 9 6 6 6-6" />} /></button>
+      </div>
+      <div style={{ position: 'relative', flex: 1, minHeight: 0, overflow: 'hidden', paddingTop: 4 }}>
+        {tabs.map((t) => <ShellTerm key={t.id} ctx={ctx} id={t.id} cwd={cwd} visible={open && t.id === active} focusTick={tick} onExit={() => close(t.id)} />)}
+      </div>
+    </div>
+  )
+}
+const TEAM_COLORS =['#d97757', '#2563eb', '#16a34a', '#9333ea', '#db2777', '#0d9488', '#ca8a04', '#64748b']
 const navRow = { display: 'flex', alignItems: 'center', gap: 12, padding: '8px 12px', borderRadius: 10, cursor: 'pointer', fontSize: 15, userSelect: 'none' }
 // Right sidebar (session details) toggle
 const PanelRightIcon = ({ size = 16 }) => <svg {...svgProps(size)}><rect x="3.5" y="4.5" width="17" height="15" rx="2.5" /><path d="M14.5 4.5v15" /></svg>
@@ -410,6 +602,7 @@ const GitMark = () => <svg width="18" height="18" viewBox="0 0 24 24" aria-hidde
 // ── Message box (own implementation, Claude-desktop style): "+" · auto-growing text · send / stop, "/" command menu, toolbar under it ──
 const drafts = {} // agent folder -> unsent text
 function Composer({ draftKey, commands, busy, disabled, placeholder, toolbar, attach, onRemoveAttach, onPickFiles, onSend, onStop }) {
+  // onSend(text, now): now = send at once even while Claude is working (it reads it mid-turn) instead of queueing it
   const [text, setText] = useStateR(drafts[draftKey] || '')
   const [caret, setCaret] = useStateR(0)
   const [sel, setSel] = useStateR(0)
@@ -438,10 +631,10 @@ function Composer({ draftKey, commands, busy, disabled, placeholder, toolbar, at
     const pos = at + name.length + 2
     setTimeout(() => { const el = ta.current; if (el) { el.focus(); el.setSelectionRange(pos, pos); setCaret(pos) } }, 0)
   }
-  const submit = () => {
+  const submit = (now) => {
     const t = text.trim()
     if (!t || disabled) return
-    onSend(t)
+    onSend(t, now === true)
     setText(''); drafts[draftKey] = ''; setMenuOff(false)
   }
   const onKeyDown = (e) => {
@@ -452,7 +645,7 @@ function Composer({ draftKey, commands, busy, disabled, placeholder, toolbar, at
       if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); pick(matches[sel] || matches[0]); return }
       if (e.key === 'Escape') { e.preventDefault(); setMenuOff(true); return }
     }
-    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit() }
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(e.metaKey || e.ctrlKey) }
   }
   const canSend = !!text.trim() && !disabled
   const showStop = busy && !text.trim()
@@ -502,12 +695,17 @@ function Composer({ draftKey, commands, busy, disabled, placeholder, toolbar, at
               </button>
             ) : (
               busy ? (
-                // Claude is working: Enter queues the message, so the button is a plain "↵" instead of the round send arrow
-                <button type="button" title="Add to queue (Enter)" disabled={!canSend} onClick={submit} style={{ ...circle, background: 'transparent', color: canSend ? 'var(--foreground)' : 'var(--muted-foreground)', opacity: canSend ? 1 : 0.5, cursor: canSend ? 'pointer' : 'default' }}>
-                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M20 6v6a2 2 0 0 1-2 2H5M9 10l-4 4 4 4" /></svg>
-                </button>
+                // Claude is working: Enter queues the message (plain "↵"), the round arrow sends it now and Claude reads it mid-turn
+                <>
+                  <button type="button" title="Add to queue (Enter): sent when this turn ends" disabled={!canSend} onClick={() => submit(false)} style={{ ...circle, background: 'transparent', color: canSend ? 'var(--foreground)' : 'var(--muted-foreground)', opacity: canSend ? 1 : 0.5, cursor: canSend ? 'pointer' : 'default' }}>
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M20 6v6a2 2 0 0 1-2 2H5M9 10l-4 4 4 4" /></svg>
+                  </button>
+                  <button type="button" title="Send now (⌘Enter): Claude reads it right away, without waiting for this turn to end" disabled={!canSend} onClick={() => submit(true)} style={{ ...circle, background: canSend ? 'var(--foreground)' : 'var(--muted)', color: canSend ? 'var(--background)' : 'var(--muted-foreground)', cursor: canSend ? 'pointer' : 'default' }}>
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"><path d="M12 19V5M5.5 11.5 12 5l6.5 6.5" /></svg>
+                  </button>
+                </>
               ) : (
-                <button type="button" title="Send (Enter)" disabled={!canSend} onClick={submit} style={{ ...circle, background: canSend ? 'var(--foreground)' : 'var(--muted)', color: canSend ? 'var(--background)' : 'var(--muted-foreground)', cursor: canSend ? 'pointer' : 'default' }}>
+                <button type="button" title="Send (Enter)" disabled={!canSend} onClick={() => submit(false)} style={{ ...circle, background: canSend ? 'var(--foreground)' : 'var(--muted)', color: canSend ? 'var(--background)' : 'var(--muted-foreground)', cursor: canSend ? 'pointer' : 'default' }}>
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"><path d="M12 19V5M5.5 11.5 12 5l6.5 6.5" /></svg>
                 </button>
               )
@@ -1166,7 +1364,7 @@ function CCTool({ msg, generating }) {
   const out = msg.toolOutput == null ? '' : String(msg.toolOutput)
   const lines = out ? out.replace(/\s+$/, '').split('\n') : []
   const hasOut = out !== '' || (!running && msg.toolOutput != null) || (name === 'Bash' && !!inp.command)
-  const dot = running ? <svg className="ca-spin" width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke="rgba(100,116,139,.25)" strokeWidth="3" /><path d="M21 12a9 9 0 0 0-9-9" stroke="#64748b" strokeWidth="3" strokeLinecap="round" /></svg>
+  const dot = running ? <span style={{ width: 8, height: 8, borderRadius: 4, border: '1.5px solid #94a3b8', boxSizing: 'border-box', display: 'inline-block' }} />
     : <span style={{ width: 8, height: 8, borderRadius: 4, background: failed ? '#dc2626' : '#16a34a', display: 'inline-block' }} />
   // collapsed by default: only "● Tool(arg)"; the result opens on click
   return (
@@ -1209,7 +1407,7 @@ const ToolGroup = memo(function ToolGroup({ ms, last }) {
   const running = ms.filter((m) => m.result === null)
   const failed = ms.some((m) => m.error)
   const dot = running.length
-    ? <svg className="ca-spin" width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke="rgba(100,116,139,.25)" strokeWidth="3" /><path d="M21 12a9 9 0 0 0-9-9" stroke="#64748b" strokeWidth="3" strokeLinecap="round" /></svg>
+    ? <span style={{ width: 8, height: 8, borderRadius: 4, border: '1.5px solid #94a3b8', boxSizing: 'border-box', display: 'inline-block' }} />
     : <span style={{ width: 8, height: 8, borderRadius: 4, background: failed ? '#dc2626' : '#16a34a', display: 'inline-block' }} />
   const toolMsg = (m) => ({ id: m.id, toolCallId: m.id, toolName: m.name, toolLabel: m.summary, toolInput: m.input, toolOutput: m.result == null ? undefined : m.result, toolError: m.error ? (m.result || true) : undefined, toolDone: m.done, toolStats: m.stats, toolAgentId: m.agentId, timestamp: m.ts })
   return (
@@ -1219,40 +1417,243 @@ const ToolGroup = memo(function ToolGroup({ ms, last }) {
         <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{summary}</span>
         <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" style={{ flexShrink: 0, transform: open ? 'rotate(90deg)' : 'none', transition: 'transform .12s' }}><path d="m9 6 6 6-6 6" /></svg>
       </div>
-      {/* live feedback: while the last call is still running, show it even when the group is folded */}
-      {!open && running.length ? <div style={{ paddingLeft: 20 }}><CCTool msg={toolMsg(running[running.length - 1])} generating /></div> : null}
       {open ? <div style={{ paddingLeft: 20, display: 'flex', flexDirection: 'column', gap: 10, marginTop: 8, marginBottom: 4 }}>{ms.map((m, i) => <CCTool key={m.id || i} msg={toolMsg(m)} generating={m.result === null} />)}</div> : null}
     </div>
   )
 }, (a, b) => a.ms.length === b.ms.length && a.ms.every((m, i) => m === b.ms[i]))
 
-// What Claude is doing right now, shown next to the spinner (a long tool or a background command otherwise looks like a hang)
+// What Claude is doing right now, under the last message, like Claude Desktop: animated Claude-orange dots and a few words with the time
+// of the current step. Thinking: three dots breathing, "5s · Thinking". A tool: four dots going round, "Running a command 10s".
 const busyStart = {}
-function fmtSecs(n) { return n < 60 ? n + 's' : Math.floor(n / 60) + 'p' + String(n % 60).padStart(2, '0') + 's' }
+const stepStart = {} // cwd -> { key, t }: what the status line shows now and since when
+function fmtSecs(n) { return n < 60 ? n + 's' : Math.floor(n / 60) + 'm ' + (n % 60) + 's' }
+const STATUS_CSS = '@keyframes ca-breath{0%,100%{transform:scale(.55);opacity:.55}50%{transform:scale(1);opacity:1}}'
+  + '.ca-think i{width:5px;height:5px;border-radius:50%;background:#d97757;display:block;animation:ca-breath 1.2s ease-in-out infinite}'
+  + '.ca-think i:nth-child(2){animation-delay:.2s}.ca-think i:nth-child(3){animation-delay:.4s}'
+  + '@keyframes ca-orbit{0%,100%{opacity:1}50%{opacity:.25}}'
+  + '.ca-orbit i{width:5px;height:5px;border-radius:50%;background:#d97757;display:block;animation:ca-orbit 1s linear infinite}'
+  + '.ca-orbit i:nth-child(1){animation-delay:0s}.ca-orbit i:nth-child(2){animation-delay:.25s}.ca-orbit i:nth-child(4){animation-delay:.5s}.ca-orbit i:nth-child(3){animation-delay:.75s}'
 function StatusLine({ cwd, chat, phase }) {
   const [, tick] = useStateR(0)
   useEffectR(() => { if (!busyStart[cwd]) busyStart[cwd] = Date.now(); const t = setInterval(() => tick((x) => x + 1), 1000); return () => { clearInterval(t) } }, [cwd])
-  useEffectR(() => () => { /* kept while busy; reset by the parent when the run ends */ }, [])
-  const desc = (m) => { try { const o = JSON.parse(m.input || '{}'); return o.description || m.summary || '' } catch (e) { return m.summary || '' } }
-  let lastUser = -1
-  for (let i = chat.length - 1; i >= 0; i--) if (chat[i].role === 'user' && chat[i].kind === 'text') { lastUser = i; break }
-  let text = ''
   const pending = [...chat].reverse().find((m) => m.kind === 'tool' && m.result === null)
-  if (pending) text = 'Running ' + pending.name + (desc(pending) ? ': ' + desc(pending) : '')
-  else {
-    const bg = chat.slice(lastUser + 1).reverse().find((m) => m.kind === 'tool' && /running in background/i.test(m.result || ''))
-    if (bg) text = 'Waiting for a background command' + (desc(bg) ? ': ' + desc(bg) : '') + ' — Claude will not finish the turn until this command is done'
-    else if (phase) text = (PHASE_LABEL[phase.phase] || 'Claude is working') + (phase.detail ? ' · ' + phase.detail : '')
-    else text = 'Claude is working…'
+  let text = 'Thinking'
+  if (pending) {
+    const n = pending.name || ''
+    text = TASK_TOOLS.has(n) ? 'Updating tasks' : n === 'Bash' ? 'Running a command' : /^(Read|NotebookRead)$/.test(n) ? 'Reading a file'
+      : /^(Edit|Write|MultiEdit|NotebookEdit)$/.test(n) ? 'Editing a file' : /^(Grep|Glob|ToolSearch)$/.test(n) ? 'Searching' : /^Web(Fetch|Search)$/.test(n) ? 'Browsing the web'
+        : n === 'Skill' ? 'Using a skill' : (n === 'Agent' || n === 'Task') ? 'Running a subagent' : n.startsWith('mcp__') ? 'Calling ' + n.split('__')[1] : 'Running ' + n
+  } else if (phase && /^hook:/.test(phase.phase)) text = 'Running a hook'
+  else if (phase && phase.detail === 'writing reply') text = 'Writing'
+  else if (phase && phase.phase === 'session') text = 'Starting'
+  // the timer counts the current step (this tool call, this thinking / writing stretch), not the whole turn:
+  // a tool call counts from its own timestamp, anything else from when the words last changed
+  const key = pending ? 'tool:' + pending.id : text
+  let at = stepStart[cwd]
+  if (!at || at.key !== key) {
+    const t = pending && Date.parse(pending.ts)
+    at = stepStart[cwd] = { key, t: t && t <= Date.now() ? t : Date.now() }
   }
-  const secs = Math.max(0, Math.round((Date.now() - (busyStart[cwd] || Date.now())) / 1000))
-  return <div style={{ minWidth: 0, fontSize: 12, color: 'var(--muted-foreground)', lineHeight: 1.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{text.slice(0, 200)} · {fmtSecs(secs)}</div>
+  const time = fmtSecs(Math.max(0, Math.round((Date.now() - at.t) / 1000)))
+  const dots = pending
+    ? <span className="ca-orbit" style={{ display: 'grid', gridTemplateColumns: '5px 5px', gap: 4, flexShrink: 0 }}><i /><i /><i /><i /></span>
+    : <span className="ca-think" style={{ display: 'flex', alignItems: 'center', gap: 3, flexShrink: 0 }}><i /><i /><i /></span>
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0, fontSize: 14, color: 'var(--muted-foreground)', lineHeight: 1.5, padding: '2px 0 2px 2px', whiteSpace: 'nowrap' }}>
+      <style>{STATUS_CSS}</style>
+      <span style={{ width: 16, display: 'flex', justifyContent: 'center', flexShrink: 0 }}>{dots}</span>
+      {pending
+        ? <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{text}<span style={{ marginLeft: 10, fontVariantNumeric: 'tabular-nums' }}>{time}</span></span>
+        : <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}><span style={{ fontVariantNumeric: 'tabular-nums' }}>{time}</span><span style={{ margin: '0 8px' }}>·</span>{text}</span>}
+    </div>
+  )
 }
 
+// ── Activity dock: pinned on top of the input, like a tray behind it. One line when folded (task progress + background tasks),
+// opened it lists the tasks and the background tasks of the agent's live claude process (Bash run_in_background, background agents),
+// each with what it runs, its live output and a Stop button. Background tasks never hold the chat: Claude is told when one finishes.
+function taskIcon(st, size = 16) {
+  if (st === 'completed') return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" style={{ opacity: 0.55 }}><circle cx="12" cy="12" r="9.5" fill="var(--muted-foreground)" /><path d="m7.8 12.4 2.8 2.8 5.6-5.7" stroke="var(--background)" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" /></svg>
+  if (st === 'in_progress') return <svg className="ca-spin" width={size} height={size} viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.5" stroke="var(--border)" strokeWidth="2.4" /><path d="M12 3.5a8.5 8.5 0 0 1 8.5 8.5" stroke="var(--foreground)" strokeWidth="2.4" strokeLinecap="round" /></svg>
+  return <svg width={size} height={size} viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.5" stroke="var(--muted-foreground)" strokeWidth="1.8" strokeDasharray="3.3 3" /></svg>
+}
+const BG_KIND = (t) => (/agent/i.test(t.type) ? ['Agent', '#7c3aed'] : /bash|shell/i.test(t.type) ? ['Command', '#b45309'] : ['Task', '#475569'])
+// a background task's command and output, terminal-like (live in the dock, or read back from its output file once it ended)
+function OutputBox({ command, out, style }) {
+  const pre = useRefR(null)
+  const stick = useRefR(true)
+  useEffectR(() => { const el = pre.current; if (el && stick.current) el.scrollTop = el.scrollHeight }, [out && out.output])
+  const text = out ? (out.error ? out.error : out.output || '(no output)') : 'Loading…'
+  // a command that sends its output to a file (`> /tmp/x.log`) leaves almost nothing here: say where it went
+  const redirect = /(?:^|[^0-9&2])>{1,2}\s*([^\s;&|]+)/.exec(command || '')
+  return (
+    <div style={{ borderRadius: 10, overflow: 'hidden', background: '#16161e', border: '1px solid #2a2b36', ...(style || {}) }}>
+      {command ? <div title={command} style={{ padding: '7px 10px', fontFamily: MONO, fontSize: 12, color: '#c0caf5', borderBottom: '1px solid #2a2b36', whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: 66, overflowY: 'auto' }}><span style={{ color: '#9ece6a' }}>$ </span>{command}</div> : null}
+      <pre ref={pre} onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24 }}
+        style={{ margin: 0, padding: '8px 10px', fontFamily: MONO, fontSize: 11.5, lineHeight: 1.5, color: out && out.error ? '#f7768e' : '#a9b1d6', whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: 220, overflowY: 'auto' }}>
+        {out && out.truncated ? <span style={{ color: '#565f89' }}>… earlier output cut ({Math.round((out.total || 0) / 1024)} KB in all){'\n'}</span> : null}{text}
+        {redirect && out && !out.error ? <span style={{ color: '#565f89' }}>{'\n'}(the command wrote its output to {redirect[1]})</span> : null}
+      </pre>
+    </div>
+  )
+}
+function BgOutput({ task, out, onPoll }) {
+  useEffectR(() => { onPoll(task.id); const t = setInterval(() => onPoll(task.id), 1500); return () => clearInterval(t) }, [task.id])
+  return <OutputBox command={task.command} out={out} style={{ margin: '6px 0 4px 15px' }} />
+}
+// A background task ended (finished, stopped, failed): one line in the chat at that moment, its output one click away
+function BgNote({ m }) {
+  const [open, setOpen] = useStateR(false)
+  const [out, setOut] = useStateR(null)
+  useEffectR(() => {
+    if (!open) return
+    const off = window.__caOn('task-output-file', (d) => { if (d.taskId === m.taskId) setOut(d) })
+    const ag = mainAgent.p
+    window.__caSend('task-output-file', { cwd: ag ? ag.cwd : '', file: m.file, taskId: m.taskId })
+    return off
+  }, [open])
+  const exit = /exit code (\d+)/.exec(m.summary || '')
+  const st = m.status === 'killed' || m.status === 'stopped' ? 'stopped' : m.status === 'completed' && !(exit && exit[1] !== '0') ? 'finished' : 'failed'
+  const icon = st === 'finished'
+    ? <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9.5" fill="var(--muted-foreground)" /><path d="m7.8 12.4 2.8 2.8 5.6-5.7" stroke="var(--background)" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" /></svg>
+    : st === 'stopped'
+      ? <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9.5" stroke="var(--muted-foreground)" strokeWidth="1.8" /><rect x="8.5" y="8.5" width="7" height="7" rx="1.5" fill="var(--muted-foreground)" /></svg>
+      : <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9.5" fill="#dc2626" /><path d="m9 9 6 6M15 9l-6 6" stroke="#fff" strokeWidth="2.2" strokeLinecap="round" /></svg>
+  const what = m.desc || (/"([^"]+)"/.exec(m.summary || '') || [])[1] || m.command || 'Background task'
+  return (
+    // a quiet line like a tool row (no box: a box reads as a message)
+    <div style={{ ...WRAP, fontSize: 13 }}>
+      <style>{'.ca-bgn:hover .ca-bgn-o{color:var(--foreground)}'}</style>
+      <div className="ca-bgn" onClick={() => setOpen(!open)} title={m.summary} style={{ display: 'inline-flex', alignItems: 'center', gap: 8, maxWidth: '100%', padding: '2px 0', cursor: 'pointer', userSelect: 'none', color: 'var(--muted-foreground)' }}>
+        <span style={{ display: 'flex', flexShrink: 0 }}>{icon}</span>
+        <span style={{ fontWeight: 500, flexShrink: 0, color: st === 'failed' ? '#dc2626' : 'var(--muted-foreground)' }}>Background {/agent/i.test(m.summary || '') ? 'task' : 'command'} {st}</span>
+        <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', opacity: 0.8 }}>{what}</span>
+        {exit && st !== 'stopped' ? <span style={{ flexShrink: 0, fontSize: 11, fontFamily: MONO, color: 'var(--muted-foreground)' }}>exit {exit[1]}</span> : null}
+        <span className="ca-bgn-o" style={{ flexShrink: 0, fontSize: 12, color: 'var(--muted-foreground)', display: 'flex', alignItems: 'center', gap: 3, textDecoration: 'underline', textUnderlineOffset: 3, textDecorationColor: 'var(--border)' }}>Output<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ transform: open ? 'rotate(180deg)' : 'none', transition: 'transform .15s' }}><path d="m6 9 6 6 6-6" /></svg></span>
+      </div>
+      {open ? <OutputBox command={m.command} out={out} style={{ marginTop: 6 }} /> : null}
+    </div>
+  )
+}
 const WRAP = { flexShrink: 0, minWidth: 0, maxWidth: '100%' }
+// The task list (Claude Code's TaskCreate / TaskUpdate) as a card in the chat, right under the last message and above the "working" line,
+// like Claude Desktop: no header, the task in progress spins, done ones fade.
+function TaskCard({ tasks }) {
+  return (
+    <div style={{ ...WRAP, border: '1px solid var(--border)', borderRadius: 14, background: 'var(--background)', padding: '10px 14px', display: 'flex', flexDirection: 'column', gap: 4, fontSize: 14 }}>
+      <style>{'@keyframes ca-spin{to{transform:rotate(360deg)}}.ca-spin{animation:ca-spin 1s linear infinite}'}</style>
+      {tasks.map((t) => (
+        <div key={t.id} style={{ display: 'flex', alignItems: 'flex-start', gap: 10, minWidth: 0 }}>
+          <span style={{ flexShrink: 0, marginTop: 2, display: 'flex' }}>{taskIcon(t.status, 16)}</span>
+          <span style={{ minWidth: 0, wordBreak: 'break-word', lineHeight: 1.5, color: t.status === 'in_progress' ? 'var(--foreground)' : 'var(--muted-foreground)', opacity: t.status === 'completed' ? 0.6 : 1 }}>
+            {t.status === 'in_progress' && t.activeForm ? t.activeForm : t.subject}
+          </span>
+        </div>
+      ))}
+    </div>
+  )
+}
+// ── Background dock: pinned on top of the input, like a tray behind it. One line when folded (what runs, how long); opened it lists the
+// background tasks of the agent's live claude process (Bash run_in_background, background agents), each with what it runs, its live output
+// and a Stop button. They never hold the chat: Claude is told when one finishes.
+function ActivityDock({ bg, outputs, onPoll, onStop }) {
+  const [open, setOpen] = useStateR(false)
+  const [outFor, setOutFor] = useStateR(null)
+  const [askStop, setAskStop] = useStateR(null) // task id whose Stop waits for a second click (a stray click must not kill a dev server)
+  useEffectR(() => { if (!askStop) return; const t = setTimeout(() => setAskStop(null), 5000); return () => clearTimeout(t) }, [askStop])
+  const [h, setH] = useStateR(34)
+  const inner = useRefR(null)
+  const [, tick] = useStateR(0)
+  useEffectR(() => { if (!bg.length) return; const t = setInterval(() => tick((x) => x + 1), 1000); return () => clearInterval(t) }, [bg.length])
+  useEffectR(() => { if (outFor && !bg.some((t) => t.id === outFor)) setOutFor(null) }, [bg, outFor])
+  // the box animates its height to whatever is inside: opening, the summary line slides up and the list opens under it (and back down)
+  useEffectR(() => {
+    const el = inner.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(() => setH(el.offsetHeight))
+    ro.observe(el)
+    setH(el.offsetHeight)
+    return () => ro.disconnect()
+  }, [open, bg.length > 0])
+  if (!bg.length) return null
+  const age = (t) => fmtSecs(Math.max(0, Math.round((Date.now() - t.since) / 1000)))
+  const btn = { border: 'none', background: 'transparent', color: 'var(--muted-foreground)', cursor: 'pointer', fontSize: 12, padding: '3px 7px', borderRadius: 6, fontFamily: 'inherit', flexShrink: 0 }
+  const oldest = bg.reduce((a, b) => (a.since < b.since ? a : b))
+  return (
+    <div className="ca-dock" style={{ margin: '0 14px -18px', paddingBottom: 10, border: '1px solid var(--border)', borderBottom: 'none', borderRadius: '14px 14px 0 0', background: 'color-mix(in srgb, var(--muted) 55%, var(--background))', fontSize: 13 }}>
+      <style>{'@keyframes ca-pulse{0%{box-shadow:0 0 0 0 rgba(217,119,6,.45)}70%{box-shadow:0 0 0 5px rgba(217,119,6,0)}100%{box-shadow:0 0 0 0 rgba(217,119,6,0)}}.ca-pulse{animation:ca-pulse 1.6s ease-out infinite}@keyframes ca-rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}.ca-rise{animation:ca-rise .24s cubic-bezier(.2,.8,.2,1)}.ca-dock .ca-db:hover{background:var(--muted);color:var(--foreground)}.ca-dock .ca-tap:hover .ca-chev{color:var(--foreground)}'}</style>
+      <div style={{ height: h, overflow: 'hidden', transition: 'height .26s cubic-bezier(.2,.8,.2,1)' }}>
+        <div ref={inner}>
+          <div className="ca-tap" onClick={() => setOpen(!open)} title={bg.map((t) => t.description).join('\n')} style={{ display: 'flex', alignItems: 'center', gap: 8, height: 34, padding: '0 12px 0 14px', cursor: 'pointer', userSelect: 'none', minWidth: 0 }}>
+            <span className="ca-pulse" style={{ width: 7, height: 7, borderRadius: 4, background: '#d97706', flexShrink: 0, marginRight: 2 }} />
+            <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {bg.length === 1 ? <><span style={{ color: 'var(--muted-foreground)' }}>Running in background: </span>{bg[0].description || 'task'}</> : bg.length + ' tasks running in background'}
+            </span>
+            <span style={{ color: 'var(--muted-foreground)', fontVariantNumeric: 'tabular-nums', fontSize: 12, flexShrink: 0 }}>{age(oldest)}</span>
+            <svg className="ca-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ marginLeft: 'auto', flexShrink: 0, color: 'var(--muted-foreground)', transform: open ? 'rotate(180deg)' : 'none', transition: 'transform .15s' }}><path d="m6 15 6-6 6 6" /></svg>
+          </div>
+          {open ? (
+            <div className="ca-rise" style={{ maxHeight: 360, overflowY: 'auto', padding: '10px 14px 8px', borderTop: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 4 }}>
+              {bg.map((t) => {
+                const [kind, kc] = BG_KIND(t)
+                return (
+                  <div key={t.id}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
+                      <span style={{ fontSize: 10.5, fontWeight: 600, color: kc, background: kc + '14', padding: '1px 6px', borderRadius: 5, flexShrink: 0 }}>{kind}</span>
+                      <span title={t.command || t.description} style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--foreground)' }}>{t.description || t.command || t.id}</span>
+                      <span style={{ color: 'var(--muted-foreground)', fontVariantNumeric: 'tabular-nums', fontSize: 12, flexShrink: 0 }}>{age(t)}</span>
+                      <button type="button" className="ca-db" style={btn} onClick={() => setOutFor(outFor === t.id ? null : t.id)} title="See what it runs and its output">{outFor === t.id ? 'Hide' : 'Output'}</button>
+                      {askStop === t.id ? (
+                        <>
+                          <span style={{ fontSize: 12, color: 'var(--foreground)', flexShrink: 0 }}>Stop it?</span>
+                          <button type="button" className="ca-db" style={btn} onClick={() => setAskStop(null)}>Cancel</button>
+                          <button type="button" style={{ ...btn, background: '#dc2626', color: '#fff', fontWeight: 600 }} onClick={() => { setAskStop(null); onStop(t.id) }}>Stop</button>
+                        </>
+                      ) : <button type="button" className="ca-db" style={btn} onClick={() => setAskStop(t.id)} title="Stop this background task">Stop</button>}
+                    </div>
+                    {outFor === t.id ? <BgOutput task={t} out={outputs[t.id]} onPoll={onPoll} /> : null}
+                  </div>
+                )
+              })}
+            </div>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  )
+}
+
 // The message list as its own memo'd component: it re-renders only when the messages change, not on every phase / busy / queue event of the app.
 // Only the last `limit` messages are drawn (a long session has hundreds); older ones come back with "Show earlier messages".
-const ChatList = memo(function ChatList({ chat, limit, onMore }) {
+// ── Task list (Claude Code's TaskCreate / TaskUpdate, or the older TodoWrite), rebuilt from the session's tool calls.
+// The calls themselves are hidden from the message list; the current list is drawn as one card under the last message (TaskCard).
+const TASK_TOOLS = new Set(['TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet', 'TodoWrite'])
+function taskListOf(chat) {
+  let list = []
+  const inp = (m) => { try { return JSON.parse(m.input || '{}') || {} } catch (e) { return {} } }
+  chat.forEach((m, i) => {
+    if (m.kind !== 'tool' || !TASK_TOOLS.has(m.name) || m.error) return
+    const o = inp(m)
+    if (m.name === 'TodoWrite') { if (Array.isArray(o.todos)) list = o.todos.map((t, k) => ({ id: 'w' + k, subject: t.content || '', activeForm: t.activeForm || '', status: t.status || 'pending' })); return }
+    if (m.name === 'TaskCreate') {
+      // a list that is all done was cleared at turn end, like the interactive CLI (resetDoneTasks in the backend): new tasks start a new
+      // list, numbered from #1 again
+      if (list.length && list.every((t) => t.status === 'completed')) list = []
+      const r = /#(\S+?)\s+created/.exec(m.result || '')
+      list.push({ id: r ? r[1] : 'p' + i, subject: o.subject || '', activeForm: o.activeForm || '', status: 'pending' })
+    } else if (m.name === 'TaskUpdate' && o.taskId != null) {
+      const t = list.find((x) => x.id === String(o.taskId))
+      if (!t) return
+      if (o.status === 'deleted') { list = list.filter((x) => x !== t); return }
+      if (o.status) t.status = o.status
+      if (o.subject) t.subject = o.subject
+      if (o.activeForm) t.activeForm = o.activeForm
+    }
+  })
+  return list
+}
+const ChatList = memo(function ChatList({ chat: all, limit, onMore }) {
+  const chat = all.filter((m) => !(m.kind === 'tool' && TASK_TOOLS.has(m.name))) // drawn as the task card instead
   let start = Math.max(0, chat.length - limit)
   while (start > 0 && chat[start].kind === 'tool' && chat[start - 1].kind === 'tool') start-- // never cut a run of tool calls in half
   const out = []
@@ -1353,6 +1754,7 @@ const Item = memo(function Item({ m, generating }) {
     return <CCTool msg={msg} generating={m.result === null} />
   }
   if (m.kind === 'thinking') return <ChatThinking thinking={m.text} />
+  if (m.kind === 'bgnote') return <BgNote m={m} />
   if (m.role === 'user' && /^\s*<task-notification>/.test(m.text || '')) {
     // Claude Code tells the session a background task ended (as a user message): show one quiet line instead of the raw XML
     const tag = (n) => { const r = new RegExp('<' + n + '>([\\s\\S]*?)</' + n + '>').exec(m.text); return r ? r[1].trim() : '' }
@@ -1431,6 +1833,8 @@ function Inner({ ctx }) {
   const [anat, setAnat] = useState(null)
   const [sysp, setSysp] = useState(null)
   const [phases, setPhases] = useState({})
+  const [bgTasks, setBgTasks] = useState({}) // cwd -> background tasks of its live claude process
+  const [bgOut, setBgOut] = useState({}) // task id -> { output, total, truncated, error } while its output is open
   const [viewModes, setViewModes] = useState({}) // cwd -> 'chat' | 'terminal': each agent keeps its own mode
   const viewMode = cur && cur.remote ? 'chat' : (cur && viewModes[cur.cwd]) || 'chat' // SSH agents are chat-only (no Terminal mode)
   useEffect(() => { ctx.storage.get('viewModes').then((v) => { try { const o = JSON.parse(v); if (o && typeof o === 'object') setViewModes((m) => ({ ...o, ...m })) } catch (e) {} }).catch(() => {}) }, [])
@@ -1457,6 +1861,29 @@ function Inner({ ctx }) {
   const folded = {} // teams are always open
   const pendingAssign = useRef(null)
   const [termOpen, setTermOpen] = useState({}) // cwd -> true while a terminal process runs // cwd -> { phase, detail }
+  // Bottom shell dock: cwd -> { open, tabs: [{ id, title }], active, seq, tick }
+  const [docks, setDocks] = useState({})
+  const [dockH, setDockH] = useState(260)
+  useEffect(() => { ctx.storage.get('dockHeight').then((v) => { const n = Number(v); if (n >= 120) setDockH(n) }).catch(() => {}) }, [])
+  const setDockHeight = (h) => { setDockH(h); ctx.storage.set('dockHeight', String(Math.round(h))) }
+  const toggleDock = () => {
+    const c = curRef.current
+    if (!c || c.missing) return
+    setDocks((m) => {
+      const d = m[c.cwd] || { open: false, tabs: [], active: null, seq: 0, tick: 0 }
+      if (d.open) return { ...m, [c.cwd]: { ...d, open: false } }
+      if (d.tabs.length) return { ...m, [c.cwd]: { ...d, open: true, tick: d.tick + 1 } }
+      const id = 'sh-' + Math.random().toString(36).slice(2, 10)
+      return { ...m, [c.cwd]: { open: true, tabs: [{ id, title: 'Terminal 1' }], active: id, seq: 1, tick: 1 } }
+    })
+  }
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && (e.code === 'Backquote' || e.key === '`')) { e.preventDefault(); e.stopPropagation(); toggleDock() }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [])
   const [anatSub, setAnatSub] = useState('flow')
   const [flowBig, setFlowBig] = useState(false)
   const [flowSel, setFlowSel] = useState(null) // { key, title, items, status? }
@@ -1517,6 +1944,14 @@ function Inner({ ctx }) {
   const curRef = useRef(null)
   const endRef = useRef(null)
   const busy = !!(cur && busyMap[cur.cwd])
+  // the task card shows while work is left, or while Claude is still on the turn that finished the list; a list finished in an
+  // earlier turn stays hidden when a new message starts a turn
+  const taskList = useMemo(() => taskListOf(chat), [chat])
+  const taskTouchedNow = useMemo(() => {
+    let lastTask = -1, lastUser = -1
+    chat.forEach((m, i) => { if (m.kind === 'tool' && TASK_TOOLS.has(m.name)) lastTask = i; else if (m.role === 'user' && m.kind === 'text') lastUser = i })
+    return lastTask > lastUser
+  }, [chat])
   if (cur && !busy) delete busyStart[cur.cwd]
   const busyRef = useRef(false)
   // Message just sent but not yet written to the session file: { [cwd]: { text, before } }
@@ -1594,6 +2029,9 @@ function Inner({ ctx }) {
       ctx.ipc.on('anatomy', (d) => { const c = curRef.current; if (c && c.cwd === d.cwd) setAnat(d) }),
       ctx.ipc.on('git-changes', (d) => { const c = curRef.current; if (c && c.cwd === d.cwd) setGit((g) => (g && g.cwd === d.cwd && JSON.stringify(g.repos) === JSON.stringify(d.repos) && g.error === d.error ? g : d)) }),
       ctx.ipc.on('session-info', (d) => { const c = curRef.current; if (c && c.cwd === d.cwd) setInfo(d) }),
+      ctx.ipc.on('turn-start', (d) => setBusyMap((b) => (b[d.cwd] ? b : { ...b, [d.cwd]: true }))), // also a turn Claude starts by itself (a background task finished)
+      ctx.ipc.on('bg-output', (d) => setBgOut((m) => { const o = m[d.taskId]; return o && o.output === d.output && o.error === d.error ? m : { ...m, [d.taskId]: d } })),
+      ctx.ipc.on('bg-tasks', (d) => setBgTasks((m) => ((m[d.cwd] || []).length === 0 && !(d.tasks || []).length ? m : { ...m, [d.cwd]: d.tasks || [] }))),
       ctx.ipc.on('send-done', (d) => {
         ctx.ipc.send('session-info', { cwd: d.cwd })
         ctx.ipc.send('git-changes', { cwd: d.cwd })
@@ -1662,6 +2100,13 @@ function Inner({ ctx }) {
     setBusyMap((b) => ({ ...b, [cwd]: true }))
     ctx.ipc.send('chat-send', { cwd, text: t, name: sname, mode, model, effort, images: imgs.map((i) => ({ dataUrl: i.dataUrl })) })
   }
+  // "Send now" on a queued message: hand it to Claude at once (read mid-turn) instead of after the turn
+  const sendQueuedNow = (cwd, i) => {
+    const item = (queuesRef.current[cwd] || [])[i]
+    if (!item) return
+    setQueues((m) => ({ ...m, [cwd]: (m[cwd] || []).filter((_, k) => k !== i) }))
+    sendNow(cwd, item.text, item.imgs || [])
+  }
   flushRef.current = (cwd) => {
     const q = queuesRef.current[cwd]
     if (!q || !q.length) return
@@ -1669,13 +2114,13 @@ function Inner({ ctx }) {
     setQueues((m) => ({ ...m, [cwd]: rest }))
     sendNow(cwd, first.text, first.imgs)
   }
-  const send = (text) => {
+  const send = (text, now) => {
     const t = (text || '').trim()
     const imgs = attachRef.current
     if ((!t && !imgs.length) || !cur) return
     if (/^\/(clear|new|reset)\s*$/i.test(t)) { if (!busy) ctx.ipc.send('chat-clear', { cwd: cur.cwd }); return }
     if (!t) return
-    if (busy) { setQueues((m) => ({ ...m, [cur.cwd]: (m[cur.cwd] || []).concat([{ text: t, imgs }]) })); setAttach([]); return }
+    if (busy && !now) { setQueues((m) => ({ ...m, [cur.cwd]: (m[cur.cwd] || []).concat([{ text: t, imgs }]) })); setAttach([]); return }
     sendNow(cur.cwd, t, imgs)
     setAttach([])
   }
@@ -2250,7 +2695,7 @@ function Inner({ ctx }) {
                   <div style={{ ...ellipsis, fontWeight: 500, flex: 1, minWidth: 0, textDecoration: p.missing ? 'line-through' : 'none' }}>{dName(p)}</div>
                   {p.missing ? <span style={{ fontSize: 10, fontWeight: 600, padding: '1px 5px', borderRadius: 5, background: 'rgba(185,28,28,.12)', color: '#b91c1c', flexShrink: 0 }}>deleted</span> : null}
                   {p.remote && !p.missing ? <span title={'SSH · ' + p.remote + (p.offline ? ' (cannot connect)' : '')} style={{ fontSize: 10, fontWeight: 600, padding: '1px 5px', borderRadius: 5, background: p.offline ? 'rgba(161,98,7,.14)' : 'rgba(37,99,235,.12)', color: p.offline ? '#a16207' : '#2563eb', flexShrink: 0 }}>{p.offline ? 'offline' : 'SSH'}</span> : null}
-                  {busyMap[p.cwd] ? <span className="ca-busy" title="Replying" style={{ width: 7, height: 7, borderRadius: 4, background: '#2563eb', flexShrink: 0 }} /> : null}
+                  {busyMap[p.cwd] ? <span className="ca-busy" title="Replying" style={{ width: 7, height: 7, borderRadius: 4, background: '#2563eb', flexShrink: 0 }} /> : (bgTasks[p.cwd] || []).length ? <span title={(bgTasks[p.cwd] || []).length + ' running in background'} style={{ width: 7, height: 7, borderRadius: 4, background: '#a16207', flexShrink: 0 }} /> : null}
                 </div>
               </ContextMenu>
             )
@@ -2313,7 +2758,8 @@ function Inner({ ctx }) {
                   <Empty bordered={false} title={cur.bound ? 'No messages in this session' : 'No session yet'} description={cur.bound ? null : 'Send the first message to create a fixed session for this folder'} />
                 ) : null}
                 <ChatList chat={chat} limit={chatLimit} onMore={showMoreChat} />
-                {busy ? <div style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0 }}><ChatSpinner /><StatusLine cwd={cur.cwd} chat={chat} phase={phases[cur.cwd]} /></div> : null}
+                {taskList.length && (taskList.some((t) => t.status !== 'completed') || (busy && taskTouchedNow)) ? <TaskCard tasks={taskList} /> : null}
+                {busy ? <StatusLine cwd={cur.cwd} chat={chat} phase={phases[cur.cwd]} /> : null}
                 <div ref={endRef} />
               </div>
             </div>
@@ -2324,18 +2770,21 @@ function Inner({ ctx }) {
               <div style={{ maxWidth: 764, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 8 }}>
                 {(queues[cur.cwd] || []).length ? (
                   <div style={{ margin: '0 16px', display: 'flex', flexDirection: 'column', gap: 4 }}>
-                    <div style={{ fontSize: 11, color: 'var(--muted-foreground)' }}>Queue · sent one by one when Claude finishes replying</div>
+                    <div style={{ fontSize: 11, color: 'var(--muted-foreground)' }}>Queue · sent one by one when Claude finishes this turn · Send now hands it over right away</div>
                     {queues[cur.cwd].map((q, i) => (
                       <div key={i} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '4px 10px', borderRadius: 8, background: 'var(--muted)', fontSize: 12.5 }}>
                         <span style={{ color: 'var(--muted-foreground)' }}>{i + 1}.</span>
                         <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{q.text}{q.imgs && q.imgs.length ? ' · ' + q.imgs.length + ' images' : ''}</span>
+                        <button type="button" onClick={() => sendQueuedNow(cur.cwd, i)} title="Send now: Claude reads it right away, without waiting for this turn to end" style={{ border: 'none', borderRadius: 6, padding: '2px 8px', background: 'var(--foreground)', color: 'var(--background)', fontSize: 11.5, fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit', flexShrink: 0 }}>Send now</button>
                         <span onClick={() => setQueues((m) => ({ ...m, [cur.cwd]: (m[cur.cwd] || []).filter((_, k) => k !== i) }))} style={{ cursor: 'pointer', color: 'var(--muted-foreground)', padding: '0 4px' }} title="Remove from queue">✕</span>
                       </div>
                     ))}
                   </div>
                 ) : null}
                 {termOpen[cur.cwd] ? <div style={{ margin: '0 16px', fontSize: 12, color: T.mute }}>Closing Terminal…</div> : null}
-                <div
+                <ActivityDock key={cur.cwd} bg={bgTasks[cur.cwd] || []} outputs={bgOut}
+                  onPoll={(taskId) => ctx.ipc.send('bg-output', { cwd: cur.cwd, taskId })} onStop={(taskId) => ctx.ipc.send('bg-stop', { cwd: cur.cwd, taskId })} />
+                <div style={{ position: 'relative', zIndex: 1 }}
                   onPasteCapture={(e) => { const fs_ = e.clipboardData && e.clipboardData.files; if (fs_ && fs_.length && addImages(fs_)) e.preventDefault() }}
                   onDragOver={(e) => { if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) e.preventDefault() }}
                   onDrop={(e) => { if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length && addImages(e.dataTransfer.files)) e.preventDefault() }}>
@@ -2349,6 +2798,10 @@ function Inner({ ctx }) {
             </>}
           </>
         )}
+        {cur && !cur.missing && docks[cur.cwd] && docks[cur.cwd].tabs.length ? (
+          <ShellDock key={cur.cwd} ctx={ctx} cwd={cur.cwd} dock={docks[cur.cwd]} height={dockH} setHeight={setDockHeight}
+            setDock={(fn) => setDocks((m) => ({ ...m, [cur.cwd]: fn(m[cur.cwd]) }))} />
+        ) : null}
       </div>
   )
   // Fixed pixel widths (controlled `size`): maximizing the window must not rescale the side columns by percentage.
