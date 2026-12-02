@@ -1389,11 +1389,20 @@ module.exports = async function setup(ctx) {
   }
   const parseStatus = (out) => {
     const parts = out.split('\0').filter(Boolean)
-    let branch = ''
+    let branch = '', upstream = '', ahead = 0, behind = 0, gone = false
     const files = []
     for (let i = 0; i < parts.length; i++) {
       const e = parts[i]
-      if (e.startsWith('## ')) { branch = e.slice(3).split('...')[0].replace(/^No commits yet on /, ''); continue }
+      if (e.startsWith('## ')) {
+        // "## main...origin/main [ahead 2, behind 1]", "## main...origin/main [gone]", "## main" (no upstream), "## HEAD (no branch)"
+        const h = e.slice(3), m = h.match(/^(.*?)(?:\.\.\.(\S+))?(?: \[(.*)\])?$/)
+        branch = (m ? m[1] : h).replace(/^No commits yet on /, '')
+        upstream = (m && m[2]) || ''
+        const tr = (m && m[3]) || ''
+        const a = tr.match(/ahead (\d+)/), b = tr.match(/behind (\d+)/)
+        ahead = a ? +a[1] : 0; behind = b ? +b[1] : 0; gone = tr === 'gone'
+        continue
+      }
       if (e.length < 4) continue
       const X = e[0], Y = e[1]
       if (X === 'R' || X === 'C') i++
@@ -1404,16 +1413,31 @@ module.exports = async function setup(ctx) {
       files.push({ rel: e.slice(3), status })
       if (files.length >= 800) break
     }
-    return { branch, files }
+    return { branch, upstream, ahead, behind, gone, detached: branch.startsWith('HEAD (no branch)'), files }
   }
-  ctx.ipc.on('git-changes', async ({ cwd }) => {
+  // fetch without ever prompting (no password / passphrase / host-key questions): a repo that needs one just stays unfetched
+  const FETCH_ENV = 'GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=8"'
+  const fetchedAt = {} // top -> last fetch time (ms), so polling never fetches a repo more than once per 15 s
+  // Pull button (only shown when a repo is behind): fast-forward only, so it never makes a merge commit or touches
+  // local work; anything else (diverged, conflicting local edits) comes back as git's own message
+  ctx.ipc.on('git-pull', async ({ cwd, top }) => {
+    const done = (error) => ctx.ipc.send('git-pull-done', { cwd, top, error: error || null })
+    const rm = remoteOf(top)
+    if (rm) {
+      const res = await sshExec(rm.dest, 'cd ' + q(rm.path) + ' && ' + FETCH_ENV + ' git pull --ff-only --quiet </dev/null 2>&1', { timeout: 120000 })
+      return done(res.code === 0 ? null : (res.out.toString('utf8').trim() || sshFail(res, rm.dest)))
+    }
+    const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: 'ssh -o BatchMode=yes -o ConnectTimeout=8' }
+    ctx.childProcess.execFile('git', ['pull', '--ff-only', '--quiet'], { cwd: top, env, timeout: 120000 }, (err, out, errOut) => done(err ? ((errOut || '') + (out || '')).trim() || err.message : null))
+  })
+  ctx.ipc.on('git-changes', async ({ cwd, fetch: wantFetch }) => {
     try {
       const repos = []
       const rm = remoteOf(cwd)
       if (rm) {
         // one round trip: repo at the folder + repos below it (depth <= 4), each followed by its status; \x01<top>\n separates them
-        const script = 'cd ' + q(rm.path) + ' || exit 0; { git rev-parse --show-toplevel 2>/dev/null; find . -mindepth 2 -maxdepth 4 \\( -name node_modules -o -name dist -o -name build -o -name vendor -o -name target -o -name .next \\) -prune -o -name .git -print 2>/dev/null | while IFS= read -r g; do (cd "$(dirname "$g")" && pwd); done; } | sort -u | while IFS= read -r top; do printf "\\001%s\\n" "$top"; git -C "$top" status -b --porcelain=v1 -z -uall 2>/dev/null; done'
-        const res = await sshExec(rm.dest, script, { timeout: 60000 })
+        const script = 'cd ' + q(rm.path) + ' || exit 0; { git rev-parse --show-toplevel 2>/dev/null; find . -mindepth 2 -maxdepth 4 \\( -name node_modules -o -name dist -o -name build -o -name vendor -o -name target -o -name .next \\) -prune -o -name .git -print 2>/dev/null | while IFS= read -r g; do (cd "$(dirname "$g")" && pwd); done; } | sort -u | while IFS= read -r top; do printf "\\001%s\\n" "$top"; ' + (wantFetch ? '( ' + FETCH_ENV + ' $(command -v timeout >/dev/null && echo timeout 20) git -C "$top" fetch --all --prune --quiet </dev/null >/dev/null 2>&1 || true ); ' : '') + 'git -C "$top" status -b --porcelain=v1 -z -uall 2>/dev/null; done'
+        const res = await sshExec(rm.dest, script, { timeout: wantFetch ? 120000 : 60000 })
         if (res.code !== 0) return ctx.ipc.send('git-changes', { cwd, repos: [], error: sshFail(res, rm.dest) })
         for (const chunk of res.out.toString('utf8').split('\x01').slice(1)) {
           const i = chunk.indexOf('\n')
@@ -1422,7 +1446,15 @@ module.exports = async function setup(ctx) {
         }
         return ctx.ipc.send('git-changes', { cwd, repos })
       }
-      for (const top of await findRepos(cwd)) {
+      const tops = await findRepos(cwd)
+      if (wantFetch) {
+        const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: 'ssh -o BatchMode=yes -o ConnectTimeout=8' }
+        await Promise.all(tops.filter((t) => !(fetchedAt[t] > Date.now() - 15000)).map((t) => new Promise((resolve) => {
+          fetchedAt[t] = Date.now()
+          ctx.childProcess.execFile('git', ['fetch', '--all', '--prune', '--quiet'], { cwd: t, env, timeout: 20000 }, () => resolve())
+        })))
+      }
+      for (const top of tops) {
         const r = await gitRun(top, ['status', '-b', '--porcelain=v1', '-z', '-uall'])
         if (r.err) continue
         repos.push({ top, name: path.basename(top), rel: path.relative(cwd, top), ...parseStatus(r.out) })

@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.4.1] - 2026-12-02
+
+- Git changes shows how each repo stands against its remote: **↑N** commits not pushed, **↓N** commits on the remote not pulled, **local** for a branch with no upstream, **gone** when the upstream branch was deleted. The card border takes the badge's colour. Opening the tab and Rescan run `git fetch` first (never prompts; a repo that needs a password just stays unfetched).
+- The **↓N** badge is clickable (pull) on a repo that is behind: `git pull --ff-only` (never a merge commit; conflicting local edits show git's message instead). A diverged branch (both ↑ and ↓) has no click: its ↓ says to ask the agent to merge or rebase. Push has no button: ↑N and **local** say to ask the agent to push.
+
 ## [1.4.0] - 2026-12-02
 
 - Chat no longer waits for background commands. Each agent keeps one live `claude` process (streaming input, like Claude Desktop): a turn ends when Claude replies, even if a background command (a dev server, a background agent) is still running. When one finishes, Claude is told and looks at the result by itself.

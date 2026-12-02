@@ -1891,6 +1891,7 @@ function Inner({ ctx }) {
   const [rightW, setRightW] = useState(340)
   useEffect(() => { ctx.storage.get('rightWidth').then((v) => { const n = Number(v); if (n >= 260) setRightW(Math.min(n, 700)) }).catch(() => {}) }, [])
   const [git, setGit] = useState(null)
+  const [pulling, setPulling] = useState({}) // repo top -> true while its Pull runs
   useEffect(() => { ctx.storage.get('rightTab').then((v) => { if (v === 'git' || v === 'files' || v === 'info' || v === 'anatomy') setRightTab(v) }).catch(() => {}) }, [])
   const pickTab = (k) => { setRightTab(k); ctx.storage.set('rightTab', k) }
   const [info, setInfo] = useState(null)
@@ -2027,6 +2028,12 @@ function Inner({ ctx }) {
       }),
       ctx.ipc.on('system-prompt', (d) => { const c = curRef.current; if (c && c.cwd === d.cwd) setSysp(d) }),
       ctx.ipc.on('anatomy', (d) => { const c = curRef.current; if (c && c.cwd === d.cwd) setAnat(d) }),
+      ctx.ipc.on('git-pull-done', (d) => {
+        setPulling((m) => { const n = { ...m }; delete n[d.top]; return n })
+        if (d.error) message.error('Pull failed: ' + d.error.split('\n').slice(0, 3).join(' '))
+        else message.success('Pulled ' + d.top.split('/').pop())
+        const c = curRef.current; if (c && c.cwd === d.cwd) ctx.ipc.send('git-changes', { cwd: c.cwd })
+      }),
       ctx.ipc.on('git-changes', (d) => { const c = curRef.current; if (c && c.cwd === d.cwd) setGit((g) => (g && g.cwd === d.cwd && JSON.stringify(g.repos) === JSON.stringify(d.repos) && g.error === d.error ? g : d)) }),
       ctx.ipc.on('session-info', (d) => { const c = curRef.current; if (c && c.cwd === d.cwd) setInfo(d) }),
       ctx.ipc.on('turn-start', (d) => setBusyMap((b) => (b[d.cwd] ? b : { ...b, [d.cwd]: true }))), // also a turn Claude starts by itself (a background task finished)
@@ -2208,7 +2215,8 @@ function Inner({ ctx }) {
   useEffect(() => {
     if (!cur || cur.missing || !infoOpen) return
     const ask = () => ctx.ipc.send('git-changes', { cwd: cur.cwd })
-    ask() // always: decides whether the Git tab exists
+    // always: decides whether the Git tab exists. Opening the Git tab also fetches, so "behind" is fresh
+    ctx.ipc.send('git-changes', { cwd: cur.cwd, fetch: rightTab === 'git' })
     if (rightTab !== 'git' && rightTab !== 'files') return
     const t = setInterval(ask, 5000)
     return () => clearInterval(t)
@@ -2508,26 +2516,52 @@ function Inner({ ctx }) {
     </div>
   )
 
+  // how a repo's branch stands against its upstream: badges for the header, most urgent first
+  const syncOf = (r) => {
+    const up = r.upstream || 'remote', out = []
+    const n = (k, w) => k + ' ' + w + (k === 1 ? '' : 's')
+    if (r.ahead) out.push({ key: 'ahead', label: '↑' + r.ahead, color: '#d97706', bg: 'rgba(217,119,6,.12)', tip: n(r.ahead, 'commit') + ' not pushed to ' + up, hint: 'Ask the agent to push' })
+    if (r.behind) out.push({ key: 'behind', label: '↓' + r.behind, color: '#2563eb', bg: 'rgba(37,99,235,.12)', tip: n(r.behind, 'commit') + ' on ' + up + ' not pulled', ...(r.ahead ? { hint: 'Diverged from ' + up + ', ask the agent to merge or rebase' } : { pull: true }) })
+    if (r.gone) out.push({ key: 'gone', label: 'gone', color: '#dc2626', bg: 'rgba(220,38,38,.12)', tip: up + ' no longer exists on the remote' })
+    else if (!r.upstream && r.branch && !r.detached && 'upstream' in r) out.push({ key: 'local', label: 'local', color: '#d97706', bg: 'rgba(217,119,6,.12)', tip: 'Branch has no upstream (never pushed)', hint: 'Ask the agent to push' })
+    return out
+  }
   const changesEl = !git ? (
     <div style={{ padding: 8, fontSize: 13, color: T.mute }}>Scanning git…</div>
   ) : git.repos.length === 0 ? (
     <div style={{ padding: 8, fontSize: 13, color: T.mute }}>{git.error || 'No git repo found in this folder.'}</div>
   ) : (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-      {git.repos.map((r) => (
-        <div key={r.top} style={{ border: '1px solid ' + T.border, borderRadius: 14, overflow: 'hidden' }}>
-          <div title={r.top} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '9px 12px', background: T.muted }}>
+      {git.repos.map((r) => {
+        const sync = syncOf(r)
+        return (
+        <div key={r.top} style={{ border: '1px solid ' + (sync.length ? sync[0].color : T.border), borderRadius: 14, overflow: 'hidden' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '9px 12px', background: T.muted }}>
             <GitMark />
-            <span style={{ ...ellipsis, fontWeight: 600, flex: 1, minWidth: 0 }}>{r.rel && r.rel !== '' ? r.rel : r.name}</span>
+            <span title={r.top} style={{ ...ellipsis, fontWeight: 600, flex: 1, minWidth: 0 }}>{r.rel && r.rel !== '' ? r.rel : r.name}</span>
+            {sync.map((b) => {
+              const pill = { fontSize: 12, fontWeight: 600, color: b.color, background: b.bg, borderRadius: 999, padding: '1px 7px', flexShrink: 0, fontVariantNumeric: 'tabular-nums', border: 'none', fontFamily: 'inherit', lineHeight: '18px' }
+              if (!b.pull) return <Tooltip key={b.key} title={b.hint ? b.tip + '. ' + b.hint + '.' : b.tip}><span style={pill}>{b.label}</span></Tooltip>
+              const busy = !!pulling[r.top]
+              return (
+                <Tooltip key={b.key} title={busy ? 'Pulling…' : 'Pull ' + b.tip.replace(' not pulled', '') + ' (fast-forward only)'}>
+                  <button type="button" disabled={busy} style={{ ...pill, cursor: busy ? 'default' : 'pointer', opacity: busy ? 0.6 : 1 }}
+                    onClick={() => { setPulling((m) => ({ ...m, [r.top]: true })); ctx.ipc.send('git-pull', { cwd: cur.cwd, top: r.top }) }}>
+                    {busy ? '…' : b.label}
+                  </button>
+                </Tooltip>
+              )
+            })}
             {r.branch ? <span style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 12, color: T.mute, flexShrink: 0 }}><BranchIcon size={13} />{r.branch}</span> : null}
           </div>
           <div style={{ padding: '6px 0' }}>
             {r.files.length === 0
-              ? <div style={{ padding: '4px 12px', fontSize: 13, color: T.mute }}>No changes</div>
+              ? <div style={{ padding: '4px 12px', fontSize: 13, color: T.mute }}>No uncommitted changes</div>
               : <TreeNode node={buildTree(r.files)} depth={0} onOpen={(rel) => openFile(r.top + '/' + rel)} />}
           </div>
         </div>
-      ))}
+        )
+      })}
     </div>
   )
 
@@ -2553,7 +2587,7 @@ function Inner({ ctx }) {
       <div style={{ flexShrink: 0, padding: '12px 16px 8px', display: 'flex', alignItems: 'center', gap: 8 }}>
         <Tabs variant="pill" activeKey={rightTab} onChange={pickTab} items={[{ key: 'info', label: 'Info' }, { key: 'files', label: 'Files' }, { key: 'anatomy', label: 'Anatomy' }, ...(hasGit ? [{ key: 'git', label: 'Git changes' }] : [])]} />
         <span style={{ flex: 1 }} />
-        {rightTab === 'git' ? <Tooltip title="Rescan"><Button type="icon" size="small" aria-label="Rescan" icon={<Icon name="refresh" size={14} />} onClick={() => ctx.ipc.send('git-changes', { cwd: cur.cwd })} /></Tooltip> : null}
+        {rightTab === 'git' ? <Tooltip title="Fetch remotes and rescan"><Button type="icon" size="small" aria-label="Rescan" icon={<Icon name="refresh" size={14} />} onClick={() => ctx.ipc.send('git-changes', { cwd: cur.cwd, fetch: true })} /></Tooltip> : null}
       </div>
       {/* Anatomy › Flow: the canvas fills the panel, so no scroll here */}
       <div style={{ flex: 1, minHeight: 0, overflowY: rightTab === 'anatomy' && (anatSub === 'flow' || anatSub === 'prompt') ? 'hidden' : 'auto', padding: '4px 16px 16px', display: 'flex', flexDirection: 'column' }}>
