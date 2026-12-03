@@ -3,11 +3,13 @@ import 'https://cdn.jsdelivr.net/npm/@xterm/xterm@6.0.0/css/xterm.css'
 import { Terminal } from '@xterm/xterm@6.0.0'
 import { FitAddon } from '@xterm/addon-fit@0.11.0'
 import { WebglAddon } from '@xterm/addon-webgl@0.19.0'
-import 'https://cdn.jsdelivr.net/npm/devnonla-ui@0.20.5/dist/nonla-ui.css'
+import 'https://cdn.jsdelivr.net/npm/devnonla-ui@0.20.7/dist/nonla-ui.css'
 import 'https://cdn.jsdelivr.net/npm/@xyflow/react@12.12.0/dist/style.css'
 import { ReactFlow, Background, Controls, Handle, Position, MarkerType } from '@xyflow/react@12.12.0'
-import { App, Button, CodeBlock, ColorPicker, ContextMenu, Dropdown, Empty, Splitter, Tabs, Icon, Input, Modal, SearchInput, Select, SortableTree, Tag, TextArea, Tooltip, Tree, message } from 'devnonla-ui@0.20.5/esm'
-import { ChatMarkdown, ChatSpinner, ChatThinking, ChatToolCall, ChatUserMessage, ToolUiTrailing, resolveToolUI } from 'devnonla-ui@0.20.5/esm/chat'
+import { App, Button, CodeBlock, ColorPicker, ContextMenu, Dropdown, Empty, Splitter, Tabs, Icon, Input, Modal, SearchInput, Select, SortableTree, Tag, TextArea, Tooltip, Tree, message  } from 'devnonla-ui@0.20.7/esm'
+import { ChatMarkdown, ChatSpinner, ChatThinking, ChatToolCall, ChatUserMessage, ToolUiTrailing, resolveToolUI } from 'devnonla-ui@0.20.7/esm/chat'
+import { MarkdownViewer } from 'devnonla-ui@0.20.7/esm/markdown'
+import { createRoot } from 'react-dom/client'
 import * as NA from 'react-nice-avatar@1.5.0'
 
 const MODES = [
@@ -1734,6 +1736,75 @@ const ChatList = memo(function ChatList({ chat: all, limit, onMore }) {
 })
 
 const imageCache = {}
+// Markdown file preview (devnonla-ui MarkdownViewer, which renders README-style HTML too). Images with a relative path
+// (docs/shot.png) point at files next to the .md: once drawn, each is read through the backend and swapped in as a data URL.
+// Monaco's AMD loader leaves a global `define`. Mermaid (inside the devnonla-ui markdown bundle) has UMD parts, such as fastdom,
+// that call any global `define` instead of running: Monaco throws "anonymous define" and every mermaid block stays as code.
+// While a preview is open, the global `define` is hidden; it comes back when the last preview closes (Monaco only needs it
+// when it loads more of its own modules, and the editor is hidden under the preview).
+let amdHidden = 0, amdSaved
+const hideAmd = () => { if (amdHidden++ === 0 && typeof window.define === 'function') { amdSaved = window.define; window.define = undefined } }
+const restoreAmd = () => { if (--amdHidden === 0 && amdSaved) { window.define = amdSaved; amdSaved = undefined } }
+// Mermaid sets itself up once per page, on its first diagram, and a failed setup stays failed. So it is set up when Agent Desk
+// starts, with `define` hidden: one tiny diagram drawn off screen. Monaco may already be loaded (the page outlives a reload).
+function warmMermaid() {
+  if (window.__caMermaidWarm) return
+  window.__caMermaidWarm = true
+  hideAmd()
+  const host = document.createElement('div')
+  host.style.cssText = 'position:fixed;left:-10000px;top:0;width:480px;height:320px;visibility:hidden;pointer-events:none'
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  root.render(<MarkdownViewer value={'```mermaid\nflowchart LR\n  A --> B\n```\n'} />)
+  const start = Date.now()
+  const iv = setInterval(() => {
+    if (!host.querySelector('svg[id^="mermaid"]') && Date.now() - start < 15000) return
+    clearInterval(iv)
+    setTimeout(() => { root.unmount(); host.remove(); restoreAmd() }, 0)
+  }, 200)
+}
+function MdPreview({ path, value }) {
+  const box = useRefR(null)
+  // hidden during render, before MarkdownViewer's mermaid blocks load (child effects run before this component's own)
+  const amdRef = useRefR(false)
+  if (!amdRef.current) { amdRef.current = true; hideAmd() }
+  useEffectR(() => () => { if (amdRef.current) { amdRef.current = false; restoreAmd() } }, [])
+  useEffectR(() => {
+    const el = box.current
+    if (!el || !window.__caOn) return
+    // an SSH agent's file is ssh://user@host/abs/path: keep that prefix, resolve the path part
+    const m = /^(ssh:\/\/[^/]+)(\/.*)$/.exec(path)
+    const pre = m ? m[1] : '', fp = m ? m[2] : path
+    const dir = fp.slice(0, fp.lastIndexOf('/'))
+    const want = {} // absolute path -> img elements
+    el.querySelectorAll('img').forEach((img) => {
+      const raw = img.getAttribute('src') || ''
+      if (!raw || /^(https?:|data:|blob:|\/\/)/i.test(raw)) return
+      let clean = raw.split(/[?#]/)[0]
+      try { clean = decodeURIComponent(clean) } catch (e) {}
+      const out = []
+      for (const p of (clean.startsWith('/') ? clean : dir + '/' + clean).split('/')) { if (p === '..') out.pop(); else if (p !== '.' && p !== '') out.push(p) }
+      const key = pre + '/' + out.join('/')
+      if (imageCache[key]) { img.src = imageCache[key]; return }
+      ;(want[key] || (want[key] = [])).push(img)
+    })
+    if (!Object.keys(want).length) return
+    const off = window.__caOn('image-data', (d) => {
+      const imgs = want[d.path]
+      if (!imgs || !d.dataUrl) return
+      imageCache[d.path] = d.dataUrl
+      imgs.forEach((img) => { img.src = d.dataUrl })
+    })
+    Object.keys(want).forEach((p) => window.__caSend('read-image', { path: p }))
+    return () => off && off()
+  }, [path, value])
+  // The markdown bundle keeps its own copy of devnonla-ui's color mode, which nothing sets, so Mermaid would draw dark boxes.
+  // Every diagram gets the light theme instead (a diagram that sets its own %%{init}%% keeps it).
+  const shown = useMemoR(() => value.replace(/^([ \t]*)(```|~~~)[ \t]*mermaid[^\n]*\n(?![ \t]*%%\{)/gm,
+    (open, ind) => open + ind + '%%{init: {"theme": "default"}}%%\n'), [value])
+  return <div ref={box}><MarkdownViewer value={shown} sandbox /></div>
+}
+
 function ChatImage({ src: raw }) {
   const ag = mainAgent.p
   const src = ag && ag.remote && raw.startsWith('/') ? 'ssh://' + ag.remote + raw : raw // a remote agent's images are on its host
@@ -1765,6 +1836,7 @@ function ChatImage({ src: raw }) {
   )
 }
 const IMG_RE = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i
+const MD_RE = /\.(md|markdown|mdx)$/i
 // Image preview in the file viewer: the backend reads the file as a data URL.
 // Background switch like VS Code's image preview: white icons/SVGs disappear on a light checkerboard, so the viewer can flip to dark.
 const IMG_BGS = {
@@ -1889,6 +1961,7 @@ function Inner({ ctx }) {
   const [explorer, setExplorer] = useState(null) // { tabs: [path], active }
   const [baseData, setBaseData] = useState({}) // path -> committed (HEAD) text or null, for the diff view
   const [diffOff, setDiffOff] = useState({}) // path -> true when the user switched the diff off
+  const [mdPreview, setMdPreview] = useState({}) // file viewer: Markdown files shown as a rendered preview instead of the editor
   const [dirtyFiles, setDirtyFiles] = useState({}) // path -> true while the editor holds unsaved changes
   const editsRef = useRef({})                        // path -> latest editor text
   const [fileData, setFileData] = useState({})   // path -> { content?, error?, size? }
@@ -2110,6 +2183,7 @@ function Inner({ ctx }) {
         else setTimeout(() => flushRef.current && flushRef.current(d.cwd), 300)
       }),
     ]
+    warmMermaid()
     ctx.ipc.send('load-people', {})
     ctx.ipc.send('load-teams', {})
     ctx.ipc.send('running-list', {})
@@ -2342,7 +2416,11 @@ function Inner({ ctx }) {
   // The tree beside the viewer: the project for a project file; for a file outside it, the folder that holds it when that folder
   // belongs to the file (a memory folder, a skill folder, the agents folder), so it opens next to its siblings. A CLAUDE.md outside
   // the project sits in a general folder (~/.claude, another repo): it opens on its own, without a tree.
-  const openFile = (p, root) => {
+  // diff: opened from Git changes, so the viewer starts on the diff vs. the last commit; from anywhere else it starts as a plain editor
+  const openFile = (p, root, diff = false) => {
+    setDiffOff((m) => (!!m[p] === !diff ? m : { ...m, [p]: !diff }))
+    // a Markdown file opens on its rendered preview, except from Git changes (there the diff is what you came for)
+    if (MD_RE.test(p)) setMdPreview((m) => (!!m[p] === !diff ? m : { ...m, [p]: !diff }))
     const inProject = !!cur && p.startsWith(cur.cwd.replace(/\/$/, '') + '/')
     if (!root && !inProject && /\/CLAUDE(\.local)?\.md$/i.test(p)) {
       setExplorer({ active: p, root: null, solo: true })
@@ -2790,7 +2868,7 @@ function Inner({ ctx }) {
           <div style={{ padding: '6px 0' }}>
             {r.files.length === 0
               ? <div style={{ padding: '4px 12px', fontSize: 13, color: T.mute }}>No uncommitted changes</div>
-              : <TreeNode node={buildTree(r.files)} depth={0} onOpen={(rel) => openFile(r.top + '/' + rel)} />}
+              : <TreeNode node={buildTree(r.files)} depth={0} onOpen={(rel) => openFile(r.top + '/' + rel, undefined, true)} />}
           </div>
         </div>
         )
@@ -3142,19 +3220,29 @@ function Inner({ ctx }) {
                   <span style={{ fontSize: 14, fontWeight: 600, flexShrink: 0 }}>{explorer.active.split('/').pop()}</span>
                   <span style={{ ...ellipsis, fontFamily: MONO, fontSize: 12, color: T.mute, minWidth: 0, flex: 1, direction: 'rtl', textAlign: 'left' }} title={explorer.active}>{'\u200E' + explorer.active.slice(0, explorer.active.lastIndexOf('/')).replace(/^\/Users\/[^/]+/, '~')}</span>
                   {dirtyFiles[explorer.active] ? <span style={{ fontSize: 12, color: '#a16207', flexShrink: 0 }}>● Unsaved</span> : null}
-                  {baseData[explorer.active] != null ? <Tooltip title={diffOff[explorer.active] ? 'Show changes vs. last commit' : 'Hide diff, plain editor'}><Button size="small" type={diffOff[explorer.active] ? 'default' : 'primary'} onClick={() => setDiffOff((m) => ({ ...m, [explorer.active]: !m[explorer.active] }))}>Diff</Button></Tooltip> : null}
+                  {MD_RE.test(explorer.active) ? <Tooltip title={mdPreview[explorer.active] ? 'Back to the editor' : 'Show the rendered Markdown'}><Button size="small" type={mdPreview[explorer.active] ? 'primary' : 'default'} onClick={() => setMdPreview((m) => ({ ...m, [explorer.active]: !m[explorer.active] }))}>Preview</Button></Tooltip> : null}
+                  {baseData[explorer.active] != null && !mdPreview[explorer.active] ? <Tooltip title={diffOff[explorer.active] ? 'Show changes vs. last commit' : 'Hide diff, plain editor'}><Button size="small" type={diffOff[explorer.active] ? 'default' : 'primary'} onClick={() => setDiffOff((m) => ({ ...m, [explorer.active]: !m[explorer.active] }))}>Diff</Button></Tooltip> : null}
                   <Tooltip title="Copy path"><Button type="icon" size="small" aria-label="Copy path" icon={<Icon name="copy" size={13} />} onClick={() => copy(explorer.active, 'Path copied')} /></Tooltip>
                   <Tooltip title="Save (⌘S)"><Button type="primary" size="small" disabled={!dirtyFiles[explorer.active]} onClick={saveActive}>Save</Button></Tooltip>
                 </div>
               ) : null}
               <div style={{ flex: 1, minHeight: 0, position: 'relative' }}>
                 {/* one Monaco instance for the whole dialog: switching files only swaps its model (no remount, no flicker) */}
-                <div style={{ position: 'absolute', inset: 0, visibility: explorer.active ? 'visible' : 'hidden' }}>
+                {/* hidden (not unmounted) under a Markdown preview: Monaco's scrollbar and overview ruler sit above other layers */}
+                <div style={{ position: 'absolute', inset: 0, visibility: explorer.active && !(MD_RE.test(explorer.active) && mdPreview[explorer.active]) ? 'visible' : 'hidden' }}>
                   <MonacoView path={explorer.active || ''} content={explorer.active && fileData[explorer.active] ? fileData[explorer.active].content : null}
                     original={explorer.active && !diffOff[explorer.active] && baseData[explorer.active] != null ? baseData[explorer.active] : null}
                     onEdit={(p, v, dirty) => { editsRef.current[p] = v; setDirtyFiles((m) => (!!m[p] === dirty ? m : dirty ? { ...m, [p]: true } : (() => { const n = { ...m }; delete n[p]; return n })())) }}
                     onSave={saveActive} />
                 </div>
+                {explorer.active && MD_RE.test(explorer.active) && mdPreview[explorer.active] && fileData[explorer.active] && fileData[explorer.active].content != null ? (
+                  // rendered with the unsaved edits, if any; the editor underneath keeps them
+                  <div style={{ position: 'absolute', inset: 0, overflowY: 'auto', background: 'var(--background)', zIndex: 1 }}>
+                    <div style={{ maxWidth: 900, margin: '0 auto', padding: '24px 32px 48px' }}>
+                      <MdPreview path={explorer.active} value={editsRef.current[explorer.active] != null ? editsRef.current[explorer.active] : fileData[explorer.active].content} />
+                    </div>
+                  </div>
+                ) : null}
                 {explorer.active && IMG_RE.test(explorer.active) ? <ExplorerImage path={explorer.active} /> : (() => {
                   const d = explorer.active ? fileData[explorer.active] : null
                   const msg = !explorer.active ? ['Pick a file in the tree on the left', T.mute] : d && d.error ? [d.error, '#b91c1c'] : !d || d.content == null ? [null, T.mute] : null

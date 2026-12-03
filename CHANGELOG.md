@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.7.0] - 2026-12-03
+
+- File viewer: a **Preview** button on Markdown files (`.md`, `.markdown`, `.mdx`) shows the rendered page with the devnonla-ui Markdown viewer, unsaved edits included. Click it again to go back to the editor.
+- The preview renders README-style HTML (`<p align="center">`, `<img>`, `<table>`…), cleaned with GitHub's allow-list, and shows images given by a path next to the file (such as `docs/images/shot.webp`), also for SSH agents.
+- The preview draws Mermaid diagrams, in Mermaid's light theme.
+- devnonla-ui 0.20.7.
+- A file opened from Files (or Anatomy) starts as a plain editor; one opened from Git changes starts on the diff. The Diff button still switches it.
+- A Markdown file opened from Files (or Anatomy) starts on its preview; from Git changes it starts on the diff.
+
 ## [1.6.0] - 2026-12-03
 
 - Files tab: the project folder's full path is shown above the tree.
