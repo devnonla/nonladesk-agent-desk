@@ -2378,7 +2378,8 @@ function Inner({ ctx }) {
     const el = document.querySelector('[data-tree-path="' + CSS.escape(p) + '"]')
     if (el) { el.scrollIntoView({ block: 'center' }); revealRef.current = null }
   })
-  const renderDir = (dir, depth, onFile = openFile, activePath = null) => {
+  // ign: the folder itself is git-ignored, so everything under it is shown dimmed too
+  const renderDir = (dir, depth, onFile = openFile, activePath = null, ign = false) => {
     const d = dirs[dir]
     if (!d) return <div style={{ padding: '3px 0 3px ' + (12 + depth * 16) + 'px', fontSize: 12, color: T.mute }}>Reading…</div>
     if (d.error) return <div style={{ padding: '3px 12px', fontSize: 12, color: '#b91c1c' }}>{d.error}</div>
@@ -2387,21 +2388,32 @@ function Inner({ ctx }) {
       const abs = dir.replace(/\/$/, '') + '/' + e.name
       const st = gitStatusOf[abs]
       const open = !!openDirs[abs]
+      const dim = ign || !!e.ignored
       return (
         <div key={abs}>
           <div className="ca-row" data-tree-path={activePath ? abs : undefined} onClick={() => (e.isDir ? toggleDir(abs) : onFile(abs))} title={abs}
             style={{ display: 'flex', alignItems: 'center', gap: 7, padding: '3px 10px 3px ' + (10 + depth * 16) + 'px', fontSize: 13, cursor: 'pointer', borderRadius: 6, background: activePath === abs ? 'rgba(37,99,235,.12)' : undefined }}>
             {e.isDir ? <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" style={{ flexShrink: 0, color: T.mute, transform: open ? 'rotate(90deg)' : 'none', transition: 'transform .12s' }}><path d="m9 6 6 6-6 6" /></svg> : <span style={{ width: 10, flexShrink: 0 }} />}
-            {e.isDir ? <FolderFill size={16} name={e.name} open={open} /> : <FileGlyph name={e.name} />}
-            <span style={{ ...ellipsis, flex: 1, minWidth: 0, color: st ? ST_COLOR[st] : (e.isDir && dirtyDirsOf[abs] ? '#a16207' : undefined) }}>{e.name}</span>
+            <span style={{ display: 'flex', flexShrink: 0, opacity: dim ? 0.45 : 1 }}>{e.isDir ? <FolderFill size={16} name={e.name} open={open} /> : <FileGlyph name={e.name} />}</span>
+            <span style={{ ...ellipsis, flex: 1, minWidth: 0, color: st ? ST_COLOR[st] : (e.isDir && dirtyDirsOf[abs] ? '#a16207' : dim ? T.mute : undefined), opacity: dim && !st ? 0.75 : 1 }}>{e.name}</span>
             {st ? <span style={{ fontFamily: MONO, fontSize: 12, fontWeight: 600, color: ST_COLOR[st] }}>{st}</span> : (e.isDir && dirtyDirsOf[abs] ? <span style={{ width: 6, height: 6, borderRadius: 3, background: '#a16207' }} /> : null)}
           </div>
-          {e.isDir && open ? renderDir(abs, depth + 1, onFile, activePath) : null}
+          {e.isDir && open ? renderDir(abs, depth + 1, onFile, activePath, dim) : null}
         </div>
       )
     })
   }
-  const filesEl = cur ? <div style={{ margin: '0 -6px' }}>{renderDir(cur.cwd, 0)}</div> : null
+  // the project folder's name above the tree, as a heading (the tree itself is not nested under it)
+  const filesEl = cur ? (
+    <div style={{ margin: '0 -6px' }}>
+      <div title={cur.cwd} style={{ display: 'flex', alignItems: 'center', gap: 7, margin: '0 6px 6px', padding: '5px 10px', fontSize: 12, fontFamily: MONO, color: T.mute, background: T.muted, border: '1px solid ' + T.border, borderRadius: 8 }}>
+        <FolderFill size={16} open />
+        {/* a long path is cut on the left: its end (the folder name) matters most */}
+        <span style={{ ...ellipsis, flex: 1, minWidth: 0, direction: 'rtl', textAlign: 'left' }}>{'\u200E' + cur.cwd}</span>
+      </div>
+      {renderDir(cur.cwd, 0)}
+    </div>
+  ) : null
   const explorerActive = explorer && explorer.active
   const saveActive = () => {
     const p = explorer && explorer.active

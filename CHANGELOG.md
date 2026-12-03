@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.6.0] - 2026-12-03
+
+- Files tab: the project folder's full path is shown above the tree.
+- Files tab: files and folders that git ignores (`node_modules`, `dist`, build output…) are shown dimmed, and so is everything inside an ignored folder. Works for SSH agents too.
+
 ## [1.5.1] - 2026-12-02
 
 - Fixed: a chat could show only the message you just sent, with its history and Claude's reply missing. When a long tool output was cut at its size limit in the middle of an emoji, the host dropped the whole session list. Every message to the UI now has such half characters repaired first.

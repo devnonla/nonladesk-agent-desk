@@ -1409,13 +1409,28 @@ module.exports = async function setup(ctx) {
     }
   })
   // Files tab: lazy directory listing
+  // Which of a folder's entries git ignores (dimmed in the tree). Outside a repo, or if git fails, none.
+  const ignoredIn = (dir, entries) => new Promise((resolve) => {
+    if (!entries.length) return resolve(new Set())
+    let p
+    try {
+      p = ctx.childProcess.execFile('git', ['check-ignore', '--stdin', '-z'], { cwd: dir, timeout: 10000, maxBuffer: 4 * 1024 * 1024 }, (err, out) =>
+        resolve(new Set(String(out || '').split('\0').filter(Boolean).map((x) => x.replace(/\/$/, '')))))
+    } catch (e) { return resolve(new Set()) }
+    p.stdin.on('error', () => {})
+    p.stdin.end(entries.map((e) => e.name + (e.isDir ? '/' : '')).join('\0') + '\0')
+  })
   ctx.ipc.on('list-dir', async ({ path: dir }) => {
     const r = remoteOf(dir)
     if (r) {
-      const res = await sshExec(r.dest, 'cd ' + q(r.path) + ' && ls -1ApL 2>/dev/null', { timeout: 20000 })
+      // after the listing: the entries git ignores (a folder is passed as "name/" so a "dist/" rule matches it)
+      const res = await sshExec(r.dest, 'cd ' + q(r.path) + ' && ls -1ApL 2>/dev/null; printf "\\001\\n"; ls -1ApL 2>/dev/null | git -c core.quotePath=false check-ignore --stdin 2>/dev/null; true', { timeout: 20000 })
       if (res.code !== 0) return ctx.ipc.send('dir-list', { path: dir, entries: [], error: res.code === 255 ? sshFail(res, r.dest) : 'Folder not found' })
-      const entries = res.out.toString('utf8').split('\n').filter(Boolean)
-        .map((x) => ({ name: x.replace(/\/$/, ''), isDir: x.endsWith('/') }))
+      const [lsOut, ignOut] = res.out.toString('utf8').split('\u0001\n')
+      if (ignOut === undefined) return ctx.ipc.send('dir-list', { path: dir, entries: [], error: 'Folder not found' })
+      const ign = new Set(ignOut.split('\n').filter(Boolean).map((x) => x.replace(/\/$/, '')))
+      const entries = lsOut.split('\n').filter(Boolean)
+        .map((x) => { const name = x.replace(/\/$/, ''); return { name, isDir: x.endsWith('/'), ignored: ign.has(name) } })
         .filter((e) => e.name !== '.git' && e.name !== '.DS_Store')
         .sort((a, b) => (a.isDir === b.isDir ? a.name.localeCompare(b.name) : a.isDir ? -1 : 1)).slice(0, 3000)
       return ctx.ipc.send('dir-list', { path: dir, entries })
@@ -1425,6 +1440,8 @@ module.exports = async function setup(ctx) {
       const entries = items.filter((i) => i.name !== '.git' && i.name !== '.DS_Store')
         .map((i) => ({ name: i.name, isDir: i.isDirectory() || (i.isSymbolicLink() && (() => { try { return fs.statSync(path.join(dir, i.name)).isDirectory() } catch (e) { return false } })()) }))
         .sort((a, b) => (a.isDir === b.isDir ? a.name.localeCompare(b.name) : a.isDir ? -1 : 1)).slice(0, 3000)
+      const ign = await ignoredIn(dir, entries)
+      for (const e of entries) if (ign.has(e.name)) e.ignored = true
       ctx.ipc.send('dir-list', { path: dir, entries })
     } catch (e) { ctx.ipc.send('dir-list', { path: dir, entries: [], error: String(e.message || e) }) }
   })
