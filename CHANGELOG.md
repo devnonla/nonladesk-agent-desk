@@ -1,5 +1,9 @@
 # Changelog
 
+## [1.8.1] - 2026-12-04
+
+- Model and effort are chosen per agent: picking one for an agent no longer changes it for every other agent. Each agent keeps its choice across reloads; an agent with no choice yet uses the one you had before this version.
+
 ## [1.8.0] - 2026-12-03
 
 - SSH agents: a chat still running on the host when Agent Desk reloads or restarts is picked up again: the agent shows as busy, the chat keeps updating, Stop works, and a new message waits for it instead of starting a second Claude on the same session.

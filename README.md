@@ -1,41 +1,155 @@
-# Agent Desk
+<p align="center">
+  <img src="icon.svg" alt="Agent Desk" width="112" height="112">
+</p>
 
-A Nonla Desk mini app: an agent workspace for Claude Code. Each project folder (on this Mac or on a server over SSH) becomes an agent you can chat with, with its files, git changes and terminal next to the conversation.
+<h1 align="center">Agent Desk</h1>
 
-Not an official Anthropic product. It drives the `claude` CLI you already have installed.
+<p align="center">
+  <strong>Every project gets its own Claude Code agent: chat, files, git and terminal side by side, on your Mac or over SSH.</strong><br>
+  A mini app for <a href="https://github.com/devnonla/nonla-desk">Nonla Desk</a>.
+</p>
 
-## Features
+<p align="center">
+  <a href="https://github.com/devnonla/nonladesk-agent-desk/releases/latest"><img src="https://img.shields.io/github/v/release/devnonla/nonladesk-agent-desk?style=flat-square&color=d97757" alt="Release"></a>
+  <img src="https://img.shields.io/badge/macOS-12%2B-1a1a1a?style=flat-square&logo=apple&logoColor=white" alt="macOS 12+">
+  <img src="https://img.shields.io/badge/Nonla%20Desk-0.7.0%2B-ffa333?style=flat-square" alt="Nonla Desk 0.7.0+">
+  <img src="https://img.shields.io/badge/needs-Claude%20Code%20CLI-d97757?style=flat-square" alt="Needs the Claude Code CLI">
+</p>
 
-- **Agents per folder**: add a local folder or a folder on an SSH host; each keeps its Claude Code session, name, avatar and team.
-- **Chat**: send messages to `claude`, see tool calls, thinking and replies as they stream; stop a run, clear the conversation, queue a message while it is busy or send it right away (Claude reads it mid-turn). Claude Code's task list shows as a card in the chat. Background commands and agents never hold the chat: they show above the input with their live output and a Stop button.
-- **Terminal**: interactive `claude` in an embedded terminal (local agents).
-- **Terminal dock**: shell tabs below the chat (Ctrl+`), for local and SSH agents.
-- **Files**: browse the folder, open files in a Monaco editor, edit and save (⌘S). Files changed since the last commit open as a diff against `HEAD`: side by side when the window is wide, inline when narrow, with a Diff button to turn it off.
-- **Git changes**: modified, added and untracked files of every repo in the folder.
-- **Info & Anatomy**: session stats (tokens, models, tool calls), lists of the agent's skills, MCP servers, memory, subagents and tools, the system prompt, and a flow map of them all; tools can be turned off per agent.
-- **Teams**: group agents and give a team a shared brief.
+<p align="center">
+  <a href="#-install">Install</a> ·
+  <a href="#-features">Features</a> ·
+  <a href="#-make-it-yours">Make it yours</a> ·
+  <a href="#-how-to-use">How to use</a> ·
+  <a href="#-requirements">Requirements</a> ·
+  <a href="#-what-it-touches">What it touches</a>
+</p>
 
-## Requirements
+<p align="center">
+  <img src="docs/images/hero.webp" alt="Agent Desk: agents grouped in teams on the left, a chat with Claude Code in the middle with tool calls and a task list, session info on the right (illustration)" width="100%">
+</p>
 
-- Nonla Desk 0.7.0 or later.
-- [Claude Code](https://claude.com/claude-code) (`claude`) installed and logged in on this Mac (looked up on `PATH` and in `~/.local/bin`).
-- `python3` on this Mac, for the embedded terminal (it provides the PTY).
-- For SSH agents: `ssh` access with keys or your SSH agent (no password prompts; `BatchMode`), and `claude` installed on the host. SSH agents log in to Claude with a token made by `claude setup-token`, which you paste once in **Add SSH agent → Claude login**; it is kept in the app's local storage and sent to the host only through ssh stdin.
+> [!NOTE]
+> Not an official Anthropic product. Agent Desk drives the `claude` CLI you already have installed and logged in.
 
-## What it touches
+---
 
-- Runs `claude`, `git`, `ssh` and `python3` on this Mac, and `claude`, `git` and shell commands on your SSH hosts.
-- Reads and writes files inside the folders you add, reads `~/.claude` (sessions, agents, skills, settings).
-- Keeps SSH connection sockets and pasted images in `~/.nonla-desk/agent-desk/`, and pasted images for remote agents in `~/.nonla-agent-desk/pastes` on the host.
-- Network: loads Monaco, xterm and UI libraries from `cdn.jsdelivr.net`. Everything else stays between this Mac, your SSH hosts and Claude Code itself.
+## 💡 Why Agent Desk
 
-## Install
+Running Claude Code in five projects means five terminal tabs, and losing track of which one is waiting for you. Agent Desk turns each project folder into an **agent** with a name, a face and its own Claude Code session. They sit in one sidebar, grouped in teams, and a dot tells you who is busy. Click one and its conversation, files, git changes and terminal are right there.
+
+- 🧑‍💻 **One agent per folder**: a local folder, or a folder on a server over SSH.
+- 💬 **A real chat, not a log**: tool calls, thinking and replies stream in; queue a message or send it right away.
+- 🗂️ **Everything next to the conversation**: files with a diff against `HEAD`, git changes, a terminal.
+- 🔍 **See inside the agent**: its skills, MCP servers, memory, subagents, tools and system prompt, as lists and as a map.
+- 🎨 **Make it yours**: it is plain source on your Mac. Ask Claude to recolor it or add a feature, and it reloads in a second.
+
+## 📦 Install
+
+**1.** [Download Nonla Desk](https://github.com/devnonla/nonla-desk/releases/latest) and open it.
+
+**2.** Add Agent Desk:
 
 ```bash
 nonladesk import devnonla/nonladesk-agent-desk
 nonladesk enable agent-desk
 ```
 
-Update later with `nonladesk import agent-desk` (`nonladesk outdated` shows when a new version is out).
-
 Want to read the code first? `nonladesk show devnonla/nonladesk-agent-desk` downloads it without installing and prints the commit; `nonladesk import devnonla/nonladesk-agent-desk --commit <that commit>` then installs exactly what you read.
+
+## ✨ Features
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/images/files.webp" alt="The file explorer with a side-by-side diff against HEAD (illustration)"><br>
+      <strong>Files and diffs</strong><br>
+      Browse the folder and edit in a Monaco editor (<code>⌘S</code> saves). Files changed since the last commit open as a diff against <code>HEAD</code>: side by side when the window is wide, inline when narrow.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/images/anatomy.webp" alt="The Anatomy flow map: the agent in the middle, its skills, MCP servers, memory, subagents and tools around it (illustration)"><br>
+      <strong>Anatomy</strong><br>
+      What Claude Code loads for this agent: skills, MCP servers, memory, subagents, tools and the exact system prompt, plus a flow map of them all. Turn tools off per agent.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/images/terminal.webp" alt="The chat with the terminal dock open below it, several shell tabs (illustration)"><br>
+      <strong>Terminal dock</strong><br>
+      Shell tabs right under the chat (<code>Ctrl+`</code>), for local and SSH agents. Or switch the whole view to an interactive <code>claude</code> in an embedded terminal.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/images/ssh.webp" alt="The Add SSH agent dialog with a list of hosts (illustration)"><br>
+      <strong>Agents on your servers</strong><br>
+      Pick a host, browse to a folder, and it is an agent like any other. Log in to Claude once on this Mac; SSH agents sign in on their hosts by themselves.
+    </td>
+  </tr>
+</table>
+
+| | |
+|---|---|
+| 🧑‍💻 **Agents per folder** | Local or SSH. Each keeps its Claude Code session, name, avatar and team. |
+| 💬 **Chat** | Tool calls, thinking and replies as they stream. Stop a run, clear the conversation, queue a message while it is busy or send it right away (Claude reads it mid-turn). |
+| ✅ **Task list** | Claude Code's to-dos show as a card in the chat, ticking off as it works. |
+| ⏳ **Background work** | Background commands and agents never hold the chat: they sit above the input with their live output and a Stop button. |
+| 🖥️ **Terminal** | Interactive `claude` in an embedded terminal (local agents), and a dock of shell tabs below the chat (`` Ctrl+` ``) for local and SSH agents. |
+| 📝 **Files** | Browse, open in Monaco, edit and save (`⌘S`), with a diff against `HEAD` for changed files. |
+| 🌿 **Git changes** | Modified, added and untracked files of every repo in the folder. |
+| 📊 **Info** | Session stats: tokens, models, tool calls, and a command to resume the session in your own terminal. |
+| 🔍 **Anatomy** | Skills, MCP servers, memory, subagents, tools and the system prompt, plus a flow map. Tools can be turned off per agent. |
+| 👥 **Teams** | Group agents and give a team a shared brief, like a `CLAUDE.md` for all of them. |
+
+## 🎨 Make it yours
+
+Agent Desk is not a sealed app. It is a Nonla Desk mini app: a React frontend and a small Bun backend, plain source files on your Mac. Want a different color, a new button, a whole new panel? Ask your coding agent, or add the app's own folder as an agent in Agent Desk and let it change itself. The window reloads in a second. No build step, no Xcode.
+
+<p align="center">
+  <img src="docs/images/customize.webp" alt="Agent Desk editing itself: asked for a green sidebar and today's cost per agent, the window already shows both, and a quick switcher is on the way (illustration)" width="100%">
+</p>
+
+```bash
+cd "$(nonladesk path agent-desk)"
+claude "Make the sidebar dark forest green, and show what each agent spent today next to its name"
+```
+
+Some ideas to start from:
+
+- 🎨 **Your colors**: a dark sidebar, your team's brand colors, a bigger chat font.
+- 💰 **Cost per agent**: today's spend next to each name, and a total at the bottom.
+- ⌨️ **Shortcuts**: a `⌘K` switcher to jump between agents.
+- 🔔 **Signals**: a chime when an agent finishes, a badge on agents waiting for you.
+- 🚀 **Your buttons**: "Deploy", "Run tests", "Open PR", one click each.
+
+Your agent learns how mini apps work from `nonladesk guide`, then checks and reloads the app with `nonladesk check` and `nonladesk reload`. Before updating to a new release, `nonladesk diff agent-desk` shows what changed: an update installs the repo's version of the files, so keep a copy of your edits (or a fork) to bring them back.
+
+## 🚀 How to use
+
+1. Open **Agent Desk** from the Nonla Desk desktop.
+2. Click **Add agent** and pick a project folder, or **Add SSH agent** to use a folder on a server.
+3. Type a message. Claude Code works in that folder; switch agents any time, the others keep going.
+4. Open the side panel (top right) for **Info**, **Files**, **Anatomy** and **Git changes**.
+
+## 🧰 Requirements
+
+- Nonla Desk 0.7.0 or later.
+- [Claude Code](https://claude.com/claude-code) (`claude`) installed and logged in on this Mac (looked up on `PATH` and in `~/.local/bin`).
+- `python3` on this Mac, for the embedded terminal (it provides the PTY).
+- For SSH agents: `ssh` access with keys or your SSH agent (no password prompts; `BatchMode`), and `claude` installed on the host. SSH agents log in to Claude with a token made by `claude setup-token`, which you paste once in **Add SSH agent → Claude login**; it is kept in the app's local storage and sent to the host only through ssh stdin.
+
+## 🔒 What it touches
+
+- Runs `claude`, `git`, `ssh` and `python3` on this Mac, and `claude`, `git` and shell commands on your SSH hosts.
+- Reads and writes files inside the folders you add, reads `~/.claude` (sessions, agents, skills, settings).
+- Keeps SSH connection sockets and pasted images in `~/.nonla-desk/agent-desk/`, and pasted images for remote agents in `~/.nonla-agent-desk/pastes` on the host.
+- Network: loads Monaco, xterm and UI libraries from `cdn.jsdelivr.net`. Everything else stays between this Mac, your SSH hosts and Claude Code itself.
+
+## 🔄 Update
+
+```bash
+nonladesk outdated
+nonladesk import agent-desk
+```
+
+---
+
+<p align="center"><sub>Pictures in this README are drawn illustrations, not screenshots: names, hosts and numbers are made up.</sub></p>

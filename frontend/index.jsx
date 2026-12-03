@@ -2030,14 +2030,38 @@ function Inner({ ctx }) {
   const [info, setInfo] = useState(null)
   useEffect(() => { ctx.storage.get('infoOpen').then((v) => { if (v === '1') setInfoOpen(true) }).catch(() => {}) }, [])
   const toggleInfo = () => setInfoOpen((o) => { ctx.storage.set('infoOpen', o ? '0' : '1'); return !o })
-  const [model, setModelState] = useState('opus')
-  const [effort, setEffortState] = useState('medium')
+  // Model and effort are per agent (cwd -> { model, effort }, in 'agentModels'). An agent with no choice of its own uses the default:
+  // 'model' / 'effort', the app-wide pick from before it was per agent. Picking for one agent never changes another.
+  const [defModel, setDefModel] = useState('opus')
+  const [defEffort, setDefEffort] = useState('medium')
+  const [agentModels, setAgentModels] = useState({})
+  const agentModelsRef = useRef({})
+  agentModelsRef.current = agentModels
+  const defRef = useRef({})
+  defRef.current = { model: defModel, effort: defEffort }
   useEffect(() => {
-    ctx.storage.get('model').then((v) => { if (v && MODELS.some((m) => m.value === v)) setModelState(v) })
-    ctx.storage.get('effort').then((v) => { if (v && EFFORTS.some((e) => e.value === v)) setEffortState(v) })
+    ctx.storage.get('model').then((v) => { if (v && MODELS.some((m) => m.value === v)) setDefModel(v) })
+    ctx.storage.get('effort').then((v) => { if (v && EFFORTS.some((e) => e.value === v)) setDefEffort(v) })
+    ctx.storage.get('agentModels').then((v) => { try { const o = JSON.parse(v || '{}'); if (o && typeof o === 'object') setAgentModels(o) } catch (e) {} }).catch(() => {})
   }, [])
-  const setModel = (v) => { setModelState(v); ctx.storage.set('model', v) }
-  const setEffort = (v) => { setEffortState(v); ctx.storage.set('effort', v) }
+  const modelOf = (cwd) => {
+    const a = (cwd && agentModelsRef.current[cwd]) || {}
+    return {
+      model: MODELS.some((m) => m.value === a.model) ? a.model : defRef.current.model,
+      effort: EFFORTS.some((e) => e.value === a.effort) ? a.effort : defRef.current.effort,
+    }
+  }
+  const pickModel = (k, v) => {
+    const c = curRef.current
+    if (!c) return
+    const n = { ...agentModelsRef.current, [c.cwd]: { ...modelOf(c.cwd), [k]: v } }
+    agentModelsRef.current = n
+    setAgentModels(n)
+    ctx.storage.set('agentModels', JSON.stringify(n))
+  }
+  const setModel = (v) => pickModel('model', v)
+  const setEffort = (v) => pickModel('effort', v)
+  const { model, effort } = modelOf(cur && cur.cwd)
   const [busyMap, setBusyMap] = useState({})
   const flushRef = useRef(null)
   const [edit, setEdit] = useState(null)
@@ -2247,7 +2271,7 @@ function Inner({ ctx }) {
       setChat((c) => c.concat([{ role: 'user', kind: 'text', text: t, images: imgs.map((i) => i.dataUrl) }]))
     }
     setBusyMap((b) => ({ ...b, [cwd]: true }))
-    ctx.ipc.send('chat-send', { cwd, text: t, name: sname, mode, model, effort, images: imgs.map((i) => ({ dataUrl: i.dataUrl })) })
+    ctx.ipc.send('chat-send', { cwd, text: t, name: sname, mode, ...modelOf(cwd), images: imgs.map((i) => ({ dataUrl: i.dataUrl })) })
   }
   // "Send now" on a queued message: hand it to Claude at once (read mid-turn) instead of after the turn
   const sendQueuedNow = (cwd, i) => {
