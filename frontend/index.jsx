@@ -1735,7 +1735,6 @@ const ChatList = memo(function ChatList({ chat: all, limit, onMore }) {
   return <>{out}</>
 })
 
-const imageCache = {}
 // Markdown file preview (devnonla-ui MarkdownViewer, which renders README-style HTML too). Images with a relative path
 // (docs/shot.png) point at files next to the .md: once drawn, each is read through the backend and swapped in as a data URL.
 // Monaco's AMD loader leaves a global `define`. Mermaid (inside the devnonla-ui markdown bundle) has UMD parts, such as fastdom,
@@ -1785,14 +1784,12 @@ function MdPreview({ path, value }) {
       const out = []
       for (const p of (clean.startsWith('/') ? clean : dir + '/' + clean).split('/')) { if (p === '..') out.pop(); else if (p !== '.' && p !== '') out.push(p) }
       const key = pre + '/' + out.join('/')
-      if (imageCache[key]) { img.src = imageCache[key]; return }
       ;(want[key] || (want[key] = [])).push(img)
     })
     if (!Object.keys(want).length) return
     const off = window.__caOn('image-data', (d) => {
       const imgs = want[d.path]
       if (!imgs || !d.dataUrl) return
-      imageCache[d.path] = d.dataUrl
       imgs.forEach((img) => { img.src = d.dataUrl })
     })
     Object.keys(want).forEach((p) => window.__caSend('read-image', { path: p }))
@@ -1809,11 +1806,11 @@ function ChatImage({ src: raw }) {
   const ag = mainAgent.p
   const src = ag && ag.remote && raw.startsWith('/') ? 'ssh://' + ag.remote + raw : raw // a remote agent's images are on its host
   const isData = src.startsWith('data:')
-  const [url, setUrl] = useStateR(isData ? src : imageCache[src] || null)
+  const [url, setUrl] = useStateR(isData ? src : null)
   const [big, setBig] = useStateR(false)
   useEffectR(() => {
     if (isData) return
-    const off = window.__caOn && window.__caOn('image-data', (d) => { if (d.path === src && d.dataUrl) { imageCache[src] = d.dataUrl; setUrl(d.dataUrl) } })
+    const off = window.__caOn && window.__caOn('image-data', (d) => { if (d.path === src && d.dataUrl) setUrl(d.dataUrl) })
     window.__caSend && window.__caSend('read-image', { path: src })
     return () => off && off()
   }, [src])
@@ -1845,10 +1842,10 @@ const IMG_BGS = {
   none: { label: 'None', css: { background: 'transparent' } },
 }
 function ExplorerImage({ path }) {
-  const [st, setSt] = useStateR(imageCache[path] ? { url: imageCache[path] } : null)
+  const [st, setSt] = useStateR(null)
   useEffectR(() => {
-    setSt(imageCache[path] ? { url: imageCache[path] } : null)
-    const off = window.__caOn && window.__caOn('image-data', (d) => { if (d.path !== path) return; if (d.dataUrl) { imageCache[path] = d.dataUrl; setSt({ url: d.dataUrl }) } else setSt({ error: d.error || 'could not read image' }) })
+    setSt(null)
+    const off = window.__caOn && window.__caOn('image-data', (d) => { if (d.path !== path) return; if (d.dataUrl) setSt({ url: d.dataUrl }); else setSt({ error: d.error || 'could not read image' }) })
     window.__caSend && window.__caSend('read-image', { path })
     return () => off && off()
   }, [path])

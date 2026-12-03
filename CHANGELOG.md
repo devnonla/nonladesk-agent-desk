@@ -1,5 +1,9 @@
 # Changelog
 
+## [1.7.1] - 2026-12-03
+
+- Images (in the Markdown preview, the chat and the file viewer) are read again each time they are shown, so an image changed on disk shows its new version.
+
 ## [1.7.0] - 2026-12-03
 
 - File viewer: a **Preview** button on Markdown files (`.md`, `.markdown`, `.mdx`) shows the rendered page with the devnonla-ui Markdown viewer, unsaved edits included. Click it again to go back to the editor.
