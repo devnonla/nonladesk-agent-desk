@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.8.0] - 2026-12-03
+
+- SSH agents: a chat still running on the host when Agent Desk reloads or restarts is picked up again: the agent shows as busy, the chat keeps updating, Stop works, and a new message waits for it instead of starting a second Claude on the same session.
+- SSH agents: Stop and the process view no longer need `pgrep`, `pkill` or `ps` on the host (they read `/proc` on Linux), so they also work on slim servers and containers.
+- Files tab: right-click a file or folder for **Open in Finder** (local agents), **Copy path** and **Copy relative path**. For an SSH agent the copied path is the one on the host.
+
 ## [1.7.1] - 2026-12-03
 
 - Images (in the Markdown preview, the chat and the file viewer) are read again each time they are shown, so an image changed on disk shows its new version.

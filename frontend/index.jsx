@@ -2453,6 +2453,25 @@ function Inner({ ctx }) {
     const el = document.querySelector('[data-tree-path="' + CSS.escape(p) + '"]')
     if (el) { el.scrollIntoView({ block: 'center' }); revealRef.current = null }
   })
+  // right-click on a tree row. Finder only for a path on this Mac; for an SSH agent the path is the one on the host (no ssh:// prefix)
+  const fileMenu = (abs) => {
+    const remote = /^ssh:\/\//.test(abs)
+    const plain = remote ? abs.replace(/^ssh:\/\/[^/]+/, '') || '/' : abs
+    const root = cur ? cur.cwd.replace(/\/$/, '') : ''
+    const rel = root && abs.startsWith(root + '/') ? abs.slice(root.length + 1) : null
+    return {
+      items: [
+        ...(remote ? [] : [{ key: 'finder', label: 'Open in Finder', icon: <FolderIcon size={14} /> }]),
+        { key: 'copy', label: 'Copy path', icon: <Icon name="copy" size={14} /> },
+        ...(rel ? [{ key: 'rel', label: 'Copy relative path', icon: <Icon name="copy" size={14} /> }] : []),
+      ],
+      onClick: ({ key }) => {
+        if (key === 'finder') ctx.ipc.send('reveal-path', { path: abs })
+        else if (key === 'copy') copy(plain, 'Path copied')
+        else if (key === 'rel') copy(rel, 'Path copied')
+      },
+    }
+  }
   // ign: the folder itself is git-ignored, so everything under it is shown dimmed too
   const renderDir = (dir, depth, onFile = openFile, activePath = null, ign = false) => {
     const d = dirs[dir]
@@ -2466,6 +2485,7 @@ function Inner({ ctx }) {
       const dim = ign || !!e.ignored
       return (
         <div key={abs}>
+          <ContextMenu menu={fileMenu(abs)}>
           <div className="ca-row" data-tree-path={activePath ? abs : undefined} onClick={() => (e.isDir ? toggleDir(abs) : onFile(abs))} title={abs}
             style={{ display: 'flex', alignItems: 'center', gap: 7, padding: '3px 10px 3px ' + (10 + depth * 16) + 'px', fontSize: 13, cursor: 'pointer', borderRadius: 6, background: activePath === abs ? 'rgba(37,99,235,.12)' : undefined }}>
             {e.isDir ? <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" style={{ flexShrink: 0, color: T.mute, transform: open ? 'rotate(90deg)' : 'none', transition: 'transform .12s' }}><path d="m9 6 6 6-6 6" /></svg> : <span style={{ width: 10, flexShrink: 0 }} />}
@@ -2473,6 +2493,7 @@ function Inner({ ctx }) {
             <span style={{ ...ellipsis, flex: 1, minWidth: 0, color: st ? ST_COLOR[st] : (e.isDir && dirtyDirsOf[abs] ? '#a16207' : dim ? T.mute : undefined), opacity: dim && !st ? 0.75 : 1 }}>{e.name}</span>
             {st ? <span style={{ fontFamily: MONO, fontSize: 12, fontWeight: 600, color: ST_COLOR[st] }}>{st}</span> : (e.isDir && dirtyDirsOf[abs] ? <span style={{ width: 6, height: 6, borderRadius: 3, background: '#a16207' }} /> : null)}
           </div>
+          </ContextMenu>
           {e.isDir && open ? renderDir(abs, depth + 1, onFile, activePath, dim) : null}
         </div>
       )

@@ -628,8 +628,8 @@ module.exports = async function setup(ctx) {
     const pid = pr.pid
     const r = remoteOf(cwd)
     if (r) {
-      // the claude process lives on the host: signal it there ([-] keeps pkill from matching the shell that runs it), then drop the ssh link
-      const rsig = (n) => sshExec(r.dest, 'pkill -' + n + ' -f ' + q('[-]-(resume|session-id) ' + id), { timeout: 15000 })
+      // the claude process lives on the host: signal it there (found without pkill, see RPS), then drop the ssh link
+      const rsig = (n) => rSignal(r.dest, id, n)
       rsig('INT')
       ctx.setTimeout(() => { if (running.has(id)) rsig('TERM') }, 2000)
       ctx.setTimeout(() => { if (running.has(id)) { rsig('KILL'); try { process.kill(pid, 'SIGTERM') } catch (e) {} } }, 5000)
@@ -653,14 +653,54 @@ module.exports = async function setup(ctx) {
   // What the agent's claude process is running right now: its child processes as a tree (a command that seems stuck is often a git
   // hook, a build or a prompt waiting for input; this shows which). Local: ps here. SSH: one ssh call finds the process on the host.
   const PS_LINE = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/
-  const procTree = (psOut, rootPid) => {
-    const kids = {}, info = {}
-    for (const line of String(psOut).split('\n')) {
-      const m = PS_LINE.exec(line)
-      if (!m) continue
-      info[m[1]] = { pid: Number(m[1]), etime: m[3], cmd: m[4] }
-      ;(kids[m[2]] = kids[m[2]] || []).push(m[1])
+  const psList = (out) => {
+    const list = []
+    for (const line of String(out).split('\n')) { const m = PS_LINE.exec(line); if (m) list.push({ pid: Number(m[1]), ppid: Number(m[2]), etime: m[3], cmd: m[4] }) }
+    return list
+  }
+  // ── Processes on an SSH host with nothing installed there: Linux always has /proc (slim containers ship no procps, so no ps, pgrep or
+  // pkill); macOS and the BSDs have no /proc but always ship ps. Only sh builtins, tr and getconf. Signals go through the `kill` builtin.
+  const RPS = 'if [ -r /proc/self/stat ]; then read -r U _ < /proc/uptime; echo "UP $U $(getconf CLK_TCK 2>/dev/null || echo 100)"; ' +
+    'for d in /proc/[0-9]*; do [ "${d#/proc/}" = "$$" ] && continue; { read -r S < "$d/stat"; } 2>/dev/null || continue; ' +
+    'C=$(tr "\\000" " " < "$d/cmdline" 2>/dev/null); [ -n "$C" ] && printf "S\\t%s\\t%s\\n" "$S" "$C"; done; ' +
+    'else echo PS; ps -axo pid=,ppid=,etime=,command= 2>/dev/null || ps -eo pid=,ppid=,etime=,args=; fi; true'
+  const fmtEtime = (sec) => {
+    const t = Math.max(0, Math.floor(sec)), d = Math.floor(t / 86400), h = Math.floor(t / 3600) % 24, p = (n) => String(n).padStart(2, '0')
+    return (d ? d + '-' : '') + (d || h ? p(h) + ':' : '') + p(Math.floor(t / 60) % 60) + ':' + p(t % 60)
+  }
+  const rpsList = (out) => {
+    const s = String(out)
+    if (!s.startsWith('UP ')) return psList(s.replace(/^PS\n/, ''))
+    const list = []
+    let up = 0, hz = 100
+    for (const line of s.split('\n')) {
+      if (line.startsWith('UP ')) { const a = line.split(' '); up = Number(a[1]) || 0; hz = Number(a[2]) || 100; continue }
+      const t = line.startsWith('S\t') ? line.indexOf('\t', 2) : -1
+      if (t < 0) continue
+      // /proc/<pid>/stat: "pid (comm) state ppid …", field 22 = start time in clock ticks since boot; comm may hold spaces, so split after ")"
+      const st = line.slice(2, t), f = st.slice(st.lastIndexOf(')') + 2).split(' ')
+      list.push({ pid: parseInt(st, 10), ppid: Number(f[1]), etime: fmtEtime(up - Number(f[19]) / hz), cmd: line.slice(t + 1).trim() })
     }
+    return list
+  }
+  const rProcs = async (dest) => {
+    const res = await sshExec(dest, RPS, { timeout: 30000 })
+    return res.code === 0 ? { list: rpsList(res.out.toString()) } : { list: null, error: sshFail(res, dest) }
+  }
+  // the claude processes of a session (chatOnly: `-p` runs). The shell that launched claude carries the same words, so shells are left out.
+  const SHELL_RE = /^(\S*\/)?-?(sh|bash|dash|zsh|ash|ksh|busybox)$/
+  const sessProcs = (list, id, chatOnly) => list.filter((p) => {
+    const c = ' ' + p.cmd + ' '
+    return !SHELL_RE.test(p.cmd.split(' ')[0]) && (c.includes(' --resume ' + id + ' ') || c.includes(' --session-id ' + id + ' ')) && (!chatOnly || c.includes(' -p '))
+  })
+  const rSignal = async (dest, id, sig) => {
+    const { list } = await rProcs(dest)
+    const pids = list ? sessProcs(list, id).map((p) => p.pid) : []
+    if (pids.length) await sshExec(dest, 'kill -' + sig + ' ' + pids.join(' ') + ' 2>/dev/null; true', { timeout: 15000 })
+  }
+  const procTree = (list, rootPid) => {
+    const kids = {}, info = {}
+    for (const it of list) { info[it.pid] = it; (kids[it.ppid] = kids[it.ppid] || []).push(it.pid) }
     const out = []
     const walk = (pid, depth) => {
       for (const k of kids[pid] || []) {
@@ -683,17 +723,15 @@ module.exports = async function setup(ctx) {
       if (!pr) return reply({ procs: [], error: 'No Claude process is running for this agent' })
       const r = remoteOf(cwd)
       if (r) {
-        const res = await sshExec(r.dest, 'P=$(pgrep -f ' + q('[-]-(resume|session-id) ' + id) + ' | head -n 1); [ -n "$P" ] || { echo NONE; exit 0; }; echo "$P"; ps -eo pid=,ppid=,etime=,args=', { timeout: 20000 })
-        if (res.code !== 0) return reply({ procs: [], error: sshFail(res, r.dest) })
-        const s = res.out.toString()
-        const nl = s.indexOf('\n')
-        const head = (nl < 0 ? s : s.slice(0, nl)).trim()
-        if (head === 'NONE') return reply({ procs: [], error: 'Claude is not running on ' + r.dest })
-        return reply({ procs: procTree(s.slice(nl + 1), head) })
+        const { list, error } = await rProcs(r.dest)
+        if (!list) return reply({ procs: [], error })
+        const me = sessProcs(list, id)[0]
+        if (!me) return reply({ procs: [], error: 'Claude is not running on ' + r.dest })
+        return reply({ procs: procTree(list, me.pid) })
       }
       ctx.childProcess.execFile('ps', ['-axo', 'pid=,ppid=,etime=,command='], { timeout: 10000, maxBuffer: 8 * 1024 * 1024 }, (err, out) => {
         if (err) return reply({ procs: [], error: 'ps failed: ' + err.message })
-        reply({ procs: procTree(out, pr.pid) })
+        reply({ procs: procTree(psList(out), pr.pid) })
       })
     } catch (e) { reply({ procs: [], error: String(e && e.message || e) }) }
   })
@@ -1856,6 +1894,13 @@ module.exports = async function setup(ctx) {
   ctx.ipc.on('load', push)
   ctx.ipc.on('load-projects', pushProjects)
   ctx.ipc.on('open-url', ({ url }) => { if (/^https?:\/\//.test(url)) ctx.shell.openExternal(url) })
+  // Finder with the item selected (a folder is shown inside its parent, like Finder's own "Show in Enclosing Folder")
+  ctx.ipc.on('reveal-path', ({ path: p }) => {
+    if (!p || typeof p !== 'string') return
+    if (remoteOf(p)) return remoteNotice(p)
+    if (!path.isAbsolute(p) || !fs.existsSync(p)) return ctx.ipc.send('notice', 'Not found: ' + p)
+    ctx.childProcess.execFile('open', ['-R', p], (e) => { if (e) ctx.ipc.send('error', 'Could not open Finder: ' + e.message) })
+  })
   ctx.ipc.on('open-folder', ({ cwd }) => { if (remoteOf(cwd)) return remoteNotice(cwd); ctx.shell.openPath(cwd) })
   ctx.ipc.on('copy', ({ text }) => ctx.clipboard.writeText(text))
 
@@ -1883,32 +1928,60 @@ module.exports = async function setup(ctx) {
   // ── Reload survivors: a `claude -p` started by a previous backend keeps running after the backend is restarted.
   // Adopt it, so the UI shows it as busy, keeps following its session file and does not let a second run start on the same session.
   ctx.ipc.on('running-list', () => { ctx.ipc.send('running-list', busyList()); for (const id of Object.keys(live)) pushTasks(live[id]) })
+  // follow an adopted process until it exits. alive() → true / false, or null when that cannot be told (host unreachable)
+  const adopt = (id, cwd, pr, alive) => {
+    running.add(id); busy.add(id); runCwd[id] = cwd; runProc[id] = pr
+    ctx.log('adopted running session', id, pr.dest ? 'on ' + pr.dest + ' pid ' + pr.rpid : 'pid ' + pr.pid)
+    ctx.ipc.send('phase', { cwd, phase: 'claude', detail: 'running (resumed after reload)' })
+    let tick = 0, checking = false, fails = 0
+    const poll = setInterval(async () => {
+      loadSession({ cwd, id })
+      if (checking || (pr.dest && ++tick % 3)) return // over ssh: check every third poll
+      checking = true
+      let a = null
+      try { a = await alive() } catch (e) {} finally { checking = false }
+      if (a === null && ++fails < 30) return // host unreachable: keep waiting (~2 min), then let it go
+      if (a) { fails = 0; return }
+      clearInterval(poll); running.delete(id); busy.delete(id); delete runCwd[id]; delete runProc[id]; stopped.delete(id)
+      ctx.ipc.send('phase', { cwd, phase: 'reply', detail: '' })
+      ctx.ipc.send('send-done', { id, cwd, error: null })
+      loadSession({ cwd, id, force: true })
+      pushPeople()
+      flushQueue(id)
+    }, 1500)
+  }
   const adoptOrphans = async () => {
     const store = await getPeople()
-    const byId = {}
-    for (const cwd of Object.keys(store)) if (store[cwd].sessionId) byId[store[cwd].sessionId] = cwd
+    const byId = {}, hosts = {}
+    for (const cwd of Object.keys(store)) {
+      const sid = store[cwd].sessionId
+      if (!sid) continue
+      const r = remoteOf(cwd)
+      if (r) (hosts[r.dest] = hosts[r.dest] || []).push({ cwd, id: sid })
+      else byId[sid] = cwd
+    }
     const ps = await new Promise((resolve) => ctx.childProcess.execFile('ps', ['-axo', 'pid=,command='], { maxBuffer: 8 * 1024 * 1024 }, (e, out) => resolve(String(out || ''))))
     for (const line of ps.split('\n')) {
       const m = /^\s*(\d+)\s+\S*claude\b.*\s-p\s.*--(?:session-id|resume)\s+([0-9a-f-]{36})/.exec(line)
       if (!m) continue
       const pid = Number(m[1]), id = m[2], cwd = byId[id]
       if (!cwd || running.has(id)) continue
-      running.add(id); busy.add(id); runCwd[id] = cwd; runProc[id] = { pid }
-      ctx.log('adopted running session', id, 'pid', pid)
-      ctx.ipc.send('phase', { cwd, phase: 'claude', detail: 'running (resumed after reload)' })
-      const poll = setInterval(() => {
-        loadSession({ cwd, id })
-        let alive = true
-        try { process.kill(pid, 0) } catch (e) { alive = false }
-        if (alive) return
-        clearInterval(poll); running.delete(id); busy.delete(id); delete runCwd[id]; delete runProc[id]; stopped.delete(id)
-        ctx.ipc.send('phase', { cwd, phase: 'reply', detail: '' })
-        ctx.ipc.send('send-done', { id, cwd, error: null })
-        loadSession({ cwd, id, force: true })
-        pushPeople()
-        flushQueue(id)
-      }, 1500)
+      adopt(id, cwd, { pid }, async () => { try { process.kill(pid, 0); return true } catch (e) { return false } })
     }
+    // SSH agents: their claude runs on the host and outlives the ssh link of a backend that went away. One call per host finds them.
+    await Promise.all(Object.keys(hosts).map(async (dest) => {
+      const { list, error } = await rProcs(dest)
+      if (!list) return ctx.log('adopt: cannot list processes on', dest, error)
+      for (const { cwd, id } of hosts[dest]) {
+        const p = !running.has(id) && sessProcs(list, id, true)[0]
+        if (!p) continue
+        adopt(id, cwd, { dest, rpid: p.pid }, async () => {
+          const res = await sshExec(dest, 'kill -0 ' + p.pid + ' 2>/dev/null && echo Y || echo N', { timeout: 20000 })
+          return res.code !== 0 ? null : res.out.toString().trim() === 'Y'
+        })
+      }
+    }))
+    ctx.ipc.send('running-list', busyList())
   }
   adoptOrphans().catch((e) => ctx.log('adopt failed', e.message))
   ctx.log('Agent Desk backend ready:', dir)
