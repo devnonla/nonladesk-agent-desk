@@ -43,6 +43,190 @@ function MenuRow({ label, right, checked }) {
     </span>
   )
 }
+// Plan usage limits (from the rate_limit_event of the latest chat turn): a ring in the composer toolbar, a card with the bars on click
+const WINDOW_LABEL = { five_hour: '5-hour limit', seven_day: 'Weekly · all models', seven_day_opus: 'Weekly · Opus', seven_day_sonnet: 'Weekly · Sonnet', seven_day_fable: 'Weekly · Fable', seven_day_oauth_apps: 'Weekly · OAuth apps' }
+const windowLabel = (k) => WINDOW_LABEL[k] || (/^seven_day_(\w+)$/.test(k) ? 'Weekly · ' + k.slice(10).replace(/_/g, ' ').replace(/^\w/, (c) => c.toUpperCase()) : k.replace(/_/g, ' '))
+const usageColor = (u) => (u >= 0.9 ? '#dc2626' : u >= 0.75 ? '#f0b43c' : '#3b7bd8')
+const fmtReset = (sec) => {
+  if (!sec) return ''
+  const d = new Date(sec * 1000), now = new Date()
+  const t = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+  return 'Resets ' + (d.toDateString() === now.toDateString() ? 'at ' + t : d.toLocaleDateString([], { weekday: 'short' }) + ' ' + t)
+}
+function PlanUsage({ ctx, usage }) {
+  const [open, setOpen] = useStateR(false)
+  const box = useRefR(null)
+  useEffectR(() => {
+    if (!open) return
+    const off = (e) => { if (box.current && !box.current.contains(e.target)) setOpen(false) }
+    const esc = (e) => { if (e.key === 'Escape') setOpen(false) }
+    document.addEventListener('mousedown', off); document.addEventListener('keydown', esc)
+    return () => { document.removeEventListener('mousedown', off); document.removeEventListener('keydown', esc) }
+  }, [open])
+  // a window whose reset time has passed is shown as 0% until the next turn says otherwise
+  const now = Date.now() / 1000
+  const wins = usage && usage.windows ? Object.keys(usage.windows).map((k) => { const w = usage.windows[k]; const old = w.resetsAt && w.resetsAt < now; return { k, u: old ? 0 : w.utilization, reset: old ? null : w.resetsAt } }) : []
+  wins.sort((a, b) => (a.k === 'five_hour' ? -1 : b.k === 'five_hour' ? 1 : a.k === 'seven_day' ? -1 : b.k === 'seven_day' ? 1 : a.k.localeCompare(b.k)))
+  // the window closest to its limit drives the ring and the tooltip, like Claude Desktop
+  const top = wins.reduce((m, w) => (!m || w.u > m.u ? w : m), null)
+  const tu = top ? top.u : 0
+  const R = 6, C = 2 * Math.PI * R
+  const tip = top
+    ? <div><div>{windowLabel(top.k)}: {Math.round(tu * 100)}%</div>{top.reset ? <div style={{ opacity: 0.6, fontSize: 12, marginTop: 2 }}>{fmtReset(top.reset)}</div> : null}</div>
+    : 'Plan usage limits'
+  return (
+    <span ref={box} style={{ position: 'relative', display: 'inline-flex' }}>
+      <Tooltip title={open ? null : tip}>
+        <button type="button" className="ad-usage-btn" aria-label="Plan usage limits" aria-expanded={open} onClick={() => setOpen((o) => !o)}
+          style={{ width: 24, height: 24, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: 0, border: 0, borderRadius: 6, cursor: 'pointer', color: 'inherit', background: open ? 'var(--muted)' : 'transparent' }}>
+          <svg width="16" height="16" viewBox="0 0 16 16"><circle cx="8" cy="8" r={R} fill="none" stroke="var(--border)" strokeWidth="2.3" /><circle cx="8" cy="8" r={R} fill="none" stroke={usageColor(tu)} strokeWidth="2.3" strokeLinecap="round" strokeDasharray={C * Math.min(1, tu) + ' ' + C} transform="rotate(-90 8 8)" /></svg>
+        </button>
+      </Tooltip>
+      <style>{'.ad-usage-btn:hover{background:var(--muted)!important}'}</style>
+      {open ? (
+        <div role="dialog" aria-label="Plan usage limits" style={{ position: 'absolute', right: 0, bottom: 'calc(100% + 10px)', zIndex: 50, width: 360, padding: '16px 18px 18px', background: 'var(--popover, var(--background))', color: 'var(--foreground)', border: '1px solid var(--border)', borderRadius: 14, boxShadow: '0 12px 32px rgba(0,0,0,.12)', fontSize: 13.5 }}>
+          <div style={{ display: 'flex', alignItems: 'center', marginBottom: 16 }}>
+            <span style={{ flex: 1, color: 'var(--muted-foreground)' }}>Plan usage limits{usage && usage.plan ? ' · ' + usage.plan : ''}</span>
+            <a href="https://claude.ai/settings/usage" onClick={(e) => { e.preventDefault(); ctx.ipc.send('open-url', { url: 'https://claude.ai/settings/usage' }); setOpen(false) }}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: 'var(--foreground)', textDecoration: 'none', cursor: 'pointer' }}>
+              See all <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M5 12h14M13 6l6 6-6 6" /></svg>
+            </a>
+          </div>
+          {!wins.length ? <div style={{ color: 'var(--muted-foreground)' }}>No usage yet. It shows after the next chat turn.</div> : wins.map((w, i) => (
+            <div key={w.k} style={{ marginTop: i ? 14 : 0 }}>
+              <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, marginBottom: 8 }}>
+                <span style={{ flex: 1 }}>{windowLabel(w.k)}</span>
+                <span style={{ color: 'var(--muted-foreground)' }}>{fmtReset(w.reset)}</span>
+                <span style={{ color: 'var(--muted-foreground)', fontVariantNumeric: 'tabular-nums' }}>{Math.round(w.u * 100)}%</span>
+              </div>
+              <div style={{ height: 5, borderRadius: 3, background: 'var(--muted)', overflow: 'hidden' }}>
+                <div style={{ width: Math.min(100, w.u * 100) + '%', height: '100%', borderRadius: 3, background: usageColor(w.u) }} />
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : null}
+    </span>
+  )
+}
+// ── Search in files (Files dialog), like VS Code's Search view. The backend greps; matches are highlighted here with the same query.
+const escRe = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const searchRe = (o) => {
+  if (!o.query) return null
+  try { const src = o.regex ? o.query : escRe(o.query); return new RegExp(o.word ? '\\b(?:' + src + ')\\b' : src, o.matchCase ? '' : 'i') } catch (e) { return null }
+}
+function SearchToggle({ on, title, onClick, children }) {
+  return (
+    <Tooltip title={title}>
+      <button type="button" aria-label={title} aria-pressed={on} onClick={onClick}
+        style={{ width: 24, height: 22, padding: 0, border: '1px solid ' + (on ? '#2563eb' : 'transparent'), borderRadius: 5, background: on ? 'rgba(37,99,235,.12)' : 'transparent', color: on ? '#2563eb' : 'var(--muted-foreground)', fontSize: 12, fontWeight: 600, fontFamily: MONO, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>{children}</button>
+    </Tooltip>
+  )
+}
+function SearchPanel({ ctx, root, active, onOpen }) {
+  const [o, setO] = useStateR({ query: '', matchCase: false, word: false, regex: false })
+  const [res, setRes] = useStateR(null)
+  const [busy, setBusy] = useStateR(false)
+  const [closed, setClosed] = useStateR({}) // file path -> collapsed
+  const seq = useRefR(0)
+  const input = useRefR(null)
+  useEffectR(() => { const t = setTimeout(() => input.current && input.current.focus(), 50); return () => clearTimeout(t) }, [])
+  useEffectR(() => { const off = ctx.ipc.on('search-results', (d) => { if (d.seq === seq.current) { setRes(d); setBusy(false) } }); return () => off && off() }, [])
+  useEffectR(() => {
+    if (o.query.length < 2) { seq.current++; setRes(null); setBusy(false); return }
+    const t = setTimeout(() => { const n = ++seq.current; setBusy(true); setClosed({}); ctx.ipc.send('search-text', { root, seq: n, ...o }) }, 350)
+    return () => clearTimeout(t)
+  }, [o.query, o.matchCase, o.word, o.regex, root])
+  const re = useMemoR(() => searchRe(o), [o.query, o.matchCase, o.word, o.regex])
+  const badRe = o.regex && o.query && !re
+  const set = (k, v) => setO((x) => ({ ...x, [k]: v }))
+  // one match line: cut so the match stays visible, match highlighted
+  const lineEl = (text) => {
+    const m = re ? re.exec(text) : null
+    let i = m ? m.index : -1, len = m ? m[0].length : 0
+    let t = text, cut = 0
+    const lead = t.length - t.trimStart().length
+    if (i < 0 || i - lead < 40) { cut = lead } else cut = i - 24
+    t = t.slice(cut); i -= cut
+    const pre = cut > lead ? '…' : ''
+    return i >= 0 && m
+      ? <>{pre}{t.slice(0, i)}<mark style={{ background: 'rgba(234,179,8,.35)', color: 'inherit', borderRadius: 2 }}>{t.slice(i, i + len)}</mark>{t.slice(i + len)}</>
+      : <>{pre}{t}</>
+  }
+  const open = (f, mt) => {
+    const m = re ? re.exec(mt.text) : null
+    onOpen(f.path, mt.line, m ? m.index + 1 : 1, m ? m[0].length : 0)
+  }
+  const files = (res && res.files) || []
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', minHeight: 0 }}>
+      <div style={{ padding: '2px 8px 8px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 2, padding: '2px 4px 2px 8px', background: 'var(--background)', border: '1px solid ' + (badRe ? '#dc2626' : T.border), borderRadius: 7 }}>
+          <input ref={input} value={o.query} onChange={(e) => set('query', e.target.value)} placeholder="Search" spellCheck={false} aria-label="Search in files"
+            onKeyDown={(e) => { if (e.key === 'Escape' && o.query) { e.stopPropagation(); set('query', '') } }}
+            style={{ flex: 1, minWidth: 0, border: 0, outline: 'none', background: 'transparent', color: 'var(--foreground)', fontSize: 13, padding: '4px 0' }} />
+          <SearchToggle on={o.matchCase} title="Match case" onClick={() => set('matchCase', !o.matchCase)}>Aa</SearchToggle>
+          <SearchToggle on={o.word} title="Match whole word" onClick={() => set('word', !o.word)}><span style={{ textDecoration: 'underline' }}>ab</span></SearchToggle>
+          <SearchToggle on={o.regex} title="Use regular expression" onClick={() => set('regex', !o.regex)}>.*</SearchToggle>
+        </div>
+        <div style={{ fontSize: 12, color: badRe ? '#dc2626' : T.mute, padding: '6px 2px 0', minHeight: 16 }}>
+          {badRe ? 'Not a valid regular expression'
+            : busy ? 'Searching…'
+            : res && res.error ? <span style={{ color: '#dc2626' }}>{res.error}</span>
+            : res ? (res.total ? res.total + (res.truncated ? '+' : '') + ' result' + (res.total === 1 ? '' : 's') + ' in ' + files.length + ' file' + (files.length === 1 ? '' : 's') + (res.truncated ? ' (first ' + res.total + ' shown)' : '') : 'No results')
+            : o.query.length === 1 ? 'Type one more character' : ''}
+        </div>
+      </div>
+      <div style={{ opacity: busy ? 0.55 : 1 }}>
+        {files.map((f) => {
+          const name = f.rel.split('/').pop(), dir = f.rel.slice(0, f.rel.length - name.length).replace(/\/$/, '')
+          const shut = !!closed[f.path]
+          return (
+            <div key={f.path}>
+              <div className="ca-row" onClick={() => setClosed((c) => ({ ...c, [f.path]: !shut }))} title={f.rel}
+                style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '3px 8px 3px 6px', fontSize: 13, cursor: 'pointer', borderRadius: 6 }}>
+                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" style={{ flexShrink: 0, color: T.mute, transform: shut ? 'none' : 'rotate(90deg)', transition: 'transform .12s' }}><path d="m9 6 6 6-6 6" /></svg>
+                <span style={{ display: 'flex', flexShrink: 0 }}><FileGlyph name={name} /></span>
+                <span style={{ flexShrink: 0, maxWidth: '60%', ...ellipsis }}>{name}</span>
+                <span style={{ flex: 1, minWidth: 0, fontSize: 11.5, color: T.mute, ...ellipsis }}>{dir}</span>
+                <span style={{ flexShrink: 0, fontSize: 11, color: T.mute, background: 'var(--muted)', borderRadius: 9, padding: '0 6px' }}>{f.matches.length}</span>
+              </div>
+              {shut ? null : f.matches.map((mt, i) => (
+                <div key={i} className="ca-row" onClick={() => open(f, mt)} title={'Line ' + mt.line}
+                  style={{ display: 'flex', gap: 8, padding: '2px 8px 2px 30px', fontSize: 12.5, cursor: 'pointer', borderRadius: 6, background: active && active.path === f.path && active.line === mt.line ? 'rgba(37,99,235,.12)' : undefined }}>
+                  <span style={{ flex: 1, minWidth: 0, fontFamily: MONO, fontSize: 12, whiteSpace: 'pre', overflow: 'hidden', textOverflow: 'ellipsis' }}>{lineEl(mt.text)}</span>
+                  <span style={{ flexShrink: 0, fontSize: 11, color: T.mute, fontVariantNumeric: 'tabular-nums' }}>{mt.line}</span>
+                </div>
+              ))}
+            </div>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+// A message waiting for Claude's turn to end: drawn where it will land, like your own message, but tinted and labelled
+function QueuedMessage({ text, images, onSendNow, onCancel }) {
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 6 }}>
+      {images && images.length ? <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, justifyContent: 'flex-end', opacity: 0.8 }}>{images.map((x, i) => <img key={i} src={x} alt="" style={{ maxWidth: 160, maxHeight: 120, borderRadius: 8, border: '1px dashed rgba(161,98,7,.45)' }} />)}</div> : null}
+      <div style={{ maxWidth: '88%', minWidth: 0, padding: '10px 14px', borderRadius: 16, background: 'rgba(234,179,8,.13)', border: '1px dashed rgba(161,98,7,.45)' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, fontWeight: 600, color: '#a16207', marginBottom: 4 }}>
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg>
+          Queued message
+          <span style={{ fontWeight: 400, color: 'var(--muted-foreground)' }}>· sent when Claude finishes this turn</span>
+        </div>
+        <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: 14, lineHeight: 1.55 }}>{text}</div>
+      </div>
+      <div style={{ display: 'flex', gap: 6 }}>
+        <Tooltip title="Claude reads it after its current step, without waiting for the whole turn (a running command keeps running)">
+          <Button size="small" type="primary" onClick={onSendNow}>Send now</Button>
+        </Tooltip>
+        <Button size="small" onClick={onCancel}>Cancel</Button>
+      </div>
+    </div>
+  )
+}
 const NiceAvatar = NA.default && NA.default.default ? NA.default.default : NA.default
 const genConfig = NA.genConfig || (NA.default && NA.default.genConfig)
 
@@ -141,7 +325,7 @@ function defineGithubThemes(monaco) {
   } })
 }
 // original (string) = the committed version: shows a diff (side by side when wide, inline when narrow); the right side stays editable
-function MonacoView({ path, content, original, dark, onEdit, onSave, readOnly }) {
+function MonacoView({ path, content, original, dark, onEdit, onSave, readOnly, reveal }) {
   const cbs = useRefR({})
   cbs.current = { onEdit, onSave }
   const box = useRefR(null)
@@ -152,8 +336,9 @@ function MonacoView({ path, content, original, dark, onEdit, onSave, readOnly })
   const diffBox = useRefR(null)
   const diff = useRefR(null)
   const [err, setErr] = useStateR(null)
-  const latest = useRefR({ path, content, original })
-  latest.current = { path, content, original }
+  const latest = useRefR({ path, content, original, reveal })
+  latest.current = { path, content, original, reveal }
+  const revealDone = useRefR(0)
   useEffectR(() => {
     let dead = false
     loadMonaco().then((monaco) => {
@@ -204,11 +389,25 @@ function MonacoView({ path, content, original, dark, onEdit, onSave, readOnly })
         if (diffBox.current) diffBox.current.style.display = 'none'
         box.current.style.display = ''
       }
+      // a search result was clicked: scroll to its line and select the match (once per click)
+      const rv = latest.current.reveal
+      if (rv && rv.n !== revealDone.current && rv.path === path) {
+        revealDone.current = rv.n
+        const t = original != null && !readOnly && diff.current ? diff.current.getModifiedEditor() : e
+        requestAnimationFrame(() => {
+          try {
+            const line = Math.min(rv.line, m.getLineCount())
+            t.revealLineInCenter(line)
+            t.setSelection({ startLineNumber: line, startColumn: rv.col || 1, endLineNumber: line, endColumn: (rv.col || 1) + (rv.len || 0) })
+            t.focus()
+          } catch (er) {}
+        })
+      }
     }
     wrap.current.__apply = apply
     return () => { dead = true; if (diff.current) { diff.current.dispose(); diff.current = null }; Object.values(origModels.current).forEach((m) => { try { m.dispose() } catch (e) {} }); origModels.current = {}; if (ed.current) { ed.current.dispose(); ed.current = null }; Object.values(models.current).forEach((m) => { try { m.dispose() } catch (e) {} }); models.current = {} }
   }, [])
-  useEffectR(() => { if (wrap.current && wrap.current.__apply) wrap.current.__apply() }, [path, content, original])
+  useEffectR(() => { if (wrap.current && wrap.current.__apply) wrap.current.__apply() }, [path, content, original, reveal])
   if (err) return <div style={{ padding: 16, fontSize: 13, color: '#b91c1c' }}>{err}</div>
   return <div ref={wrap} style={{ width: '100%', height: '100%', position: 'relative' }}><div ref={box} style={{ position: 'absolute', inset: 0 }} /><div ref={diffBox} style={{ position: 'absolute', inset: 0, display: 'none' }} /></div>
 }
@@ -616,7 +815,7 @@ const BranchIcon = ({ size = 14 }) => <svg {...svgProps(size)}><circle cx="6" cy
 const GitMark = () => <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><rect x="4.2" y="4.2" width="15.6" height="15.6" rx="2.6" transform="rotate(45 12 12)" fill="#e5533c" /><g stroke="#fff" strokeWidth="1.7" strokeLinecap="round" fill="none"><path d="M9.5 8.5l5 5M11 10v5" /></g><circle cx="11" cy="15.5" r="1.4" fill="#fff" /><circle cx="14.8" cy="13.8" r="1.4" fill="#fff" /><circle cx="9.4" cy="8.4" r="1.3" fill="#fff" /></svg>
 // ── Message box (own implementation, Claude-desktop style): "+" · auto-growing text · send / stop, "/" command menu, toolbar under it ──
 const drafts = {} // agent folder -> unsent text
-const Composer = memo(function Composer({ draftKey, commands, busy, disabled, placeholder, toolbar, attach, onRemoveAttach, onPickFiles, onSend, onStop }) {
+const Composer = memo(function Composer({ draftKey, commands, busy, disabled, placeholder, toolbar, attach, onRemoveAttach, onPickFiles, onSend, onStop, restore }) {
   // onSend(text, now): now = send at once even while Claude is working (it reads it mid-turn) instead of queueing it
   const [text, setText] = useStateR(drafts[draftKey] || '')
   const [caret, setCaret] = useStateR(0)
@@ -652,6 +851,14 @@ const Composer = memo(function Composer({ draftKey, commands, busy, disabled, pl
   useEffectR(() => { setSel(0) }, [q])
   useEffectR(() => { const el = listRef.current && listRef.current.children[sel]; if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest' }) }, [sel, matches.length])
   const change = (v) => { setText(v); drafts[draftKey] = v; if (menuOff) setMenuOff(false) }
+  // a queued message that was cancelled comes back into the box (before what is typed there now, a blank line between)
+  useEffectR(() => {
+    if (!restore || !restore.n || restore.key !== draftKey) return
+    const now = drafts[draftKey] || ''
+    const v = now.trim() ? restore.text + '\n\n' + now : restore.text
+    change(v)
+    setTimeout(() => { const el = ta.current; if (el) { el.focus(); el.setSelectionRange(v.length, v.length); setCaret(v.length) } }, 0)
+  }, [restore && restore.n])
   const pick = (name) => {
     const at = caret - (m[2].length + 1)
     const next = text.slice(0, at) + '/' + name + ' ' + text.slice(caret)
@@ -2063,6 +2270,7 @@ function Inner({ ctx }) {
   const setEffort = (v) => pickModel('effort', v)
   const { model, effort } = modelOf(cur && cur.cwd)
   const [busyMap, setBusyMap] = useState({})
+  const [planUsage, setPlanUsage] = useState(null)
   const flushRef = useRef(null)
   const [edit, setEdit] = useState(null)
   // Add SSH agent: Claude Desktop's SSH sessions + its SSH hosts (ssh_configs.json)
@@ -2169,6 +2377,7 @@ function Inner({ ctx }) {
       ctx.ipc.on('file-base', (d) => setBaseData((m) => (m[d.path] === d.base ? m : { ...m, [d.path]: d.base }))),
       ctx.ipc.on('file-content', (d) => { setFileData((m) => (m[d.path] && m[d.path].content === d.content && m[d.path].error === d.error ? m : { ...m, [d.path]: d })); setViewFile((v) => (v && v.path === d.path ? d : v)) }),
       ctx.ipc.on('teams', (t) => setTeams(t || {})),
+      ctx.ipc.on('plan-usage', (u) => setPlanUsage(u || null)),
       ctx.ipc.on('running-list', (l) => setBusyMap((b) => { const n = { ...b }; (l || []).forEach((cwd) => { n[cwd] = true }); return n })),
       ctx.ipc.on('chat-cleared', (d) => { const c = curRef.current; if (c && c.cwd === d.cwd) { delete pendingRef.current[d.cwd]; setChat([]); message.success('Conversation cleared, the next message starts a new session') } }),
       ctx.ipc.on('folder-state', (d) => {
@@ -2208,6 +2417,7 @@ function Inner({ ctx }) {
     ctx.ipc.send('load-people', {})
     ctx.ipc.send('load-teams', {})
     ctx.ipc.send('running-list', {})
+    ctx.ipc.send('plan-usage', {})
     return () => offs.forEach((o) => o())
   }, [])
 
@@ -2273,6 +2483,15 @@ function Inner({ ctx }) {
     setBusyMap((b) => ({ ...b, [cwd]: true }))
     ctx.ipc.send('chat-send', { cwd, text: t, name: sname, mode, ...modelOf(cwd), images: imgs.map((i) => ({ dataUrl: i.dataUrl })) })
   }
+  // Cancel on a queued message: it goes back into the input box (and its images back to the attachments), nothing is lost
+  const [restoreDraft, setRestoreDraft] = useState(null)
+  const cancelQueued = (cwd, i) => {
+    const item = (queuesRef.current[cwd] || [])[i]
+    if (!item) return
+    setQueues((m) => ({ ...m, [cwd]: (m[cwd] || []).filter((_, k) => k !== i) }))
+    if (item.imgs && item.imgs.length) setAttach((a) => item.imgs.concat(a))
+    setRestoreDraft((r) => ({ key: cwd, text: item.text, n: ((r && r.n) || 0) + 1 }))
+  }
   // "Send now" on a queued message: hand it to Claude at once (read mid-turn) instead of after the turn
   const sendQueuedNow = (cwd, i) => {
     const item = (queuesRef.current[cwd] || [])[i]
@@ -2293,7 +2512,17 @@ function Inner({ ctx }) {
     if ((!t && !imgs.length) || !cur) return
     if (/^\/(clear|new|reset)\s*$/i.test(t)) { if (!busy) ctx.ipc.send('chat-clear', { cwd: cur.cwd }); return }
     if (!t) return
-    if (busy && !now) { setQueues((m) => ({ ...m, [cur.cwd]: (m[cur.cwd] || []).concat([{ text: t, imgs }]) })); setAttach([]); return }
+    // while Claude is busy, a message waits; typing another one adds it to the waiting one (a blank line between), so one message goes out
+    if (busy && !now) {
+      stickRef.current = true
+      setQueues((m) => {
+        const q = m[cur.cwd] || []
+        if (!q.length) return { ...m, [cur.cwd]: [{ text: t, imgs }] }
+        const last = q[q.length - 1]
+        return { ...m, [cur.cwd]: q.slice(0, -1).concat([{ text: last.text + '\n\n' + t, imgs: (last.imgs || []).concat(imgs) }]) }
+      })
+      setAttach([]); return
+    }
     sendNow(cur.cwd, t, imgs)
     setAttach([])
   }
@@ -2380,8 +2609,9 @@ function Inner({ ctx }) {
       }}>
         <Button size="small" type="text">{labelOf(MODELS, model)} <span style={{ color: 'var(--muted-foreground)', marginLeft: 6 }}>{labelOf(EFFORTS, effort)}</span></Button>
       </Dropdown>
+      <PlanUsage ctx={ctx} usage={planUsage} />
     </div>
-  ), [model, effort])
+  ), [model, effort, planUsage])
 
   useEffect(() => { setInfo(null); if (cur && !cur.missing) ctx.ipc.send('session-info', { cwd: cur.cwd }) }, [cur && cur.cwd, cur && cur.bound && cur.bound.sessionId])
 
@@ -2463,6 +2693,25 @@ function Inner({ ctx }) {
     revealRef.current = p
   }
   const revealRef = useRef(null)
+  const [explorerView, setExplorerView] = useState('files') // Files dialog sidebar: 'files' | 'search'
+  // the Files dialog sidebar: one width for both tabs, dragged on its right edge, remembered
+  const [explorerW, setExplorerW] = useState(280)
+  useEffect(() => { ctx.storage.get('explorerWidth').then((v) => { const n = Number(v); if (n >= 200) setExplorerW(Math.min(n, 720)) }).catch(() => {}) }, [])
+  const dragExplorer = (e) => {
+    e.preventDefault()
+    const x0 = e.clientX, w0 = explorerW
+    let w = w0
+    const move = (ev) => { w = Math.max(200, Math.min(720, w0 + ev.clientX - x0, window.innerWidth - 400)); setExplorerW(w) }
+    const up = () => { document.removeEventListener('mousemove', move); document.removeEventListener('mouseup', up); document.body.style.cursor = ''; document.body.style.userSelect = ''; ctx.storage.set('explorerWidth', String(Math.round(w))) }
+    document.body.style.cursor = 'col-resize'; document.body.style.userSelect = 'none'
+    document.addEventListener('mousemove', move); document.addEventListener('mouseup', up)
+  }
+  const [searchReveal, setSearchReveal] = useState(null) // { path, line, col, len, n }: where the editor jumps for a clicked result
+  const openSearchHit = (p, line, col, len) => {
+    const root = (explorer && explorer.root) || (cur && cur.cwd)
+    openFile(p, root)
+    setSearchReveal((r) => ({ path: p, line, col, len, n: ((r && r.n) || 0) + 1 }))
+  }
   // modified tracked file open in the viewer: fetch its HEAD version for the diff (again when its git status changes)
   const activeSt = explorer && explorer.active ? gitStatusOf[explorer.active] : null
   useEffect(() => {
@@ -2924,7 +3173,7 @@ function Inner({ ctx }) {
   const fmtSize = (n) => (n == null ? '—' : n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB')
   const Row = ({ k, v, mono, onCopy }) => (
     <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, fontSize: 13, minHeight: 22 }}>
-      <span style={{ width: 92, flexShrink: 0, color: T.mute }}>{k}</span>
+      <span style={{ width: 118, flexShrink: 0, color: T.mute, whiteSpace: 'nowrap' }}>{k}</span>
       <span style={{ flex: 1, minWidth: 0, wordBreak: 'break-all', fontFamily: mono ? 'var(--font-mono, ui-monospace, Menlo, monospace)' : undefined, fontSize: mono ? 12 : 13 }}>{v}</span>
       {onCopy ? <Tooltip title="Copy"><Button type="icon" size="small" aria-label="Copy" icon={<Icon name="copy" size={12} />} onClick={onCopy} /></Tooltip> : null}
     </div>
@@ -2970,7 +3219,6 @@ function Inner({ ctx }) {
             <Row k="Status" v={busy ? 'Replying…' : 'Idle'} />
             <Row k="Started" v={fmtT(info && info.startedAt)} />
             <Row k="Last active" v={fmtT(info && info.lastAt)} />
-            <div><Button size="small" icon={<Icon name="code" size={14} />} onClick={() => copy(cur.remote ? 'ssh -t ' + cur.remote.replace(/:(\d+)$/, ' -p $1') + " 'cd " + cur.rpath + ' && claude --resume ' + cur.bound.sessionId + "'" : 'cd ' + cur.cwd + ' && claude --resume ' + cur.bound.sessionId, 'Resume command copied')}>Copy resume command</Button></div>
           </Section>
           <Section title="Conversation">
             <Row k="Your messages" v={info ? info.userMsgs : '—'} />
@@ -3147,6 +3395,11 @@ function Inner({ ctx }) {
                 <ChatList chat={chat} limit={chatLimit} onMore={showMoreChat} />
                 {taskList.length && (taskList.some((t) => t.status !== 'completed') || (busy && taskTouchedNow)) ? <TaskCard tasks={taskList} /> : null}
                 {busy ? <StatusLine ctx={ctx} cwd={cur.cwd} chat={chat} phase={phases[cur.cwd]} /> : null}
+                {(queues[cur.cwd] || []).map((q, i) => (
+                  <QueuedMessage key={i} text={q.text} images={q.imgs ? q.imgs.map((x) => x.dataUrl) : []}
+                    onSendNow={() => sendQueuedNow(cur.cwd, i)}
+                    onCancel={() => cancelQueued(cur.cwd, i)} />
+                ))}
                 <div ref={endRef} />
               </div>
             </div>
@@ -3168,19 +3421,6 @@ function Inner({ ctx }) {
                 )
               })()}
               <div style={{ maxWidth: 764, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 8 }}>
-                {(queues[cur.cwd] || []).length ? (
-                  <div style={{ margin: '0 16px', display: 'flex', flexDirection: 'column', gap: 4 }}>
-                    <div style={{ fontSize: 11, color: 'var(--muted-foreground)' }}>Queue · sent one by one when Claude finishes this turn · Send now: Claude reads it after its current step (a running command keeps running; Stop ends it)</div>
-                    {queues[cur.cwd].map((q, i) => (
-                      <div key={i} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '4px 10px', borderRadius: 8, background: 'var(--muted)', fontSize: 12.5 }}>
-                        <span style={{ color: 'var(--muted-foreground)' }}>{i + 1}.</span>
-                        <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{q.text}{q.imgs && q.imgs.length ? ' · ' + q.imgs.length + ' images' : ''}</span>
-                        <button type="button" onClick={() => sendQueuedNow(cur.cwd, i)} title="Send now: Claude reads it after its current step, without waiting for the whole turn (a running command is not stopped)" style={{ border: 'none', borderRadius: 6, padding: '2px 8px', background: 'var(--foreground)', color: 'var(--background)', fontSize: 11.5, fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit', flexShrink: 0 }}>Send now</button>
-                        <span onClick={() => setQueues((m) => ({ ...m, [cur.cwd]: (m[cur.cwd] || []).filter((_, k) => k !== i) }))} style={{ cursor: 'pointer', color: 'var(--muted-foreground)', padding: '0 4px' }} title="Remove from queue">✕</span>
-                      </div>
-                    ))}
-                  </div>
-                ) : null}
                 {termOpen[cur.cwd] ? <div style={{ margin: '0 16px', fontSize: 12, color: T.mute }}>Closing Terminal…</div> : null}
                 <ActivityDock key={cur.cwd} bg={bgTasks[cur.cwd] || []} outputs={bgOut}
                   onPoll={(taskId) => ctx.ipc.send('bg-output', { cwd: cur.cwd, taskId })} onStop={(taskId) => ctx.ipc.send('bg-stop', { cwd: cur.cwd, taskId })} />
@@ -3191,7 +3431,7 @@ function Inner({ ctx }) {
                   <Composer draftKey={cur.cwd} commands={commands} busy={busy} disabled={!!termOpen[cur.cwd]}
                     placeholder={attach.length ? 'Add a message for the image…' : 'Message Claude… (/ for commands)'}
                     toolbar={toolbar} attach={attach} onRemoveAttach={composerRemoveAttach} onPickFiles={composerPick}
-                    onSend={composerSend} onStop={composerStop} />
+                    onSend={composerSend} onStop={composerStop} restore={restoreDraft} />
                 </div>
               </div>
             </div>
@@ -3249,12 +3489,23 @@ function Inner({ ctx }) {
         styles={{ body: { padding: 0, overflow: 'hidden' }, header: { padding: '8px 14px', background: '#dde4ec', borderBottom: '1px solid #8c959f' } }}>
         {explorer && cur ? (
           <div style={{ display: 'flex', height: 'calc(100vh - 68px)' }}>
-            {explorer.solo ? null : (
-            <div style={{ width: 280, flexShrink: 0, overflowY: 'auto', borderRight: '1px solid ' + T.border, padding: '6px 4px', background: 'color-mix(in srgb, var(--muted) 45%, var(--background))' }}>
-              <div style={{ padding: '4px 10px 6px', fontSize: 11, fontWeight: 600, color: T.mute, letterSpacing: '.04em', textTransform: 'uppercase' }}>{!explorer.root || explorer.root === cur.cwd ? dName(cur) : explorer.root.split('/').pop()}</div>
-              {renderDir(explorer.root || cur.cwd, 0, (f) => openFile(f, explorer.root || cur.cwd), explorer.active)}
+            {explorer.solo ? null : (<>
+            <div style={{ width: explorerW, flexShrink: 0, overflowY: 'auto', borderRight: '1px solid ' + T.border, padding: '0 4px 6px', background: 'color-mix(in srgb, var(--muted) 45%, var(--background))' }}>
+              {/* sidebar tabs, like VS Code's Explorer / Search */}
+              <div style={{ position: 'sticky', top: 0, zIndex: 2, margin: '0 -4px 6px', padding: '8px 8px 6px', background: 'color-mix(in srgb, var(--muted) 45%, var(--background))' }}>
+                <Tabs variant="pill" activeKey={explorerView} onChange={setExplorerView} items={[{ key: 'files', label: 'Files' }, { key: 'search', label: 'Search' }]} />
+              </div>
+              {explorerView === 'search' ? null : <div style={{ padding: '0 10px 6px', fontSize: 11, fontWeight: 600, color: T.mute, letterSpacing: '.04em', textTransform: 'uppercase' }}>{!explorer.root || explorer.root === cur.cwd ? dName(cur) : explorer.root.split('/').pop()}</div>}
+              {/* kept mounted while on Files, so the query and results are still there when you come back */}
+              <div style={{ display: explorerView === 'search' ? 'block' : 'none' }}>
+                <SearchPanel ctx={ctx} root={explorer.root || cur.cwd} active={searchReveal && searchReveal.path === explorer.active ? searchReveal : null} onOpen={openSearchHit} />
+              </div>
+              {explorerView === 'search' ? null : renderDir(explorer.root || cur.cwd, 0, (f) => openFile(f, explorer.root || cur.cwd), explorer.active)}
             </div>
-            )}
+            <div role="separator" aria-orientation="vertical" aria-label="Resize sidebar" title="Drag to resize" onMouseDown={dragExplorer} className="ad-ex-resize"
+              style={{ width: 7, margin: '0 -4px 0 -3px', flexShrink: 0, cursor: 'col-resize', position: 'relative', zIndex: 3 }} />
+            <style>{'.ad-ex-resize:hover{background:linear-gradient(90deg,transparent 2px,#2563eb 2px,#2563eb 4px,transparent 4px)}'}</style>
+            </>)}
             <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
               {explorer.active ? (
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '9px 16px', borderBottom: '1px solid ' + T.border, background: 'color-mix(in srgb, var(--muted) 45%, var(--background))' }}>
@@ -3275,7 +3526,7 @@ function Inner({ ctx }) {
                   <MonacoView path={explorer.active || ''} content={explorer.active && fileData[explorer.active] ? fileData[explorer.active].content : null}
                     original={explorer.active && !diffOff[explorer.active] && baseData[explorer.active] != null ? baseData[explorer.active] : null}
                     onEdit={(p, v, dirty) => { editsRef.current[p] = v; setDirtyFiles((m) => (!!m[p] === dirty ? m : dirty ? { ...m, [p]: true } : (() => { const n = { ...m }; delete n[p]; return n })())) }}
-                    onSave={saveActive} />
+                    onSave={saveActive} reveal={searchReveal} />
                 </div>
                 {explorer.active && MD_RE.test(explorer.active) && mdPreview[explorer.active] && fileData[explorer.active] && fileData[explorer.active].content != null ? (
                   // rendered with the unsaved edits, if any; the editor underneath keeps them

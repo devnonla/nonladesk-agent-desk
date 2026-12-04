@@ -89,13 +89,14 @@ Want to read the code first? `nonladesk show devnonla/nonladesk-agent-desk` down
 | | |
 |---|---|
 | 🧑‍💻 **Agents per folder** | Local or SSH. Each keeps its Claude Code session, name, avatar and team. |
-| 💬 **Chat** | Tool calls, thinking and replies as they stream. Stop a run, clear the conversation, queue a message while it is busy or send it right away (Claude reads it mid-turn). |
+| 💬 **Chat** | Tool calls, thinking and replies as they stream. Stop a run, clear the conversation, queue a message while it is busy (it waits in the chat, with Send now and Cancel) or send it right away (Claude reads it mid-turn). Model and effort are picked per agent. |
 | ✅ **Task list** | Claude Code's to-dos show as a card in the chat, ticking off as it works. |
 | ⏳ **Background work** | Background commands and agents never hold the chat: they sit above the input with their live output and a Stop button. |
 | 🖥️ **Terminal** | Interactive `claude` in an embedded terminal (local agents), and a dock of shell tabs below the chat (`` Ctrl+` ``) for local and SSH agents. |
-| 📝 **Files** | Browse, open in Monaco, edit and save (`⌘S`), with a diff against `HEAD` for changed files. |
+| 📝 **Files** | Browse, open in Monaco, edit and save (`⌘S`), with a diff against `HEAD` for changed files. A Search tab finds text in every file (match case, whole word, regex) and opens a result at its line. |
 | 🌿 **Git changes** | Modified, added and untracked files of every repo in the folder. |
-| 📊 **Info** | Session stats: tokens, models, tool calls, and a command to resume the session in your own terminal. |
+| 📊 **Info** | Session stats: tokens, models and tool calls. |
+| 📈 **Plan usage** | A ring next to the model picker shows your plan's 5-hour and weekly limits, from the latest chat turn. |
 | 🔍 **Anatomy** | Skills, MCP servers, memory, subagents, tools and the system prompt, plus a flow map. Tools can be turned off per agent. |
 | 👥 **Teams** | Group agents and give a team a shared brief, like a `CLAUDE.md` for all of them. |
 

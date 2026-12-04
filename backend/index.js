@@ -407,6 +407,37 @@ module.exports = async function setup(ctx) {
   const runProc = {} // session id -> child process (or {pid} of an adopted one)
   const live = {} // session id -> stream-json process we own: { p, cwd, sig, mode, model, tasks, idle, poll, closed, exited }
   const stopped = new Set() // sessions the user stopped: not an error
+  // ── Plan usage limits: every chat turn's stream carries a rate_limit_event with the account's windows (5-hour, weekly…).
+  // The latest one is kept (and saved, so it shows right after a restart) and sent to the UI. Nothing is fetched for it.
+  let planUsage = null
+  ctx.storage.get('planUsage').then((v) => { if (!planUsage && v) { try { planUsage = JSON.parse(v) } catch (e) {} } }).catch(() => {})
+  const notePlanUsage = (info) => {
+    if (!info || typeof info !== 'object') return
+    const win = {}
+    const add = (k, w) => { if (w && typeof w.utilization === 'number') win[k] = { utilization: w.utilization, resetsAt: Number(w.resetsAt) || null, status: w.status || '' } }
+    if (info.unifiedWindows && typeof info.unifiedWindows === 'object') for (const k of Object.keys(info.unifiedWindows)) add(k, info.unifiedWindows[k])
+    else if (info.rateLimitType) add(info.rateLimitType, info)
+    if (!Object.keys(win).length) return
+    // a window missing from this event keeps its last value (an event may carry only the window that changed)
+    planUsage = { at: Date.now(), windows: { ...((planUsage && planUsage.windows) || {}), ...win } }
+    ctx.storage.set('planUsage', JSON.stringify(planUsage)).catch(() => {})
+    sendPlanUsage()
+  }
+  // the plan name ("Max", "Pro"…) for the card's title: `claude auth status --json` once per backend start
+  let planName = null
+  const PLAN_NAMES = { max: 'Max', pro: 'Pro', team: 'Team', enterprise: 'Enterprise', free: 'Free' }
+  const loadPlanName = () => new Promise((resolve) => {
+    if (planName !== null) return resolve()
+    const bin = fs.existsSync(path.join(ctx.homePath, '.local', 'bin', 'claude')) ? path.join(ctx.homePath, '.local', 'bin', 'claude') : 'claude'
+    ctx.childProcess.execFile(bin, ['auth', 'status', '--json'], { cwd: ctx.homePath, env: claudeEnv(), timeout: 20000 }, (e, out) => {
+      let t = ''
+      try { t = String(JSON.parse(String(out || '{}')).subscriptionType || '').toLowerCase() } catch (er) {}
+      planName = PLAN_NAMES[t] || (t ? t.charAt(0).toUpperCase() + t.slice(1) : '')
+      resolve()
+    })
+  })
+  const sendPlanUsage = () => ctx.ipc.send('plan-usage', planUsage ? { ...planUsage, plan: planName || '' } : (planName ? { plan: planName } : null))
+  ctx.ipc.on('plan-usage', () => { sendPlanUsage(); loadPlanName().then(sendPlanUsage) })
   const enc = (cwd) => cwd.replace(/[^a-zA-Z0-9]/g, '-')
   const MODES = ['bypassPermissions', 'acceptEdits', 'auto', 'plan']
   const MODELS = ['opus', 'fable', 'sonnet', 'haiku']
@@ -550,7 +581,8 @@ module.exports = async function setup(ctx) {
         } else if (d.type === 'control_response' && d.response) {
           const cb = L.replies[d.response.request_id]
           if (cb) { delete L.replies[d.response.request_id]; cb(d.response.subtype === 'success' ? d.response.response || {} : null, d.response.subtype === 'success' ? null : (d.response.error || 'failed')) }
-        } else if (d.type === 'user') { lastPhase = 'claude'; phase('claude', 'reading tool result') }
+        } else if (d.type === 'rate_limit_event') notePlanUsage(d.rate_limit_info)
+        else if (d.type === 'user') { lastPhase = 'claude'; phase('claude', 'reading tool result') }
         else if (d.type === 'result') {
           lastPhase = 'stop'
           phase('stop', 'turn finished')
@@ -1457,6 +1489,56 @@ module.exports = async function setup(ctx) {
     } catch (e) { return resolve(new Set()) }
     p.stdin.on('error', () => {})
     p.stdin.end(entries.map((e) => e.name + (e.isDir ? '/' : '')).join('\0') + '\0')
+  })
+  // ── Search in files (Files dialog → Search). ripgrep when the machine has it (it skips what .gitignore ignores, in every nested repo);
+  // otherwise plain grep, which every machine has, skipping the usual build and dependency folders. Same script here and over ssh.
+  const SEARCH_MAX = 2000 // matching lines
+  const SKIP_DIRS = ['node_modules', '.git', 'dist', 'build', '.next', '.nuxt', '.turbo', '.cache', 'coverage', 'vendor', '.venv', '__pycache__', 'target']
+  const searchScript = (root, { query, regex, matchCase, word }) => {
+    const rg = ['rg', '--line-number', '--no-heading', '--color', 'never', '--hidden', '--glob', q('!.git'), '--max-columns', '400', '--max-columns-preview', '-m', '200',
+      regex ? '' : '-F', matchCase ? '-s' : '-i', word ? '-w' : '', '-e', q(query), '--', '.'].filter(Boolean).join(' ')
+    const gr = ['grep', '-rnI', regex ? '-E' : '-F', matchCase ? '' : '-i', word ? '-w' : '', ...SKIP_DIRS.map((d) => '--exclude-dir=' + q(d)), '-e', q(query), '--', '.'].filter(Boolean).join(' ')
+    return RPATH + 'cd ' + q(root) + ' || { echo NOROOT; exit 0; }; if command -v rg >/dev/null 2>&1; then echo RG; ' + rg + '; else echo GREP; ' + gr + '; fi 2>/dev/null | cut -c1-1000 | head -n ' + (SEARCH_MAX + 1) + '; true'
+  }
+  const parseSearch = (out, root) => {
+    const lines = String(out).split('\n')
+    const head = (lines.shift() || '').trim()
+    if (head === 'NOROOT') return { error: 'Folder not found' }
+    const files = [], byPath = {}
+    let n = 0
+    for (const l of lines) {
+      if (!l) continue
+      if (n >= SEARCH_MAX) return { files, total: n, truncated: true, tool: head }
+      const m = /^(.*?):(\d+):(.*)$/.exec(l)
+      if (!m) continue
+      const rel = m[1].replace(/^\.\//, '')
+      let f = byPath[rel]
+      if (!f) { f = byPath[rel] = { path: root.replace(/\/$/, '') + '/' + rel, rel, matches: [] }; files.push(f) }
+      f.matches.push({ line: Number(m[2]), text: m[3] })
+      n++
+    }
+    return { files, total: n, truncated: false, tool: head }
+  }
+  let searchSeq = 0
+  ctx.ipc.on('search-text', async (o) => {
+    const { root, seq } = o || {}
+    const query = String((o && o.query) || '')
+    const reply = (d) => { if (seq === searchSeq) ctx.ipc.send('search-results', { seq, root, ...d }) }
+    searchSeq = seq
+    if (!root || !query) return reply({ files: [], total: 0 })
+    const opts = { query, regex: !!o.regex, matchCase: !!o.matchCase, word: !!o.word }
+    const r = remoteOf(root)
+    try {
+      if (r) {
+        const res = await sshExec(r.dest, searchScript(r.path, opts), { timeout: 60000 })
+        if (res.code !== 0) return reply({ files: [], total: 0, error: sshFail(res, r.dest) })
+        return reply(parseSearch(res.out.toString('utf8'), root))
+      }
+      ctx.childProcess.execFile('sh', ['-c', searchScript(root, opts)], { cwd: ctx.homePath, env: claudeEnv(), timeout: 60000, maxBuffer: 32 * 1024 * 1024 }, (e, out) => {
+        if (e && !out) return reply({ files: [], total: 0, error: e.message })
+        reply(parseSearch(out, root))
+      })
+    } catch (e) { reply({ files: [], total: 0, error: String(e.message || e) }) }
   })
   ctx.ipc.on('list-dir', async ({ path: dir }) => {
     const r = remoteOf(dir)

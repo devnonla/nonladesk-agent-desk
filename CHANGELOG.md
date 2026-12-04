@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.9.0] - 2026-12-04
+
+- Plan usage limits: a ring next to the model picker shows how much of your plan's limits you have used; hover for the closest limit, click for every limit (5-hour, weekly) with its reset time and a link to the full usage page. The numbers come from your latest chat turn, nothing extra is fetched.
+- Files dialog: a **Search** tab next to **Files** searches the text of every file in the agent's folder, with match case, whole word and regular expression. Results are grouped by file; click one to open the file at that line with the match selected. Uses ripgrep when the machine has it, plain grep otherwise, for local and SSH agents.
+- Files dialog: the sidebar can be resized by dragging its edge, keeps its width when you switch tabs, and remembers it.
+- Queued messages show in the chat, under the last message, tinted and labelled "Queued message", with **Send now** and **Cancel**. Typing another message while one waits adds it to the waiting one (a blank line between). Cancel puts the text (and images) back in the input box.
+- Info tab: the "Copy resume command" button is gone, and labels such as "Your messages" no longer wrap.
+
 ## [1.8.1] - 2026-12-04
 
 - Model and effort are chosen per agent: picking one for an agent no longer changes it for every other agent. Each agent keeps its choice across reloads; an agent with no choice yet uses the one you had before this version.
