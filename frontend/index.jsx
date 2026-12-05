@@ -2801,13 +2801,86 @@ function Inner({ ctx }) {
         ...(remote ? [] : [{ key: 'finder', label: 'Open in Finder', icon: <FolderIcon size={14} /> }]),
         { key: 'copy', label: 'Copy path', icon: <Icon name="copy" size={14} /> },
         ...(rel ? [{ key: 'rel', label: 'Copy relative path', icon: <Icon name="copy" size={14} /> }] : []),
+        { type: 'divider' },
+        { key: 'rename', label: 'Rename (Enter)', icon: <Icon name="edit" size={14} /> },
+        { key: 'delete', label: remote ? 'Delete (⌫)' : 'Move to Trash (⌫)', icon: <Icon name="trash" size={14} />, danger: true },
       ],
       onClick: ({ key }) => {
         if (key === 'finder') ctx.ipc.send('reveal-path', { path: abs })
         else if (key === 'copy') copy(plain, 'Path copied')
         else if (key === 'rel') copy(rel, 'Path copied')
+        else if (key === 'rename') { setTreeSel(abs); startRename(abs) }
+        else if (key === 'delete') { setTreeSel(abs); askDelete(abs) }
       },
     }
+  }
+  // ── Rename / delete in the tree, like Finder: click a row to select it, Enter renames it in place, Delete (⌫) removes it after a confirm
+  const [treeSel, setTreeSel] = useState(null)   // abs path of the selected row
+  const [renaming, setRenaming] = useState(null) // { path, value }
+  const isDirPath = (p) => { const i = p.lastIndexOf('/'); const d = dirs[p.slice(0, i) || '/']; const e = d && d.entries && d.entries.find((x) => x.name === p.slice(i + 1)); return !!(e && e.isDir) }
+  const under = (p, base) => p === base || p.startsWith(base + '/')
+  const startRename = (p) => {
+    if (Object.keys(dirtyFiles).some((f) => under(f, p))) return message.warning('Save or discard the unsaved changes first')
+    setRenaming({ path: p, value: p.slice(p.lastIndexOf('/') + 1) })
+  }
+  // the ref, not the state: Enter / Escape and the blur that follows when the input goes away must act once
+  const renameRef = useRef(null)
+  renameRef.current = renaming
+  const cancelRename = () => { renameRef.current = null; setRenaming(null) }
+  const commitRename = () => {
+    const r = renameRef.current
+    if (!r) return
+    renameRef.current = null
+    setRenaming(null)
+    const name = r.value.trim()
+    if (!name || name === r.path.slice(r.path.lastIndexOf('/') + 1)) return
+    if (name.includes('/')) return message.error('A name cannot contain "/"')
+    ctx.ipc.send('rename-path', { path: r.path, name })
+  }
+  const askDelete = (p) => {
+    const name = p.slice(p.lastIndexOf('/') + 1)
+    const remote = /^ssh:\/\//.test(p)
+    const dir = isDirPath(p)
+    Modal.confirm({
+      title: remote ? 'Delete "' + name + '"?' : 'Move "' + name + '" to the Trash?',
+      content: remote ? 'This ' + (dir ? 'folder and everything in it' : 'file') + ' is deleted on ' + p.replace(/^ssh:\/\/([^/]+).*/, '$1') + '. This cannot be undone.'
+        : (dir ? 'The folder and everything in it go' : 'The file goes') + ' to the Trash. You can put it back from Finder.',
+      okText: remote ? 'Delete' : 'Move to Trash', cancelText: 'Cancel', okButtonProps: { danger: true },
+      onOk: () => ctx.ipc.send('delete-path', { path: p }),
+    })
+  }
+  useEffect(() => {
+    const parent = (p) => p.slice(0, p.lastIndexOf('/')) || '/'
+    const offs = [
+      ctx.ipc.on('path-renamed', (d) => {
+        if (d.error) return message.error('Could not rename: ' + d.error)
+        if (!d.to || d.to === d.path) return
+        const move = (p) => (p && under(p, d.path) ? d.to + p.slice(d.path.length) : p)
+        ctx.ipc.send('list-dir', { path: parent(d.path) })
+        setTreeSel((s) => move(s))
+        setOpenDirs((o) => { const n = {}; for (const k of Object.keys(o)) n[move(k)] = o[k]; return n })
+        setExplorer((x) => {
+          if (!x || !x.active || !under(x.active, d.path)) return x
+          const a = move(x.active)
+          if (!IMG_RE.test(a)) ctx.ipc.send('read-file', { path: a })
+          return { ...x, active: a }
+        })
+      }),
+      ctx.ipc.on('path-deleted', (d) => {
+        if (d.error) return message.error('Could not delete: ' + d.error)
+        message.success((d.trash ? 'Moved to Trash: ' : 'Deleted ') + d.path.slice(d.path.lastIndexOf('/') + 1))
+        ctx.ipc.send('list-dir', { path: parent(d.path) })
+        setTreeSel((s) => (s && under(s, d.path) ? null : s))
+        setExplorer((x) => (x && x.active && under(x.active, d.path) ? { ...x, active: null } : x))
+      }),
+    ]
+    return () => offs.forEach((f) => f && f())
+  }, [])
+  // keys on the tree container (it takes focus when a row is clicked); the rename input handles its own keys
+  const treeKeys = (e) => {
+    if (renaming || !treeSel || e.target.tagName === 'INPUT') return
+    if (e.key === 'Enter') { e.preventDefault(); startRename(treeSel) }
+    else if (e.key === 'Backspace' || e.key === 'Delete') { e.preventDefault(); askDelete(treeSel) }
   }
   // ign: the folder itself is git-ignored, so everything under it is shown dimmed too
   const renderDir = (dir, depth, onFile = openFile, activePath = null, ign = false) => {
@@ -2823,11 +2896,23 @@ function Inner({ ctx }) {
       return (
         <div key={abs}>
           <ContextMenu menu={fileMenu(abs)}>
-          <div className="ca-row" data-tree-path={activePath ? abs : undefined} onClick={() => (e.isDir ? toggleDir(abs) : onFile(abs))} title={abs}
-            style={{ display: 'flex', alignItems: 'center', gap: 7, padding: '3px 10px 3px ' + (10 + depth * 16) + 'px', fontSize: 13, cursor: 'pointer', borderRadius: 6, background: activePath === abs ? 'rgba(37,99,235,.12)' : undefined }}>
+          <div className="ca-row" data-tree-path={activePath ? abs : undefined} onClick={() => { if (renaming && renaming.path === abs) return; setTreeSel(abs); e.isDir ? toggleDir(abs) : onFile(abs) }} title={abs}
+            style={{ display: 'flex', alignItems: 'center', gap: 7, padding: '3px 10px 3px ' + (10 + depth * 16) + 'px', fontSize: 13, cursor: 'pointer', borderRadius: 6, background: treeSel === abs ? 'rgba(37,99,235,.2)' : activePath === abs ? 'rgba(37,99,235,.12)' : undefined }}>
             {e.isDir ? <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" style={{ flexShrink: 0, color: T.mute, transform: open ? 'rotate(90deg)' : 'none', transition: 'transform .12s' }}><path d="m9 6 6 6-6 6" /></svg> : <span style={{ width: 10, flexShrink: 0 }} />}
             <span style={{ display: 'flex', flexShrink: 0, opacity: dim ? 0.45 : 1 }}>{e.isDir ? <FolderFill size={16} name={e.name} open={open} /> : <FileGlyph name={e.name} />}</span>
-            <span style={{ ...ellipsis, flex: 1, minWidth: 0, color: st ? ST_COLOR[st] : (e.isDir && dirtyDirsOf[abs] ? '#a16207' : dim ? T.mute : undefined), opacity: dim && !st ? 0.75 : 1 }}>{e.name}</span>
+            {renaming && renaming.path === abs ? (
+              <input autoFocus value={renaming.value} spellCheck={false} aria-label="New name"
+                onFocus={(ev) => { const v = ev.target.value, dot = e.isDir ? -1 : v.lastIndexOf('.'); ev.target.setSelectionRange(0, dot > 0 ? dot : v.length) }}
+                onChange={(ev) => { const value = ev.target.value; setRenaming((r) => (r ? { ...r, value } : r)) }}
+                onClick={(ev) => ev.stopPropagation()}
+                onKeyDown={(ev) => {
+                  ev.stopPropagation()
+                  if (ev.key === 'Enter') { ev.preventDefault(); commitRename(); ev.currentTarget.closest('[tabindex]') && ev.currentTarget.closest('[tabindex]').focus() }
+                  else if (ev.key === 'Escape') { ev.preventDefault(); cancelRename(); ev.currentTarget.closest('[tabindex]') && ev.currentTarget.closest('[tabindex]').focus() }
+                }}
+                onBlur={commitRename}
+                style={{ flex: 1, minWidth: 0, font: 'inherit', fontSize: 13, padding: '0 4px', margin: '-1px 0', border: '1px solid #2563eb', borderRadius: 4, outline: '2px solid rgba(37,99,235,.25)', background: 'var(--background)', color: 'var(--foreground)' }} />
+            ) : <span style={{ ...ellipsis, flex: 1, minWidth: 0, color: st ? ST_COLOR[st] : (e.isDir && dirtyDirsOf[abs] ? '#a16207' : dim ? T.mute : undefined), opacity: dim && !st ? 0.75 : 1 }}>{e.name}</span>}
             {st ? <span style={{ fontFamily: MONO, fontSize: 12, fontWeight: 600, color: ST_COLOR[st] }}>{st}</span> : (e.isDir && dirtyDirsOf[abs] ? <span style={{ width: 6, height: 6, borderRadius: 3, background: '#a16207' }} /> : null)}
           </div>
           </ContextMenu>
@@ -2844,7 +2929,7 @@ function Inner({ ctx }) {
         {/* a long path is cut on the left: its end (the folder name) matters most */}
         <span style={{ ...ellipsis, flex: 1, minWidth: 0, direction: 'rtl', textAlign: 'left' }}>{'\u200E' + cur.cwd}</span>
       </div>
-      {renderDir(cur.cwd, 0)}
+      <div tabIndex={0} onKeyDown={treeKeys} style={{ outline: 'none' }}>{renderDir(cur.cwd, 0)}</div>
     </div>
   ) : null
   const explorerActive = explorer && explorer.active
@@ -3629,7 +3714,7 @@ function Inner({ ctx }) {
               <div style={{ display: explorerView === 'search' ? 'block' : 'none' }}>
                 <SearchPanel ctx={ctx} root={explorer.root || cur.cwd} active={searchReveal && searchReveal.path === explorer.active ? searchReveal : null} onOpen={openSearchHit} />
               </div>
-              {explorerView === 'search' ? null : renderDir(explorer.root || cur.cwd, 0, (f) => openFile(f, explorer.root || cur.cwd), explorer.active)}
+              {explorerView === 'search' ? null : <div tabIndex={0} onKeyDown={treeKeys} style={{ outline: 'none' }}>{renderDir(explorer.root || cur.cwd, 0, (f) => openFile(f, explorer.root || cur.cwd), explorer.active)}</div>}
             </div>
             <div role="separator" aria-orientation="vertical" aria-label="Resize sidebar" title="Drag to resize" onMouseDown={dragExplorer} className="ad-ex-resize"
               style={{ width: 7, margin: '0 -4px 0 -3px', flexShrink: 0, cursor: 'col-resize', position: 'relative', zIndex: 3 }} />
@@ -3639,8 +3724,7 @@ function Inner({ ctx }) {
               {explorer.active ? (
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '9px 16px', borderBottom: '1px solid ' + T.border, background: 'color-mix(in srgb, var(--muted) 45%, var(--background))' }}>
                   <FileGlyph name={explorer.active.split('/').pop()} />
-                  <span style={{ fontSize: 14, fontWeight: 600, flexShrink: 0 }}>{explorer.active.split('/').pop()}</span>
-                  <span style={{ ...ellipsis, fontFamily: MONO, fontSize: 12, color: T.mute, minWidth: 0, flex: 1, direction: 'rtl', textAlign: 'left' }} title={explorer.active}>{'\u200E' + explorer.active.slice(0, explorer.active.lastIndexOf('/')).replace(/^\/Users\/[^/]+/, '~')}</span>
+                  <span style={{ ...ellipsis, fontFamily: MONO, fontSize: 13, fontWeight: 500, minWidth: 0, flex: 1, direction: 'rtl', textAlign: 'left' }} title={explorer.active}>{'\u200E' + explorer.active.replace(/^\/Users\/[^/]+/, '~')}</span>
                   {dirtyFiles[explorer.active] ? <span style={{ fontSize: 12, color: '#a16207', flexShrink: 0 }}>● Unsaved</span> : null}
                   {MD_RE.test(explorer.active) ? <Tooltip title={mdPreview[explorer.active] ? 'Back to the editor' : 'Show the rendered Markdown'}><Button size="small" type={mdPreview[explorer.active] ? 'primary' : 'default'} onClick={() => setMdPreview((m) => ({ ...m, [explorer.active]: !m[explorer.active] }))}>Preview</Button></Tooltip> : null}
                   {baseData[explorer.active] != null && !mdPreview[explorer.active] ? <Tooltip title={diffOff[explorer.active] ? 'Show changes vs. last commit' : 'Hide diff, plain editor'}><Button size="small" type={diffOff[explorer.active] ? 'default' : 'primary'} onClick={() => setDiffOff((m) => ({ ...m, [explorer.active]: !m[explorer.active] }))}>Diff</Button></Tooltip> : null}

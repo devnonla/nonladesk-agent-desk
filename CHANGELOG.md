@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.11.0] - 2026-12-05
+
+- File tree: click a file or folder to select it, then press **Enter** to rename it in place, like Finder (the name is selected without its extension; Enter or clicking away saves, Esc cancels). An existing name is never overwritten, and a file with unsaved changes must be saved first.
+- File tree: press **Delete** (⌫) to remove the selected file or folder, after a confirm. On this Mac it goes to the Trash (Put Back works); on an SSH host it is deleted for good, and the confirm says so.
+- File tree: the right-click menu has **Rename** and **Move to Trash** / **Delete** too.
+
 ## [1.10.0] - 2026-12-05
 
 - Dev servers: when the agent's folder has `.claude/launch.json`, a ▶ button in the agent's header opens the list of its servers. Each one shows its name and its `localhost` address (click to open the site), with Run and Stop. A server runs in its own tab of the terminal dock (Output icon to show it), through your login shell so nvm or volta are on PATH, for local and SSH agents. Its tab closes when it stops.

@@ -1565,6 +1565,57 @@ module.exports = async function setup(ctx) {
       ctx.ipc.send('dir-list', { path: dir, entries })
     } catch (e) { ctx.ipc.send('dir-list', { path: dir, entries: [], error: String(e.message || e) }) }
   })
+  // ── Rename / delete from the file tree (Enter / Delete on a selected row). A rename never overwrites: an existing target is an error.
+  // Delete on this Mac goes to the Trash (macOS `trash`, so Finder's Put Back works); on an SSH host it is rm -rf, after the user confirmed.
+  const badName = (n) => !n || n === '.' || n === '..' || n.includes('/') || n.includes('\0')
+  ctx.ipc.on('rename-path', async ({ path: p, name }) => {
+    const reply = (d) => ctx.ipc.send('path-renamed', { path: p, ...d })
+    name = String(name || '').trim()
+    if (!p || typeof p !== 'string' || badName(name)) return reply({ error: 'Invalid name' })
+    const to = p.slice(0, p.lastIndexOf('/') + 1) + name
+    if (to === p) return reply({ to, ok: true })
+    const r = remoteOf(p)
+    if (r) {
+      const t = r.path.slice(0, r.path.lastIndexOf('/') + 1) + name
+      const res = await sshExec(r.dest, 'f=' + q(r.path) + '; t=' + q(t) + '; [ -e "$f" ] || [ -L "$f" ] || { echo NOFILE; exit 0; }; if [ -e "$t" ] || [ -L "$t" ]; then echo EXISTS; else mv -- "$f" "$t" && echo OK; fi', { timeout: 20000 })
+      const o = res.out.toString().trim()
+      if (res.code !== 0 || o !== 'OK') return reply({ error: o === 'NOFILE' ? 'Not found' : o === 'EXISTS' ? '"' + name + '" already exists' : res.code === 255 ? sshFail(res, r.dest) : String(res.err || o || 'Rename failed').trim() })
+      return reply({ to, ok: true })
+    }
+    try {
+      if (!path.isAbsolute(p)) throw new Error('Invalid path')
+      // a case-only rename (readme → README) is the same file on a case-insensitive disk: allowed
+      if (fs.existsSync(to) && to.toLowerCase() !== p.toLowerCase()) return reply({ error: '"' + name + '" already exists' })
+      fs.renameSync(p, to)
+      reply({ to, ok: true })
+    } catch (e) { reply({ error: e.code === 'ENOENT' ? 'Not found' : String(e.message || e) }) }
+  })
+  ctx.ipc.on('delete-path', async ({ path: p }) => {
+    const reply = (d) => ctx.ipc.send('path-deleted', { path: p, ...d })
+    if (!p || typeof p !== 'string') return reply({ error: 'Invalid path' })
+    const r = remoteOf(p)
+    if (r) {
+      if (!r.path.startsWith('/') || r.path.split('/').filter(Boolean).length < 2) return reply({ error: 'Refusing to delete ' + r.path })
+      const res = await sshExec(r.dest, 'f=' + q(r.path) + '; [ -e "$f" ] || [ -L "$f" ] || { echo NOFILE; exit 0; }; rm -rf -- "$f" && echo OK', { timeout: 60000 })
+      const o = res.out.toString().trim()
+      if (res.code !== 0 || o !== 'OK') return reply({ error: o === 'NOFILE' ? 'Not found' : res.code === 255 ? sshFail(res, r.dest) : String(res.err || o || 'Delete failed').trim() })
+      return reply({ ok: true })
+    }
+    if (!path.isAbsolute(p) || p.split('/').filter(Boolean).length < 2) return reply({ error: 'Refusing to delete ' + p })
+    try { fs.lstatSync(p) } catch (e) { return reply({ error: 'Not found' }) }
+    ctx.childProcess.execFile('/usr/bin/trash', [p], { timeout: 60000 }, (e, out, err) => {
+      if (!e) return reply({ ok: true, trash: true })
+      // no `trash` command (older macOS): move it into ~/.Trash ourselves, under a free name
+      try {
+        const bin = path.join(ctx.homePath, '.Trash')
+        const base = path.basename(p)
+        let dest = path.join(bin, base), n = 1
+        while (fs.existsSync(dest)) dest = path.join(bin, base + ' ' + ++n)
+        fs.renameSync(p, dest)
+        reply({ ok: true, trash: true })
+      } catch (e2) { reply({ error: String((err || '').trim() || e2.message || e2) }) }
+    })
+  })
   const remoteNotice = (p) => ctx.ipc.send('notice', 'This is on ' + remoteOf(p).dest + ', not on this Mac. Use the Files tab to work with it.')
   ctx.ipc.on('open-path', ({ path: p }) => { if (!p) return; if (remoteOf(p)) return remoteNotice(p); ctx.shell.openPath(p) })
   ctx.ipc.on('read-file', async ({ path: p }) => {

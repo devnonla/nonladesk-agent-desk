@@ -93,7 +93,7 @@ Want to read the code first? `nonladesk show devnonla/nonladesk-agent-desk` down
 | ✅ **Task list** | Claude Code's to-dos show as a card in the chat, ticking off as it works. |
 | ⏳ **Background work** | Background commands and agents never hold the chat: they sit above the input with their live output and a Stop button. |
 | 🖥️ **Terminal** | Interactive `claude` in an embedded terminal (local agents), and a dock of shell tabs below the chat (`` Ctrl+` ``) for local and SSH agents. |
-| 📝 **Files** | Browse, open in Monaco, edit and save (`⌘S`), with a diff against `HEAD` for changed files. A Search tab finds text in every file (match case, whole word, regex) and opens a result at its line. |
+| 📝 **Files** | Browse, open in Monaco, edit and save (`⌘S`), with a diff against `HEAD` for changed files. Select a row and press Enter to rename it, or Delete to move it to the Trash (after a confirm). A Search tab finds text in every file (match case, whole word, regex) and opens a result at its line. |
 | 🌿 **Git changes** | Modified, added and untracked files of every repo in the folder. |
 | 📊 **Info** | Session stats: tokens, models and tool calls. |
 | ▶️ **Dev servers** | Reads `.claude/launch.json` in the agent's folder: run and stop each server from the ▶ button in the header, its output in a dock tab, its `localhost` link one click away. Servers already running on their port are recognized. |
