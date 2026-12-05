@@ -65,7 +65,8 @@ function PlanUsage({ ctx, usage }) {
   }, [open])
   // a window whose reset time has passed is shown as 0% until the next turn says otherwise
   const now = Date.now() / 1000
-  const wins = usage && usage.windows ? Object.keys(usage.windows).map((k) => { const w = usage.windows[k]; const old = w.resetsAt && w.resetsAt < now; return { k, u: old ? 0 : w.utilization, reset: old ? null : w.resetsAt } }) : []
+  // only the plain limits: variants such as seven_day_overage_included (the weekly limit counted with extra usage) are hidden, they read as noise
+  const wins = usage && usage.windows ? Object.keys(usage.windows).filter((k) => !/overage/i.test(k)).map((k) => { const w = usage.windows[k]; const old = w.resetsAt && w.resetsAt < now; return { k, u: old ? 0 : w.utilization, reset: old ? null : w.resetsAt } }) : []
   wins.sort((a, b) => (a.k === 'five_hour' ? -1 : b.k === 'five_hour' ? 1 : a.k === 'seven_day' ? -1 : b.k === 'seven_day' ? 1 : a.k.localeCompare(b.k)))
   // the window closest to its limit drives the ring and the tooltip, like Claude Desktop
   const top = wins.reduce((m, w) => (!m || w.u > m.u ? w : m), null)
@@ -578,7 +579,7 @@ function attachImeFix(term, host) {
   host.addEventListener('focusout', onBlur, true)
   return () => { cur.dispose(); wp.dispose(); host.removeEventListener('beforeinput', onBefore, true); host.removeEventListener('input', onInput, true); host.removeEventListener('keydown', onKey, true); host.removeEventListener('focusout', onBlur, true); ov.remove() }
 }
-function ShellTerm({ ctx, id, cwd, visible, open = true, focusTick, onExit }) {
+function ShellTerm({ ctx, id, cwd, run, server, url, visible, open = true, focusTick, onExit }) {
   const box = useRefR(null)
   const api = useRefR({})
   const exitRef = useRefR(onExit)
@@ -606,7 +607,7 @@ function ShellTerm({ ctx, id, cwd, visible, open = true, focusTick, onExit }) {
     let pend = '', seq = 0, ft = null
     const flush = () => { ft = null; if (pend) { const data = pend; pend = ''; ctx.ipc.send('sh-input', { id, data, seq: ++seq }) } }
     const sub = term.onData((data) => { pend += data; if (!ft) ft = setTimeout(flush, 5) })
-    ctx.ipc.send('sh-open', { id, cwd, cols: term.cols, rows: term.rows })
+    ctx.ipc.send('sh-open', { id, cwd, cols: term.cols, rows: term.rows, run: run || undefined, server, url })
     let t = null
     const ro = new ResizeObserver(() => { clearTimeout(t); t = setTimeout(sync, 80) })
     ro.observe(box.current)
@@ -637,6 +638,33 @@ const DOCK_CSS = `
 .nd-kbd{display:inline-flex;align-items:center;justify-content:center;min-width:20px;height:20px;padding:0 6px;box-sizing:border-box;border-radius:5px;border:1px solid #333;border-bottom-width:2px;background:#222;color:#a9a9b8;font:500 11px/1 system-ui,-apple-system,sans-serif}
 .nd-kbd.mono{font:600 13px/1 ui-monospace,Menlo,monospace;padding-top:3px}
 `
+// ▶ in the agent header: the Dev servers of .claude/launch.json in a popover below it (a green dot while one of them runs)
+function DevPopover({ open, setOpen, running, children }) {
+  const box = useRefR(null)
+  useEffectR(() => {
+    if (!open) return
+    const off = (e) => { if (box.current && !box.current.contains(e.target) && !(e.target.closest && e.target.closest('.dn-tooltip, [role="tooltip"]'))) setOpen(false) }
+    const esc = (e) => { if (e.key === 'Escape') setOpen(false) }
+    document.addEventListener('mousedown', off); document.addEventListener('keydown', esc)
+    return () => { document.removeEventListener('mousedown', off); document.removeEventListener('keydown', esc) }
+  }, [open])
+  return (
+    <span ref={box} style={{ position: 'relative', display: 'inline-flex', flexShrink: 0 }}>
+      <Tooltip title={open ? null : running ? 'Dev servers · running' : 'Dev servers'}>
+        <Button type={open ? 'default' : 'icon'} aria-label="Dev servers" aria-expanded={open} onClick={() => setOpen(!open)}
+          icon={<span style={{ position: 'relative', display: 'inline-flex' }}>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" aria-hidden="true"><path d="M7 4.8v14.4a1 1 0 0 0 1.53.85l11.2-7.2a1 1 0 0 0 0-1.7L8.53 3.95A1 1 0 0 0 7 4.8z" /></svg>
+            {running ? <span style={{ position: 'absolute', right: -3, top: -3, width: 7, height: 7, borderRadius: 99, background: '#16a34a', boxShadow: '0 0 0 2px var(--background)' }} /> : null}
+          </span>} />
+      </Tooltip>
+      {open ? (
+        <div role="dialog" aria-label="Dev servers" style={{ position: 'absolute', right: 0, top: 'calc(100% + 8px)', zIndex: 60, width: 400, maxHeight: '70vh', overflowY: 'auto', padding: '12px 14px 14px', background: 'var(--popover, var(--background))', color: 'var(--foreground)', border: '1px solid var(--border)', borderRadius: 14, boxShadow: '0 12px 32px rgba(0,0,0,.14)' }}>
+          {children}
+        </div>
+      ) : null}
+    </span>
+  )
+}
 const DockIcon = ({ d, size = 14, sw = 2 }) => <svg viewBox="0 0 24 24" width={size} height={size} fill="none" stroke="currentColor" strokeWidth={sw} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{d}</svg>
 const dockSeen = new Set() // cwds whose dock was already shown once: switching back to that agent shows it without sliding again
 function ShellDock({ ctx, cwd, dock, setDock, height, setHeight }) {
@@ -669,7 +697,9 @@ function ShellDock({ ctx, cwd, dock, setDock, height, setHeight }) {
         {tabs.map((t) => (
           <div key={t.id} className={'nd-tab' + (t.id === active ? ' on' : '')} onClick={() => setDock((d) => ({ ...d, active: t.id, tick: (d.tick || 0) + 1 }))}
             onMouseDown={(e) => { if (e.button === 1) { e.preventDefault(); close(t.id) } }}>
-            <span className="ic"><DockIcon d={<><path d="m5 8 4 4-4 4" /><path d="M12 17h7" /></>} /></span>
+            {t.run
+              ? <span className="ic" title={t.exited ? 'Stopped' : 'Running'}><span style={{ width: 7, height: 7, borderRadius: 99, margin: '0 3.5px', background: t.exited ? '#6b6f8a' : '#3fb950' }} /></span>
+              : <span className="ic"><DockIcon d={<><path d="m5 8 4 4-4 4" /><path d="M12 17h7" /></>} /></span>}
             <span>{t.title}</span>
             <span className="x" title="Kill terminal" onClick={(e) => { e.stopPropagation(); close(t.id) }}><DockIcon size={12} sw={2.4} d={<path d="M6 6l12 12M18 6 6 18" />} /></span>
           </div>
@@ -680,7 +710,7 @@ function ShellDock({ ctx, cwd, dock, setDock, height, setHeight }) {
         <button type="button" className="nd-btn" onClick={() => setDock((d) => ({ ...d, open: false }))} title="Hide panel"><DockIcon size={15} d={<path d="m6 9 6 6 6-6" />} /></button>
       </div>
       <div style={{ position: 'relative', flex: 1, minHeight: 0, overflow: 'hidden', paddingTop: 4 }}>
-        {tabs.map((t) => <ShellTerm key={t.id} ctx={ctx} id={t.id} cwd={cwd} visible={t.id === active} open={open} focusTick={tick} onExit={() => close(t.id)} />)}
+        {tabs.map((t) => <ShellTerm key={t.id} ctx={ctx} id={t.id} cwd={cwd} run={t.run} server={t.server} url={t.url} visible={t.id === active} open={open} focusTick={tick} onExit={() => { if (!t.run) close(t.id) }} />)}
       </div>
       </div>
     </div>
@@ -2202,6 +2232,7 @@ function Inner({ ctx }) {
   const [termOpen, setTermOpen] = useState({}) // cwd -> true while a terminal process runs // cwd -> { phase, detail }
   // Bottom shell dock: cwd -> { open, tabs: [{ id, title }], active, seq, tick }
   const [docks, setDocks] = useState({})
+  const [devCfg, setDevCfg] = useState({}) // cwd -> { exists, configs, file, error } from .claude/launch.json
   const [dockH, setDockH] = useState(260)
   useEffect(() => { ctx.storage.get('dockHeight').then((v) => { const n = Number(v); if (n >= 120) setDockH(n) }).catch(() => {}) }, [])
   const setDockHeight = (h) => { setDockH(h); ctx.storage.set('dockHeight', String(Math.round(h))) }
@@ -2378,6 +2409,27 @@ function Inner({ ctx }) {
       ctx.ipc.on('file-content', (d) => { setFileData((m) => (m[d.path] && m[d.path].content === d.content && m[d.path].error === d.error ? m : { ...m, [d.path]: d })); setViewFile((v) => (v && v.path === d.path ? d : v)) }),
       ctx.ipc.on('teams', (t) => setTeams(t || {})),
       ctx.ipc.on('plan-usage', (u) => setPlanUsage(u || null)),
+      ctx.ipc.on('dev-servers', (d) => {
+        setDevCfg((m) => ({ ...m, [d.cwd]: d }))
+        // server tabs the backend still runs (the window was reloaded): bring their tabs back, without opening the dock
+        if (d.own && d.own.length) setDocks((m) => {
+          const dk = m[d.cwd] || { open: false, tabs: [], active: null, seq: 0, tick: 0 }
+          const miss = d.own.filter((o) => !dk.tabs.some((t) => t.id === o.id))
+          if (!miss.length) return m
+          return { ...m, [d.cwd]: { ...dk, tabs: [...dk.tabs, ...miss.map((o) => ({ id: o.id, title: o.name, run: o.script, server: o.name, url: o.url }))], active: dk.active || miss[0].id } }
+        })
+      }),
+      // a dev server ended (stopped or crashed): close its tab, even when its dock is not on screen; the backend drops its kept output
+      ctx.ipc.on('sh-exit', (d) => {
+        if (!d.run) return
+        ctx.ipc.send('sh-close', { id: d.id })
+        setDocks((m) => {
+          const k = Object.keys(m).find((c) => m[c] && m[c].tabs.some((t) => t.id === d.id))
+          if (!k) return m
+          const dk = m[k], left = dk.tabs.filter((t) => t.id !== d.id)
+          return { ...m, [k]: { ...dk, tabs: left, open: left.length ? dk.open : false, active: dk.active === d.id ? (left.length ? left[left.length - 1].id : null) : dk.active } }
+        })
+      }),
       ctx.ipc.on('running-list', (l) => setBusyMap((b) => { const n = { ...b }; (l || []).forEach((cwd) => { n[cwd] = true }); return n })),
       ctx.ipc.on('chat-cleared', (d) => { const c = curRef.current; if (c && c.cwd === d.cwd) { delete pendingRef.current[d.cwd]; setChat([]); message.success('Conversation cleared, the next message starts a new session') } }),
       ctx.ipc.on('folder-state', (d) => {
@@ -2627,6 +2679,18 @@ function Inner({ ctx }) {
   }, [cur && cur.cwd, infoOpen, rightTab])
   const hasGit = !!(cur && git && git.cwd === cur.cwd && git.repos.length > 0)
   useEffect(() => { if (rightTab === 'git' && git && cur && git.cwd === cur.cwd && !git.repos.length) setRightTab('info') }, [git, rightTab])
+  const [devOpen, setDevOpen] = useState(false) // the Dev servers popover under the ▶ button in the header
+  useEffect(() => { if (cur && !cur.missing) ctx.ipc.send('dev-servers', { cwd: cur.cwd }) }, [cur && cur.cwd, devOpen])
+  useEffect(() => { setDevOpen(false) }, [cur && cur.cwd])
+  // while the popover is open, look again now and then: a server started or stopped elsewhere shows up (SSH less often, it costs a round trip)
+  useEffect(() => {
+    if (!cur || cur.missing || !devOpen) return
+    const cwd = cur.cwd, t = setInterval(() => ctx.ipc.send('dev-servers', { cwd }), /^ssh:\/\//.test(cwd) ? 15000 : 5000)
+    return () => clearInterval(t)
+  }, [cur && cur.cwd, devOpen])
+  const devInfo = cur ? devCfg[cur.cwd] : null
+  const hasDev = !!(devInfo && devInfo.exists)
+  const devRunning = !!(cur && devInfo && (devInfo.configs || []).some((c) => { const t = docks[cur.cwd] && docks[cur.cwd].tabs.find((x) => x.server === c.name); return (t && !t.exited) || (c.port && devInfo.listen && (devInfo.listen[c.port] || []).some((x) => x.mine)) }))
 
   // ── Files tab: lazy tree
   const [dirs, setDirs] = useState({})       // abs path -> entries
@@ -3184,6 +3248,70 @@ function Inner({ ctx }) {
       {children}
     </div>
   )
+  // ── Dev Servers tab: each configuration of .claude/launch.json runs in its own tab of the bottom terminal dock ──
+  const devTab = (cwd, name) => { const d = docks[cwd]; return d ? d.tabs.find((t) => t.server === name) : null }
+  const showDevTab = (cwd, id) => setDocks((m) => { const d = m[cwd]; return d ? { ...m, [cwd]: { ...d, open: true, active: id, tick: (d.tick || 0) + 1 } } : m })
+  const runDev = (cwd, c) => {
+    const old = devTab(cwd, c.name)
+    if (old) ctx.ipc.send('sh-close', { id: old.id })
+    const id = 'dev-' + Math.random().toString(36).slice(2, 10)
+    setDocks((m) => {
+      const d = m[cwd] || { open: false, tabs: [], active: null, seq: 0, tick: 0 }
+      const tabs = d.tabs.filter((t) => t.server !== c.name)
+      return { ...m, [cwd]: { ...d, open: true, tabs: [...tabs, { id, title: c.name, run: c.script, server: c.name, url: c.url }], active: id, tick: (d.tick || 0) + 1 } }
+    })
+  }
+  const devListen = (cwd, c) => { const d = devCfg[cwd], t = devTab(cwd, c.name); return !(t && !t.exited) && c.port && d && d.listen && d.listen[c.port] ? d.listen[c.port] : [] }
+  // the same port held by a process of this project = this server, already running; held by one from another folder = another app, never stopped from here
+  const devExt = (cwd, c) => { const l = devListen(cwd, c).filter((x) => x.mine); return l.length ? l : null }
+  const devBusy = (cwd, c) => { const l = devListen(cwd, c).filter((x) => !x.mine); return l.length ? l : null }
+  const killExt = (cwd, ext) => { ctx.ipc.send('dev-kill', { cwd, pids: ext.map((x) => x.pid) }); setTimeout(() => ctx.ipc.send('dev-servers', { cwd }), 1200) }
+  const stopDev = (cwd, c) => { const ext = devExt(cwd, c); if (ext) return killExt(cwd, ext); const t = devTab(cwd, c.name); if (t && !t.exited) ctx.ipc.send('sh-stop', { id: t.id }) }
+
+  const devEl = !cur || !devInfo ? null : (() => {
+    const remote = /^ssh:\/\//.test(cur.cwd)
+    const list = devInfo.configs || []
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <span style={{ fontSize: 14, color: T.mute }}>Dev servers</span>
+          <span style={{ flex: 1 }} />
+          <a href="#" title="Open .claude/launch.json" onClick={(e) => { e.preventDefault(); setDevOpen(false); openFile(devInfo.file) }} style={{ color: T.mute, fontFamily: 'ui-monospace, Menlo, monospace', fontSize: 12 }}>launch.json</a>
+        </div>
+        {devInfo.error ? <div style={{ fontSize: 12.5, color: '#dc2626' }}>{devInfo.error}</div> : null}
+        {!list.length && !devInfo.error ? <Empty description="No configurations in launch.json" /> : null}
+        <style>{'.ad-dev-row{display:flex;align-items:center;gap:10px;padding:10px 10px 10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--background);transition:border-color .12s}.ad-dev-row:hover{border-color:color-mix(in srgb,var(--foreground) 22%,var(--border))}.ad-dev-ib{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:7px;background:transparent;color:var(--muted-foreground);cursor:pointer}.ad-dev-ib:hover{background:color-mix(in srgb,var(--foreground) 9%,transparent);color:var(--foreground)}.ad-dev-ib:disabled{opacity:.4;cursor:default}.ad-dev-ib.go{color:#16a34a}.ad-dev-ib.halt{color:#dc2626}.ad-dev-url{color:var(--muted-foreground);text-decoration:none}.ad-dev-url:hover{color:var(--foreground);text-decoration:underline}'}</style>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        {list.map((c) => {
+          const t = devTab(cur.cwd, c.name), ext = devExt(cur.cwd, c), busy = !ext && devBusy(cur.cwd, c), running = !!(t && !t.exited) || !!ext
+          const host = c.url ? c.url.replace(/^https?:\/\//, '').replace(/\/$/, '') : ''
+          const note = ext ? { color: T.mute, text: 'Started outside Agent Desk · pid ' + ext.map((x) => x.pid).join(', '), tip: ext.map((x) => x.pid + '  ' + x.cmd).join('\n') }
+            : busy ? { color: '#b45309', text: 'Port ' + c.port + ' used by another app' + (busy[0].dir ? ' in ' + busy[0].dir.replace(/^\/(Users|home)\/[^/]+/, '~') : ''), tip: busy.map((x) => x.pid + '  ' + (x.dir || '?') + '\n' + x.cmd).join('\n\n') } : null
+          const ib = (label, cls, onClick, icon, dis) => <Tooltip title={label}><button type="button" className={'ad-dev-ib' + (cls ? ' ' + cls : '')} aria-label={label} disabled={dis} onClick={onClick}>{icon}</button></Tooltip>
+          return (
+            <div key={c.key} className="ad-dev-row">
+              <span title={running ? 'Running' : 'Stopped'} style={{ width: 8, height: 8, borderRadius: 99, flexShrink: 0, background: running ? '#16a34a' : 'transparent', boxShadow: running ? '0 0 0 3px rgba(22,163,74,.15)' : 'inset 0 0 0 1.5px #a3a3a3' }} />
+              <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 1 }}>
+                <span title={(c.cwd ? c.cwd + ' $ ' : '$ ') + (c.command || '(no runtimeExecutable)')} style={{ fontWeight: 600, fontSize: 13.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.name}</span>
+                {host ? (remote
+                  ? <span title="Runs on the SSH host" style={{ fontSize: 12, color: T.mute, fontFamily: 'ui-monospace, Menlo, monospace' }}>{host}</span>
+                  : <a href={c.url} className="ad-dev-url" title={'Open ' + c.url} onClick={(e) => { e.preventDefault(); ctx.ipc.send('open-url', { url: c.url }) }} style={{ fontSize: 12, fontFamily: 'ui-monospace, Menlo, monospace', alignSelf: 'flex-start' }}>{host}</a>) : null}
+                {note ? <span title={note.tip} style={{ fontSize: 11.5, color: note.color, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{note.text}</span> : null}
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 2, flexShrink: 0 }}>
+                {t ? ib('Show output', '', () => { setDevOpen(false); showDevTab(cur.cwd, t.id) }, <DockIcon size={15} d={<><rect x="3" y="4" width="18" height="16" rx="3" /><path d="m7.5 10 2.5 2-2.5 2" /><path d="M12.5 15h4" /></>} />) : null}
+                {running
+                  ? ib('Stop', 'halt', () => stopDev(cur.cwd, c), <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2.5" /></svg>)
+                  : ib(c.script ? 'Run' : 'No runtimeExecutable in launch.json', 'go', () => runDev(cur.cwd, c), <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4.5v15a1 1 0 0 0 1.5.86l12.5-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5z" /></svg>, !c.script)}
+              </div>
+            </div>
+          )
+        })}
+        </div>
+        {remote ? <div style={{ fontSize: 12, color: T.mute }}>These servers run on the SSH host, so their links are not opened from here.</div> : null}
+      </div>
+    )
+  })()
   const infoPanel = !cur ? null : (
     <div style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column' }}>
       <div style={{ flexShrink: 0, padding: '12px 16px 8px', display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -3373,6 +3501,7 @@ function Inner({ ctx }) {
                 <div style={{ ...ellipsis, fontWeight: 600 }}>{dName(cur)}</div>
                 <div style={{ ...ellipsis, fontSize: 12, color: T.mute, fontFamily: 'ui-monospace, Menlo, monospace', direction: 'rtl', textAlign: 'left' }}>{'\u200e' + cur.cwd.replace(/^\/Users\/[^/]+/, '~')}</div>
               </div>
+              {hasDev ? <DevPopover open={devOpen} setOpen={setDevOpen} running={devRunning}>{devEl}</DevPopover> : null}
               {cur.remote ? null : <div style={{ flexShrink: 0, minWidth: 0, maxWidth: '100%' }}><Tabs variant="pill" activeKey={viewMode} onChange={(v) => { if (v === 'chat' && termOpen[cur.cwd]) ctx.ipc.send('term-close', { cwd: cur.cwd }); setViewMode(v) }} items={[{ key: 'chat', label: 'Chat' }, { key: 'terminal', label: 'Terminal' }]} /></div>}
               <Tooltip title={infoOpen ? 'Hide session info' : 'Session info'}>
                 <Button type={infoOpen ? 'default' : 'icon'} aria-label="Session info" icon={<PanelRightIcon size={17} />} onClick={toggleInfo} />

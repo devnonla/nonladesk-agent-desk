@@ -1908,6 +1908,103 @@ module.exports = async function setup(ctx) {
   ctx.ipc.on('term-close', ({ cwd }) => { const t = terms[cwd]; if (t) { t.closing = true; try { t.p.stdin.end() } catch (e) {} ; ctx.setTimeout(() => { try { t.p.kill() } catch (e) {} }, 1500) } })
   ctx.ipc.on('term-list', () => ctx.ipc.send('term-list', Object.keys(terms)))
 
+  // ── Dev servers: .claude/launch.json in the agent's folder (the same file Claude Code's preview uses) ──
+  // { version, configurations: [{ name, runtimeExecutable, runtimeArgs, port, url?, cwd?, env? }] }. Comments and trailing commas are allowed.
+  const looseJson = (t) => {
+    let o = '', i = 0, str = false
+    while (i < t.length) {
+      const c = t[i]
+      if (str) { o += c; if (c === '\\') { o += t[i + 1] || ''; i += 2; continue } if (c === '"') str = false; i++; continue }
+      if (c === '"') { str = true; o += c; i++; continue }
+      if (c === '/' && t[i + 1] === '/') { while (i < t.length && t[i] !== '\n') i++; continue }
+      if (c === '/' && t[i + 1] === '*') { const e = t.indexOf('*/', i + 2); i = e < 0 ? t.length : e + 2; continue }
+      o += c; i++
+    }
+    return JSON.parse(o.replace(/,(\s*[}\]])/g, '$1'))
+  }
+  const devConfigs = (text) => {
+    const j = looseJson(text)
+    const list = Array.isArray(j) ? j : (j && Array.isArray(j.configurations) ? j.configurations : [])
+    return list.filter((c) => c && typeof c === 'object').map((c, i) => {
+      const exe = String(c.runtimeExecutable || '').trim()
+      const args = Array.isArray(c.runtimeArgs) ? c.runtimeArgs.map(String) : []
+      const raw = typeof c.command === 'string' ? c.command.trim() : ''
+      const env = c.env && typeof c.env === 'object' ? Object.keys(c.env).filter((k) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) : []
+      const port = Number(c.port) > 0 ? Number(c.port) : null
+      const url = typeof c.url === 'string' && /^https?:\/\//.test(c.url) ? c.url : port ? 'http://localhost:' + port : ''
+      const exec = exe ? 'exec ' + [exe, ...args].map(qa).join(' ') : raw
+      const script = !exec ? '' : env.map((k) => 'export ' + k + '=' + q(c.env[k]) + '; ').join('') + (c.cwd ? 'cd ' + q(c.cwd) + ' && ' : '') + exec
+      return { key: i + ':' + (c.name || ''), name: String(c.name || 'Server ' + (i + 1)), command: exe ? [exe, ...args].join(' ') : raw, cwd: c.cwd ? String(c.cwd) : '', port, url, script }
+    })
+  }
+  ctx.ipc.on('dev-servers', async ({ cwd }) => {
+    if (!cwd) return
+    const r = remoteOf(cwd)
+    let text = null, error = ''
+    try {
+      if (r) {
+        const res = await sshExec(r.dest, 'cat ' + rq(r.path.replace(/\/$/, '') + '/.claude/launch.json') + ' 2>/dev/null; true', { timeout: 20000 })
+        const o = res.out.toString()
+        if (res.code === 0 && o.trim()) text = o
+      } else {
+        const f = path.join(cwd, '.claude', 'launch.json')
+        if (fs.existsSync(f)) text = fs.readFileSync(f, 'utf8')
+      }
+    } catch (e) { error = e.message }
+    if (text == null) return ctx.ipc.send('dev-servers', { cwd, exists: false, error })
+    let configs = []
+    try { configs = devConfigs(text) } catch (e) { error = 'launch.json is not valid JSON: ' + e.message }
+    // what already runs: our own server tabs (kept by this backend across a window reload), and any process listening on a config's port
+    // (started in an earlier run of the app, in another terminal…), so the tab can show it as running and stop it
+    const own = Object.keys(shells).filter((id) => shells[id].run && !shells[id].done && shells[id].cwd === cwd).map((id) => ({ id, name: shells[id].server, script: shells[id].script, url: shells[id].url }))
+    const ports = [...new Set(configs.map((c) => c.port).filter(Boolean))]
+    const listen = ports.length ? await portOwners(cwd, ports) : {}
+    ctx.ipc.send('dev-servers', { cwd, exists: true, file: cwd.replace(/\/$/, '') + '/.claude/launch.json', configs, error, own, listen })
+  })
+  // port -> [{ pid, cmd }] of the processes listening on it. Local (macOS): lsof, always there. Remote: /proc/net/tcp{,6} + /proc/*/fd
+  // (no lsof/ss needed; only the user's own processes are seen, which is what was started from here), lsof as the fallback without /proc.
+  const portOwners = async (cwd, ports) => {
+    const r = remoteOf(cwd)
+    const out = {}
+    // dir: the process's working folder, so a server of another project on the same port is told apart from this agent's own
+    const root = (r ? r.path : cwd).replace(/\/+$/, '')
+    const add = (port, pid, cmd, dir) => { dir = (dir || '').trim(); (out[port] = out[port] || []).push({ pid: Number(pid), cmd: (cmd || '').trim(), dir, mine: !!dir && (dir === root || dir.startsWith(root + '/')) }) }
+    if (!r) {
+      for (const port of ports) {
+        const pids = await new Promise((res) => ctx.childProcess.execFile('lsof', ['-nP', '-iTCP:' + port, '-sTCP:LISTEN', '-t'], (e, so) => res(String(so || '').split(/\s+/).filter((x) => /^\d+$/.test(x)))))
+        for (const pid of [...new Set(pids)]) {
+          const cmd = await new Promise((res) => ctx.childProcess.execFile('ps', ['-o', 'command=', '-p', pid], (e, so) => res(String(so || ''))))
+          const dir = await new Promise((res) => ctx.childProcess.execFile('lsof', ['-a', '-p', pid, '-d', 'cwd', '-Fn'], (e, so) => { const m = /^n(.*)$/m.exec(String(so || '')); res(m ? m[1] : '') }))
+          add(port, pid, cmd, dir)
+        }
+      }
+      return out
+    }
+    const script = 'for P in ' + ports.join(' ') + '; do ' +
+      'if [ -r /proc/net/tcp ]; then H=$(printf %04X "$P"); ' +
+      'for I in $(cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | awk -v h=":$H" \'$4=="0A" && substr($2, length($2)-4)==h {print $10}\' | sort -u); do ' +
+      'for F in /proc/[0-9]*/fd/*; do L=$(readlink "$F" 2>/dev/null) || continue; [ "$L" = "socket:[$I]" ] || continue; X=${F#/proc/}; X=${X%%/*}; ' +
+      'echo "L $P $X $(readlink /proc/$X/cwd 2>/dev/null)\t$(tr "\\000" " " < /proc/$X/cmdline 2>/dev/null)"; done; done; ' +
+      'elif command -v lsof >/dev/null 2>&1; then for X in $(lsof -nP -iTCP:$P -sTCP:LISTEN -t 2>/dev/null); do echo "L $P $X $(lsof -a -p $X -d cwd -Fn 2>/dev/null | sed -n "s/^n//p")\t$(ps -o command= -p $X)"; done; fi; done; true'
+    try {
+      const res = await sshExec(r.dest, script, { timeout: 20000 })
+      const seen = new Set()
+      for (const line of res.out.toString().split('\n')) {
+        const m = /^L (\d+) (\d+) ?([^\t]*)\t?(.*)$/.exec(line)
+        if (m && !seen.has(m[1] + ':' + m[2])) { seen.add(m[1] + ':' + m[2]); add(Number(m[1]), m[2], m[4], m[3]) }
+      }
+    } catch (e) {}
+    return out
+  }
+  // Stop a server that was not started from a tab here: SIGTERM to the processes that listen on its port
+  ctx.ipc.on('dev-kill', async ({ cwd, pids }) => {
+    const list = (pids || []).map(Number).filter((n) => n > 1)
+    if (!cwd || !list.length) return
+    const r = remoteOf(cwd)
+    if (r) await sshExec(r.dest, 'kill ' + list.join(' ') + ' 2>/dev/null; true', { timeout: 20000 })
+    else for (const pid of list) { try { process.kill(pid, 'SIGTERM') } catch (e) {} }
+  })
+
   // ── Shell terminals (bottom dock, like VS Code): any number of login shells per agent folder, keyed by tab id ──
   const shells = {} // id -> { p, buf: Buffer[], size, cwd }
   // ── Shell prompt: the Oh My Posh look (ohmyposh.dev) for local zsh and for remote bash / zsh (SSH agents). The user's files are never changed:
@@ -1935,26 +2032,28 @@ module.exports = async function setup(ctx) {
     fs.writeFileSync(path.join(zdot, 'prompt.zsh'), ZSH_PROMPT)
     fs.writeFileSync(path.join(zdot, '.zshrc'), zshrcFor(JSON.stringify(path.join(zdot, 'prompt.zsh'))))
   } catch (e) { ctx.log('zsh prompt setup failed', e.message) }
-  ctx.ipc.on('sh-open', ({ id, cwd, cols, rows }) => {
+  ctx.ipc.on('sh-open', ({ id, cwd, cols, rows, run, server, url }) => {
     if (!id || !cwd) return
     const old = shells[id]
     if (old) { // tab re-mounted (agent switched): replay what it printed so far
       ctx.ipc.send('sh-data', { id, reset: true, b64: Buffer.concat(old.buf).toString('base64') })
-      if (cols && rows) old.p.stdin.write(frame('r', Buffer.from([rows >> 8, rows & 255, cols >> 8, cols & 255])))
+      if (cols && rows && !old.done) old.p.stdin.write(frame('r', Buffer.from([rows >> 8, rows & 255, cols >> 8, cols & 255])))
+      if (old.done) ctx.ipc.send('sh-exit', { id, code: old.code, run: true })
       return
     }
     const r = remoteOf(cwd)
-    if (!r && !fs.existsSync(cwd)) return ctx.ipc.send('sh-exit', { id, error: 'The folder of this agent no longer exists' })
-    // SSH agent: a real remote login shell in the agent's folder, over ssh in the PTY (reuses the agent's shared connection when it is up)
+    if (!r && !fs.existsSync(cwd)) return ctx.ipc.send('sh-exit', { id, error: 'The folder of this agent no longer exists', run: !!run })
+    // SSH agent: a real remote login shell in the agent's folder, over ssh in the PTY (reuses the agent's shared connection when it is up).
+    // run: a dev server from .claude/launch.json, run by the user's login + interactive shell (so nvm, volta… from the rc files are on PATH)
     const cmd = r
-      ? ['ssh', ...sshArgs(r.dest, true, false), rShellCmd(r.path)]
-      : [process.env.SHELL || '/bin/zsh', '-l']
-    const isZsh = !r && /zsh$/.test(cmd[0])
+      ? ['ssh', ...sshArgs(r.dest, true, false), run ? 'cd ' + rq(r.path) + ' 2>/dev/null || cd; exec "${SHELL:-/bin/sh}" -lic ' + q(run) : rShellCmd(r.path)]
+      : run ? [process.env.SHELL || '/bin/zsh', '-l', '-i', '-c', run] : [process.env.SHELL || '/bin/zsh', '-l']
+    const isZsh = !r && !run && /zsh$/.test(cmd[0])
     const p = ctx.childProcess.spawn('python3', [ptyFile, r ? ctx.homePath : cwd, ...cmd], {
       env: { CLICOLOR: '1', LSCOLORS: 'exfxcxdxbxegedabagexex', LANG: 'en_US.UTF-8', ...process.env, ...(isZsh ? { ZDOTDIR: zdot } : {}), TERM: 'xterm-256color', COLORTERM: 'truecolor', PTY_COLS: String(cols || 100), PTY_ROWS: String(rows || 12) },
       stdio: ['pipe', 'pipe', 'pipe'],
     })
-    const rec = { p, buf: [], size: 0, cwd }
+    const rec = { p, buf: [], size: 0, cwd, run: !!run, server: server || '', script: run || '', url: url || '' }
     shells[id] = rec
     const onOut = (chunk) => {
       rec.buf.push(chunk); rec.size += chunk.length
@@ -1963,13 +2062,27 @@ module.exports = async function setup(ctx) {
     }
     p.stdout.on('data', onOut)
     p.stderr.on('data', onOut)
-    p.on('close', (code) => { if (shells[id] === rec) delete shells[id]; ctx.ipc.send('sh-exit', { id, code }) })
-    p.on('error', (e) => ctx.ipc.send('sh-exit', { id, error: 'Could not run python3: ' + e.message }))
+    p.on('close', (code) => {
+      if (shells[id] !== rec) return ctx.ipc.send('sh-exit', { id, code, run: !!run })
+      if (!run) { delete shells[id]; return ctx.ipc.send('sh-exit', { id, code }) }
+      // a dev server ended: keep its output so the tab can still be read (and replayed after switching agents) until the tab is closed
+      rec.done = true; rec.code = code
+      onOut(Buffer.from('\r\n\x1b[2m[Server stopped' + (code ? ', exit code ' + code : '') + ']\x1b[0m\r\n'))
+      ctx.ipc.send('sh-exit', { id, code, run: true })
+    })
+    p.on('error', (e) => ctx.ipc.send('sh-exit', { id, error: 'Could not run python3: ' + e.message, run: !!run }))
   })
-  ctx.ipc.on('sh-input', ({ id, data }) => { const t = shells[id]; if (t && data) t.p.stdin.write(frame('d', Buffer.from(data, 'utf8'))) })
+  ctx.ipc.on('sh-input', ({ id, data }) => { const t = shells[id]; if (t && !t.done && data) t.p.stdin.write(frame('d', Buffer.from(data, 'utf8'))) })
   ctx.ipc.on('sh-resize', ({ id, cols, rows }) => {
     const t = shells[id]
-    if (t && cols > 0 && rows > 0) t.p.stdin.write(frame('r', Buffer.from([rows >> 8, rows & 255, cols >> 8, cols & 255])))
+    if (t && !t.done && cols > 0 && rows > 0) t.p.stdin.write(frame('r', Buffer.from([rows >> 8, rows & 255, cols >> 8, cols & 255])))
+  })
+  // Stop a dev server: Ctrl+C first (the TTY sends SIGINT to the whole foreground group: npm, its sh, node), then hang up, then kill
+  ctx.ipc.on('sh-stop', ({ id }) => {
+    const t = shells[id]
+    if (!t || t.done) return
+    try { t.p.stdin.write(frame('d', Buffer.from('\x03'))) } catch (e) {}
+    ctx.setTimeout(() => { if (t.done || shells[id] !== t) return; try { t.p.stdin.end() } catch (e) {} ; ctx.setTimeout(() => { if (!t.done) try { t.p.kill() } catch (e) {} }, 1500) }, 2500)
   })
   ctx.ipc.on('sh-close', ({ id }) => { const t = shells[id]; if (t) { delete shells[id]; try { t.p.stdin.end() } catch (e) {} ; ctx.setTimeout(() => { try { t.p.kill() } catch (e) {} }, 1000) } })
 

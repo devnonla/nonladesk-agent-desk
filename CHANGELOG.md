@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.10.0] - 2026-12-05
+
+- Dev servers: when the agent's folder has `.claude/launch.json`, a ▶ button in the agent's header opens the list of its servers. Each one shows its name and its `localhost` address (click to open the site), with Run and Stop. A server runs in its own tab of the terminal dock (Output icon to show it), through your login shell so nvm or volta are on PATH, for local and SSH agents. Its tab closes when it stops.
+- Dev servers: a server already running on its port (from an earlier run, another terminal…) is shown as running and can be stopped; a port held by an app from another folder is reported and never stopped from here. A green dot on ▶ shows that one of the servers runs.
+- Plan usage: the "Overage included" row is hidden, only the 5-hour and weekly limits are shown.
+
 ## [1.9.0] - 2026-12-04
 
 - Plan usage limits: a ring next to the model picker shows how much of your plan's limits you have used; hover for the closest limit, click for every limit (5-hour, weekly) with its reset time and a link to the full usage page. The numbers come from your latest chat turn, nothing extra is fetched.
