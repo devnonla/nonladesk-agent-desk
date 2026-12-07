@@ -96,7 +96,7 @@ Want to read the code first? `nonladesk show devnonla/nonladesk-agent-desk` down
 | 📝 **Files** | Browse, open in Monaco, edit and save (`⌘S`), with a diff against `HEAD` for changed files. Select a row and press Enter to rename it, or Delete to move it to the Trash (after a confirm). A Search tab finds text in every file (match case, whole word, regex) and opens a result at its line. |
 | 🌿 **Git changes** | Modified, added and untracked files of every repo in the folder. |
 | 📊 **Info** | Session stats: tokens, models and tool calls. |
-| ▶️ **Dev servers** | Reads `.claude/launch.json` in the agent's folder: run and stop each server from the ▶ button in the header, its output in a dock tab, its `localhost` link one click away. Servers already running on their port are recognized. |
+| ▶️ **Dev servers** | Reads `.claude/launch.json` in the agent's folder: run and stop each server from the ▶ button in the header, its output in a dock tab, its `localhost` link one click away. Servers already running on their port are recognized. For an SSH agent, **Auto forward ports** tunnels each listening port to `localhost` on this Mac. |
 | 📈 **Plan usage** | A ring next to the model picker shows your plan's 5-hour and weekly limits, from the latest chat turn. |
 | 🔍 **Anatomy** | Skills, MCP servers, memory, subagents, tools and the system prompt, plus a flow map. Tools can be turned off per agent. |
 | 👥 **Teams** | Group agents and give a team a shared brief, like a `CLAUDE.md` for all of them. |

@@ -2047,6 +2047,120 @@ module.exports = async function setup(ctx) {
     } catch (e) {}
     return out
   }
+  // ── Auto forward ports (SSH agents): while it is on for an agent, every launch.json port that something listens on, on the host,
+  // gets a tunnel to the same port on this Mac (127.0.0.1 only), so localhost:<port> here opens the server there.
+  // One `ssh -N -L` per port, on its own connection (not the shared master: a tunnel must not die with it, nor hold a channel slot).
+  // A local port is one per Mac, so tunnels are keyed by port: two agents on the same host share one; on different hosts the first wins.
+  // The setting lives here (storage), so the tunnels come back after a reload without the window being open.
+  let autoFwd = {}  // cwd -> true
+  const tunnels = {} // port -> { dest, p, state: 'starting'|'on'|'error', error, retryAt, users: Set(cwd) }
+  const want = {}    // cwd -> Set(port): ports of that agent that listen on its host (last look)
+  const misses = {}  // cwd -> { port -> looks in a row that did not see it listening }
+  let fwdClosed = false
+  ctx.storage.get('autoForward').then((v) => { try { autoFwd = JSON.parse(v || '{}') || {} } catch (e) { autoFwd = {} } ; fwdTick() }).catch(() => {})
+  const fwdState = (cwd) => {
+    const o = {}
+    const r = remoteOf(cwd)
+    for (const port of want[cwd] || []) {
+      const t = tunnels[port]
+      if (!t) continue
+      if (r && t.dest !== r.dest) o[port] = { state: 'error', error: 'localhost:' + port + ' is already forwarded from ' + t.dest }
+      else o[port] = { state: t.state, error: t.error || '' }
+    }
+    return { cwd, on: !!autoFwd[cwd], ports: o }
+  }
+  const fwdSend = (cwd) => { if (!fwdClosed) ctx.ipc.send('port-forwards', fwdState(cwd)) }
+  const fwdSendPort = (port) => { const t = tunnels[port]; if (t) for (const c of Object.keys(want)) if (want[c].has(Number(port))) fwdSend(c) }
+  const tunnelKill = (port) => {
+    const t = tunnels[port]
+    if (!t) return
+    delete tunnels[port]
+    if (t.p) { t.stopped = true; killHard(t.p) }
+  }
+  const tunnelStart = (dest, port, users) => {
+    const m = /^(.*):(\d+)$/.exec(dest)
+    const args = ['-N', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4',
+      '-o', 'ExitOnForwardFailure=yes', '-o', 'ControlMaster=no', '-o', 'ControlPath=none', '-L', '127.0.0.1:' + port + ':localhost:' + port]
+    if (m) args.push('-p', m[2])
+    args.push('--', m ? m[1] : dest)
+    const t = tunnels[port] = { dest, state: 'starting', error: '', users: users || new Set() }
+    let err = ''
+    try { t.p = ctx.childProcess.spawn('ssh', args, { cwd: ctx.homePath, env: claudeEnv(), stdio: ['ignore', 'ignore', 'pipe'] }) } catch (e) { t.state = 'error'; t.error = e.message; t.retryAt = Date.now() + 30000; return }
+    t.p.stderr.on('data', (b) => { err = (err + b.toString()).slice(-2000) })
+    t.p.on('error', (e) => { err = err || e.message })
+    ctx.setTimeout(() => { if (tunnels[port] === t && t.state === 'starting') { t.state = 'on'; fwdSendPort(port) } }, 2500)
+    t.p.on('exit', (code) => {
+      if (t.stopped || tunnels[port] !== t) return
+      const lines = err.split('\n').map((x) => x.trim()).filter(Boolean)
+      t.p = null; t.state = 'error'; t.retryAt = Date.now() + 30000
+      t.error = lines.some((x) => /in use|cannot listen|bind/i.test(x)) ? 'localhost:' + port + ' is already used on this Mac' : (lines.pop() || 'Tunnel closed (exit ' + code + ')')
+      fwdSendPort(port)
+    })
+  }
+  // every few seconds: which configured ports listen on each host → start / share / stop tunnels to match
+  let fwdBusy = false
+  const fwdTick = async () => {
+    if (fwdBusy || fwdClosed) return
+    fwdBusy = true
+    try {
+      // agents removed from the list lose the setting
+      const people = await getPeople().catch(() => null)
+      if (people) {
+        let drop = false
+        for (const cwd of Object.keys(autoFwd)) if (!people[cwd] || !remoteOf(cwd)) { delete autoFwd[cwd]; drop = true }
+        if (drop) ctx.storage.set('autoForward', JSON.stringify(autoFwd)).catch(() => {})
+      }
+      const touched = new Set()
+      for (const cwd of Object.keys(want)) if (!autoFwd[cwd]) { delete want[cwd]; delete misses[cwd]; touched.add(cwd) }
+      for (const cwd of Object.keys(autoFwd)) {
+        const r = remoteOf(cwd)
+        let configs
+        try {
+          const res = await sshExec(r.dest, 'cat ' + rq(r.path.replace(/\/$/, '') + '/.claude/launch.json') + ' 2>/dev/null; true', { timeout: 20000 })
+          if (res.code !== 0) continue // host not reachable: keep what runs, the tunnels report their own failures
+          const o = res.out.toString()
+          configs = o.trim() ? devConfigs(o) : []
+        } catch (e) { configs = [] } // launch.json gone or broken: nothing to forward
+        if (!autoFwd[cwd]) continue // turned off while we looked
+        const ports = [...new Set(configs.map((c) => c.port).filter(Boolean))]
+        const owners = ports.length ? await portOwners(cwd, ports) : {}
+        const prev = want[cwd] || new Set()
+        const ms = misses[cwd] = misses[cwd] || {}
+        const next = new Set()
+        for (const port of ports) {
+          if (owners[port] && owners[port].length) { next.add(port); ms[port] = 0 }
+          // not seen listening: drop it only on the second miss in a row, so one failed look keeps the tunnel
+          else if (prev.has(port) && (ms[port] = (ms[port] || 0) + 1) < 2) next.add(port)
+          else delete ms[port]
+        }
+        want[cwd] = next
+        touched.add(cwd)
+      }
+      // tunnels follow the wanted ports: one per port, for the host of the first agent that wants it
+      const now = Date.now()
+      const byPort = {}
+      for (const cwd of Object.keys(want)) for (const port of want[cwd]) (byPort[port] = byPort[port] || []).push(cwd)
+      for (const port of Object.keys(tunnels)) {
+        const t = tunnels[port], users = (byPort[port] || []).filter((c) => remoteOf(c).dest === t.dest)
+        if (!users.length) { tunnelKill(port); continue }
+        t.users = new Set(users)
+        if (t.state === 'error' && now >= t.retryAt) tunnelStart(t.dest, Number(port), t.users)
+      }
+      for (const port of Object.keys(byPort)) if (!tunnels[port]) { const c = byPort[port][0]; tunnelStart(remoteOf(c).dest, Number(port), new Set(byPort[port].filter((x) => remoteOf(x).dest === remoteOf(c).dest))) }
+      for (const cwd of touched) fwdSend(cwd)
+      for (const cwd of Object.keys(want)) if (!touched.has(cwd)) fwdSend(cwd)
+    } finally { fwdBusy = false }
+  }
+  const fwdTimer = setInterval(fwdTick, 5000)
+  const fwdCleanup = () => { fwdClosed = true; clearInterval(fwdTimer); for (const port of Object.keys(tunnels)) { const t = tunnels[port]; if (t.p) { t.stopped = true; try { t.p.kill('SIGKILL') } catch (e) {} } } }
+  ctx.ipc.on('port-forward-auto', ({ cwd, on }) => {
+    if (!remoteOf(cwd)) return
+    if (on) autoFwd[cwd] = true; else delete autoFwd[cwd]
+    ctx.storage.set('autoForward', JSON.stringify(autoFwd)).catch(() => {})
+    fwdSend(cwd)
+    fwdTick()
+  })
+  ctx.ipc.on('port-forwards', ({ cwd }) => { if (cwd) fwdSend(cwd) })
   // Stop a server that was not started from a tab here: SIGTERM to the processes that listen on its port
   ctx.ipc.on('dev-kill', async ({ cwd, pids }) => {
     const list = (pids || []).map(Number).filter((n) => n > 1)
@@ -2231,5 +2345,5 @@ module.exports = async function setup(ctx) {
   }
   adoptOrphans().catch((e) => ctx.log('adopt failed', e.message))
   ctx.log('Agent Desk backend ready:', dir)
-  return () => { if (setupProc) { try { setupProc.kill() } catch (e) {} } ; for (const k of Object.keys(terms)) { try { terms[k].p.kill() } catch (e) {} } ; for (const k of Object.keys(shells)) { try { shells[k].p.kill() } catch (e) {} } ; for (const p of kids) { try { p.kill('SIGKILL') } catch (e) {} } ; ctx.log('cleanup') }
+  return () => { if (setupProc) { try { setupProc.kill() } catch (e) {} } ; for (const k of Object.keys(terms)) { try { terms[k].p.kill() } catch (e) {} } ; for (const k of Object.keys(shells)) { try { shells[k].p.kill() } catch (e) {} } ; for (const p of kids) { try { p.kill('SIGKILL') } catch (e) {} } ; fwdCleanup(); ctx.log('cleanup') }
 }

@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.12.0] - 2026-12-07
+
+- Dev servers (SSH agents only): an **Auto forward ports** switch under the server list. While it is on, every `launch.json` port that something listens on, on the SSH host, is tunnelled to the same port on this Mac (127.0.0.1 only), and the server's `localhost` link opens it here. Tunnels start and stop on their own as servers start and stop, come back after a reload, and the setting is kept per agent.
+- Dev servers: a port that cannot be forwarded says why (already used on this Mac, already forwarded from another host, the tunnel closed) and is tried again every 30 seconds. Two agents on the same host share one tunnel per port.
+
 ## [1.11.0] - 2026-12-05
 
 - File tree: click a file or folder to select it, then press **Enter** to rename it in place, like Finder (the name is selected without its extension; Enter or clicking away saves, Esc cancels). An existing name is never overwritten, and a file with unsaved changes must be saved first.

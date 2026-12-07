@@ -2232,6 +2232,7 @@ function Inner({ ctx }) {
   const [termOpen, setTermOpen] = useState({}) // cwd -> true while a terminal process runs // cwd -> { phase, detail }
   // Bottom shell dock: cwd -> { open, tabs: [{ id, title }], active, seq, tick }
   const [docks, setDocks] = useState({})
+  const [fwd, setFwd] = useState({}) // cwd -> { on, ports: { port -> { state, error } } }: Auto forward ports of an SSH agent
   const [devCfg, setDevCfg] = useState({}) // cwd -> { exists, configs, file, error } from .claude/launch.json
   const [dockH, setDockH] = useState(260)
   useEffect(() => { ctx.storage.get('dockHeight').then((v) => { const n = Number(v); if (n >= 120) setDockH(n) }).catch(() => {}) }, [])
@@ -2409,6 +2410,7 @@ function Inner({ ctx }) {
       ctx.ipc.on('file-content', (d) => { setFileData((m) => (m[d.path] && m[d.path].content === d.content && m[d.path].error === d.error ? m : { ...m, [d.path]: d })); setViewFile((v) => (v && v.path === d.path ? d : v)) }),
       ctx.ipc.on('teams', (t) => setTeams(t || {})),
       ctx.ipc.on('plan-usage', (u) => setPlanUsage(u || null)),
+      ctx.ipc.on('port-forwards', (d) => setFwd((m) => ({ ...m, [d.cwd]: d }))),
       ctx.ipc.on('dev-servers', (d) => {
         setDevCfg((m) => ({ ...m, [d.cwd]: d }))
         // server tabs the backend still runs (the window was reloaded): bring their tabs back, without opening the dock
@@ -2681,6 +2683,7 @@ function Inner({ ctx }) {
   useEffect(() => { if (rightTab === 'git' && git && cur && git.cwd === cur.cwd && !git.repos.length) setRightTab('info') }, [git, rightTab])
   const [devOpen, setDevOpen] = useState(false) // the Dev servers popover under the ▶ button in the header
   useEffect(() => { if (cur && !cur.missing) ctx.ipc.send('dev-servers', { cwd: cur.cwd }) }, [cur && cur.cwd, devOpen])
+  useEffect(() => { if (cur && /^ssh:\/\//.test(cur.cwd)) ctx.ipc.send('port-forwards', { cwd: cur.cwd }) }, [cur && cur.cwd, devOpen])
   useEffect(() => { setDevOpen(false) }, [cur && cur.cwd])
   // while the popover is open, look again now and then: a server started or stopped elsewhere shows up (SSH less often, it costs a round trip)
   useEffect(() => {
@@ -3356,6 +3359,8 @@ function Inner({ ctx }) {
   const devEl = !cur || !devInfo ? null : (() => {
     const remote = /^ssh:\/\//.test(cur.cwd)
     const list = devInfo.configs || []
+    const fw = remote ? fwd[cur.cwd] : null
+    const fwOn = !!(fw && fw.on)
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -3370,7 +3375,13 @@ function Inner({ ctx }) {
         {list.map((c) => {
           const t = devTab(cur.cwd, c.name), ext = devExt(cur.cwd, c), busy = !ext && devBusy(cur.cwd, c), running = !!(t && !t.exited) || !!ext
           const host = c.url ? c.url.replace(/^https?:\/\//, '').replace(/\/$/, '') : ''
-          const note = ext ? { color: T.mute, text: 'Started outside Agent Desk · pid ' + ext.map((x) => x.pid).join(', '), tip: ext.map((x) => x.pid + '  ' + x.cmd).join('\n') }
+          const tun = fwOn && c.port ? fw.ports[c.port] : null // the tunnel to this Mac, when Auto forward ports is on
+          const linked = !remote || !!(tun && tun.state === 'on')
+          // a forwarded server opens on this Mac's localhost, whatever host its url names on the SSH host
+          const href = remote && c.url ? c.url.replace(/^(https?:\/\/)[^/]+/, '$1localhost:' + c.port) : c.url
+          const note = tun && tun.state === 'error' ? { color: '#b45309', text: 'Not forwarded: ' + tun.error, tip: tun.error }
+            : tun && tun.state === 'on' && !busy ? { color: '#16a34a', text: 'Forwarded to this Mac', tip: 'localhost:' + c.port + ' on this Mac opens the server on the SSH host' }
+            : ext ? { color: T.mute, text: 'Started outside Agent Desk · pid ' + ext.map((x) => x.pid).join(', '), tip: ext.map((x) => x.pid + '  ' + x.cmd).join('\n') }
             : busy ? { color: '#b45309', text: 'Port ' + c.port + ' used by another app' + (busy[0].dir ? ' in ' + busy[0].dir.replace(/^\/(Users|home)\/[^/]+/, '~') : ''), tip: busy.map((x) => x.pid + '  ' + (x.dir || '?') + '\n' + x.cmd).join('\n\n') } : null
           const ib = (label, cls, onClick, icon, dis) => <Tooltip title={label}><button type="button" className={'ad-dev-ib' + (cls ? ' ' + cls : '')} aria-label={label} disabled={dis} onClick={onClick}>{icon}</button></Tooltip>
           return (
@@ -3378,9 +3389,9 @@ function Inner({ ctx }) {
               <span title={running ? 'Running' : 'Stopped'} style={{ width: 8, height: 8, borderRadius: 99, flexShrink: 0, background: running ? '#16a34a' : 'transparent', boxShadow: running ? '0 0 0 3px rgba(22,163,74,.15)' : 'inset 0 0 0 1.5px #a3a3a3' }} />
               <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 1 }}>
                 <span title={(c.cwd ? c.cwd + ' $ ' : '$ ') + (c.command || '(no runtimeExecutable)')} style={{ fontWeight: 600, fontSize: 13.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.name}</span>
-                {host ? (remote
+                {host ? (!linked
                   ? <span title="Runs on the SSH host" style={{ fontSize: 12, color: T.mute, fontFamily: 'ui-monospace, Menlo, monospace' }}>{host}</span>
-                  : <a href={c.url} className="ad-dev-url" title={'Open ' + c.url} onClick={(e) => { e.preventDefault(); ctx.ipc.send('open-url', { url: c.url }) }} style={{ fontSize: 12, fontFamily: 'ui-monospace, Menlo, monospace', alignSelf: 'flex-start' }}>{host}</a>) : null}
+                  : <a href={href} className="ad-dev-url" title={'Open ' + href} onClick={(e) => { e.preventDefault(); ctx.ipc.send('open-url', { url: href }) }} style={{ fontSize: 12, fontFamily: 'ui-monospace, Menlo, monospace', alignSelf: 'flex-start' }}>{host}</a>) : null}
                 {note ? <span title={note.tip} style={{ fontSize: 11.5, color: note.color, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{note.text}</span> : null}
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 2, flexShrink: 0 }}>
@@ -3393,7 +3404,15 @@ function Inner({ ctx }) {
           )
         })}
         </div>
-        {remote ? <div style={{ fontSize: 12, color: T.mute }}>These servers run on the SSH host, so their links are not opened from here.</div> : null}
+        {remote ? (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, paddingTop: 2 }}>
+            <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+              <span style={{ fontSize: 13, fontWeight: 500 }}>Auto forward ports</span>
+              <span style={{ fontSize: 12, color: T.mute }}>{fwOn ? 'A port that listens on the SSH host opens as localhost on this Mac.' : 'These servers run on the SSH host. Turn this on to open them as localhost here.'}</span>
+            </div>
+            <Switch on={fwOn} title={fwOn ? 'Stop forwarding ports' : 'Forward listening ports to this Mac'} onChange={(v) => { setFwd((m) => ({ ...m, [cur.cwd]: { ...(m[cur.cwd] || { ports: {} }), on: v } })); ctx.ipc.send('port-forward-auto', { cwd: cur.cwd, on: v }) }} />
+          </div>
+        ) : null}
       </div>
     )
   })()
