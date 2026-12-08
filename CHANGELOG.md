@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.12.1] - 2026-12-08
+
+- Dev servers: **Stop** now stops a server in one click, also over SSH. It stops the server's whole process group at once, so a watcher such as `next dev` or `nest start --watch` can no longer start its worker again right after the stop. A group led by a shell, ssh, tmux, a process manager or Claude is never touched.
+- Dev servers: after Stop, the row shows **Stopping…** (no Run button) until the port is really free, and the list refreshes at once instead of on the next poll.
+- `/clear` clears at once, like Claude Desktop: picking it from the command menu runs it (no Enter needed), the input box is left empty, a reply in progress is stopped, and no notice pops up.
+
 ## [1.12.0] - 2026-12-07
 
 - Dev servers (SSH agents only): an **Auto forward ports** switch under the server list. While it is on, every `launch.json` port that something listens on, on the SSH host, is tunnelled to the same port on this Mac (127.0.0.1 only), and the server's `localhost` link opens it here. Tunnels start and stop on their own as servers start and stop, come back after a reload, and the setting is kept per agent.

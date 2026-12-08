@@ -890,6 +890,13 @@ const Composer = memo(function Composer({ draftKey, commands, busy, disabled, pl
     setTimeout(() => { const el = ta.current; if (el) { el.focus(); el.setSelectionRange(v.length, v.length); setCaret(v.length) } }, 0)
   }, [restore && restore.n])
   const pick = (name) => {
+    // /clear (/new, /reset) runs at once when picked, like Claude Desktop: no Enter needed, and the box is left empty
+    if (/^(clear|new|reset)$/i.test(name) && !disabled) {
+      onSend('/' + name, false)
+      setText(''); drafts[draftKey] = ''; setMenuOff(false); setCaret(0)
+      setTimeout(() => ta.current && ta.current.focus(), 0)
+      return
+    }
     const at = caret - (m[2].length + 1)
     const next = text.slice(0, at) + '/' + name + ' ' + text.slice(caret)
     change(next)
@@ -2233,7 +2240,8 @@ function Inner({ ctx }) {
   // Bottom shell dock: cwd -> { open, tabs: [{ id, title }], active, seq, tick }
   const [docks, setDocks] = useState({})
   const [fwd, setFwd] = useState({}) // cwd -> { on, ports: { port -> { state, error } } }: Auto forward ports of an SSH agent
-  const [devCfg, setDevCfg] = useState({}) // cwd -> { exists, configs, file, error } from .claude/launch.json
+  const [devCfg, setDevCfg] = useState({}) // cwd -> { exists, configs, file, error, at } from .claude/launch.json
+  const [devStopping, setDevStopping] = useState({}) // cwd + '|' + server name -> when Stop was pressed; Run stays hidden until it is really gone
   const [dockH, setDockH] = useState(260)
   useEffect(() => { ctx.storage.get('dockHeight').then((v) => { const n = Number(v); if (n >= 120) setDockH(n) }).catch(() => {}) }, [])
   const setDockHeight = (h) => { setDockH(h); ctx.storage.set('dockHeight', String(Math.round(h))) }
@@ -2412,7 +2420,7 @@ function Inner({ ctx }) {
       ctx.ipc.on('plan-usage', (u) => setPlanUsage(u || null)),
       ctx.ipc.on('port-forwards', (d) => setFwd((m) => ({ ...m, [d.cwd]: d }))),
       ctx.ipc.on('dev-servers', (d) => {
-        setDevCfg((m) => ({ ...m, [d.cwd]: d }))
+        setDevCfg((m) => ({ ...m, [d.cwd]: { ...d, at: Date.now() } }))
         // server tabs the backend still runs (the window was reloaded): bring their tabs back, without opening the dock
         if (d.own && d.own.length) setDocks((m) => {
           const dk = m[d.cwd] || { open: false, tabs: [], active: null, seq: 0, tick: 0 }
@@ -2433,7 +2441,7 @@ function Inner({ ctx }) {
         })
       }),
       ctx.ipc.on('running-list', (l) => setBusyMap((b) => { const n = { ...b }; (l || []).forEach((cwd) => { n[cwd] = true }); return n })),
-      ctx.ipc.on('chat-cleared', (d) => { const c = curRef.current; if (c && c.cwd === d.cwd) { delete pendingRef.current[d.cwd]; setChat([]); message.success('Conversation cleared, the next message starts a new session') } }),
+      ctx.ipc.on('chat-cleared', (d) => { const c = curRef.current; if (c && c.cwd === d.cwd) { delete pendingRef.current[d.cwd]; setChat([]) } }),
       ctx.ipc.on('folder-state', (d) => {
         setPeople((list) => list.map((p) => (p.cwd === d.cwd && (!!p.missing !== d.missing || !!p.offline !== !!d.offline) ? { ...p, missing: d.missing, offline: !!d.offline } : p)))
         const c = curRef.current
@@ -2564,7 +2572,8 @@ function Inner({ ctx }) {
     const t = (text || '').trim()
     const imgs = attachRef.current
     if ((!t && !imgs.length) || !cur) return
-    if (/^\/(clear|new|reset)\s*$/i.test(t)) { if (!busy) ctx.ipc.send('chat-clear', { cwd: cur.cwd }); return }
+    // /clear empties the chat at once (no waiting, no notice), also while Claude is replying: the backend stops that reply
+    if (/^\/(clear|new|reset)\s*$/i.test(t)) { delete pendingRef.current[cur.cwd]; srvRef.current = { id: null, seq: 0, msgs: [] }; setChat([]); setQueues((m) => ({ ...m, [cur.cwd]: [] })); ctx.ipc.send('chat-clear', { cwd: cur.cwd }); return }
     if (!t) return
     // while Claude is busy, a message waits; typing another one adds it to the waiting one (a blank line between), so one message goes out
     if (busy && !now) {
@@ -3354,7 +3363,30 @@ function Inner({ ctx }) {
   const devExt = (cwd, c) => { const l = devListen(cwd, c).filter((x) => x.mine); return l.length ? l : null }
   const devBusy = (cwd, c) => { const l = devListen(cwd, c).filter((x) => !x.mine); return l.length ? l : null }
   const killExt = (cwd, ext) => { ctx.ipc.send('dev-kill', { cwd, pids: ext.map((x) => x.pid) }); setTimeout(() => ctx.ipc.send('dev-servers', { cwd }), 1200) }
-  const stopDev = (cwd, c) => { const ext = devExt(cwd, c); if (ext) return killExt(cwd, ext); const t = devTab(cwd, c.name); if (t && !t.exited) ctx.ipc.send('sh-stop', { id: t.id }) }
+  const stopDev = (cwd, c) => {
+    setDevStopping((m) => ({ ...m, [cwd + '|' + c.name]: Date.now() }))
+    const ext = devExt(cwd, c); if (ext) return killExt(cwd, ext)
+    const t = devTab(cwd, c.name); if (t && !t.exited) ctx.ipc.send('sh-stop', { id: t.id, port: c.port || 0 })
+  }
+  // Stopping: the row shows "Stopping…" (no Run button) until a fresh list says nothing of this project listens on its port any more and
+  // its tab has ended. The list is asked for every 2 s meanwhile; after 20 s the row gives up and shows what the list says.
+  const devIsStopping = (cwd, c) => !!devStopping[cwd + '|' + c.name]
+  useEffect(() => {
+    const keys = Object.keys(devStopping)
+    if (!keys.length) return
+    const now = Date.now(), done = []
+    for (const k of keys) {
+      const cwd = k.slice(0, k.indexOf('|')), name = k.slice(k.indexOf('|') + 1), since = devStopping[k], d = devCfg[cwd]
+      const c = d && (d.configs || []).find((x) => x.name === name)
+      const t = devTab(cwd, name), tabLive = !!(t && !t.exited)
+      const held = !!(c && c.port && d.listen && (d.listen[c.port] || []).some((x) => x.mine))
+      if (now - since > 20000 || !c || (!tabLive && d.at > since + 300 && !held)) done.push(k)
+    }
+    if (done.length) return setDevStopping((m) => { const n = { ...m }; for (const k of done) delete n[k]; return n })
+    const cwds = [...new Set(keys.map((k) => k.slice(0, k.indexOf('|'))))]
+    const iv = setInterval(() => { for (const cwd of cwds) ctx.ipc.send('dev-servers', { cwd }) }, 2000)
+    return () => clearInterval(iv)
+  }, [devStopping, devCfg, docks])
 
   const devEl = !cur || !devInfo ? null : (() => {
     const remote = /^ssh:\/\//.test(cur.cwd)
@@ -3370,10 +3402,10 @@ function Inner({ ctx }) {
         </div>
         {devInfo.error ? <div style={{ fontSize: 12.5, color: '#dc2626' }}>{devInfo.error}</div> : null}
         {!list.length && !devInfo.error ? <Empty description="No configurations in launch.json" /> : null}
-        <style>{'.ad-dev-row{display:flex;align-items:center;gap:10px;padding:10px 10px 10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--background);transition:border-color .12s}.ad-dev-row:hover{border-color:color-mix(in srgb,var(--foreground) 22%,var(--border))}.ad-dev-ib{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:7px;background:transparent;color:var(--muted-foreground);cursor:pointer}.ad-dev-ib:hover{background:color-mix(in srgb,var(--foreground) 9%,transparent);color:var(--foreground)}.ad-dev-ib:disabled{opacity:.4;cursor:default}.ad-dev-ib.go{color:#16a34a}.ad-dev-ib.halt{color:#dc2626}.ad-dev-url{color:var(--muted-foreground);text-decoration:none}.ad-dev-url:hover{color:var(--foreground);text-decoration:underline}'}</style>
+        <style>{'.ad-dev-row{display:flex;align-items:center;gap:10px;padding:10px 10px 10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--background);transition:border-color .12s}.ad-dev-row:hover{border-color:color-mix(in srgb,var(--foreground) 22%,var(--border))}.ad-dev-ib{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:7px;background:transparent;color:var(--muted-foreground);cursor:pointer}.ad-dev-ib:hover{background:color-mix(in srgb,var(--foreground) 9%,transparent);color:var(--foreground)}.ad-dev-ib:disabled{opacity:.4;cursor:default}.ad-dev-ib.go{color:#16a34a}.ad-dev-ib.halt{color:#dc2626}@keyframes ad-dev-spin{to{transform:rotate(360deg)}}.ad-dev-spin{animation:ad-dev-spin .9s linear infinite}@keyframes ad-dev-blink{50%{opacity:.35}}.ad-dev-blink{animation:ad-dev-blink 1.2s ease-in-out infinite}.ad-dev-stopping{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 8px;font-size:12px;color:#d97706;white-space:nowrap}.ad-dev-url{color:var(--muted-foreground);text-decoration:none}.ad-dev-url:hover{color:var(--foreground);text-decoration:underline}'}</style>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
         {list.map((c) => {
-          const t = devTab(cur.cwd, c.name), ext = devExt(cur.cwd, c), busy = !ext && devBusy(cur.cwd, c), running = !!(t && !t.exited) || !!ext
+          const t = devTab(cur.cwd, c.name), ext = devExt(cur.cwd, c), busy = !ext && devBusy(cur.cwd, c), running = !!(t && !t.exited) || !!ext, stopping = devIsStopping(cur.cwd, c)
           const host = c.url ? c.url.replace(/^https?:\/\//, '').replace(/\/$/, '') : ''
           const tun = fwOn && c.port ? fw.ports[c.port] : null // the tunnel to this Mac, when Auto forward ports is on
           const linked = !remote || !!(tun && tun.state === 'on')
@@ -3386,7 +3418,7 @@ function Inner({ ctx }) {
           const ib = (label, cls, onClick, icon, dis) => <Tooltip title={label}><button type="button" className={'ad-dev-ib' + (cls ? ' ' + cls : '')} aria-label={label} disabled={dis} onClick={onClick}>{icon}</button></Tooltip>
           return (
             <div key={c.key} className="ad-dev-row">
-              <span title={running ? 'Running' : 'Stopped'} style={{ width: 8, height: 8, borderRadius: 99, flexShrink: 0, background: running ? '#16a34a' : 'transparent', boxShadow: running ? '0 0 0 3px rgba(22,163,74,.15)' : 'inset 0 0 0 1.5px #a3a3a3' }} />
+              <span title={stopping ? 'Stopping' : running ? 'Running' : 'Stopped'} className={stopping ? 'ad-dev-blink' : ''} style={{ width: 8, height: 8, borderRadius: 99, flexShrink: 0, background: stopping ? '#d97706' : running ? '#16a34a' : 'transparent', boxShadow: stopping ? '0 0 0 3px rgba(217,119,6,.15)' : running ? '0 0 0 3px rgba(22,163,74,.15)' : 'inset 0 0 0 1.5px #a3a3a3' }} />
               <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 1 }}>
                 <span title={(c.cwd ? c.cwd + ' $ ' : '$ ') + (c.command || '(no runtimeExecutable)')} style={{ fontWeight: 600, fontSize: 13.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.name}</span>
                 {host ? (!linked
@@ -3396,7 +3428,9 @@ function Inner({ ctx }) {
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 2, flexShrink: 0 }}>
                 {t ? ib('Show output', '', () => { setDevOpen(false); showDevTab(cur.cwd, t.id) }, <DockIcon size={15} d={<><rect x="3" y="4" width="18" height="16" rx="3" /><path d="m7.5 10 2.5 2-2.5 2" /><path d="M12.5 15h4" /></>} />) : null}
-                {running
+                {stopping
+                  ? <span className="ad-dev-stopping" title="Stopping the server and the processes that started it"><svg className="ad-dev-spin" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.2-8.56" /></svg>Stopping…</span>
+                  : running
                   ? ib('Stop', 'halt', () => stopDev(cur.cwd, c), <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2.5" /></svg>)
                   : ib(c.script ? 'Run' : 'No runtimeExecutable in launch.json', 'go', () => runDev(cur.cwd, c), <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4.5v15a1 1 0 0 0 1.5.86l12.5-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5z" /></svg>, !c.script)}
               </div>

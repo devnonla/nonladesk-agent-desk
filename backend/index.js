@@ -1159,14 +1159,15 @@ module.exports = async function setup(ctx) {
   ctx.ipc.on('chat-send', (d) => chatSend(d, false))
   const flushQueue = (id) => { const q = queued[id]; if (q) { delete queued[id]; chatSend(q, true).then(() => ctx.ipc.send('running-list', busyList())) } }
   // /clear: `claude -p` cannot clear a conversation, so the app starts a fresh session for this agent
-  // (the old session file stays on disk, like Claude Code's own /clear)
+  // (the old session file stays on disk, like Claude Code's own /clear). Like Claude Desktop it always clears at once: a reply in
+  // progress and the session's background tasks are stopped with the old process.
   ctx.ipc.on('chat-clear', async ({ cwd }) => {
     const store = await getPeople()
     if (!store[cwd]) return
     const b = store[cwd]
-    if (b.sessionId && busy.has(b.sessionId)) return ctx.ipc.send('error', 'Claude is replying, wait a moment and then run /clear')
-    if (b.sessionId && live[b.sessionId] && live[b.sessionId].tasks.length) return ctx.ipc.send('error', 'A background task of this session is still running: stop it first, then run /clear')
-    if (b.sessionId && live[b.sessionId]) closeLive(b.sessionId)
+    const id = b.sessionId, L = id && live[id]
+    if (id && (busy.has(id) || (L && L.tasks.length))) { stopped.add(id); hardStop(id, cwd) }
+    if (L) closeLive(id)
     store[cwd] = { ...b, sessionId: null, name: null }
     await ctx.storage.set('people', JSON.stringify(store))
     pushPeople()
@@ -1988,7 +1989,7 @@ module.exports = async function setup(ctx) {
       return { key: i + ':' + (c.name || ''), name: String(c.name || 'Server ' + (i + 1)), command: exe ? [exe, ...args].join(' ') : raw, cwd: c.cwd ? String(c.cwd) : '', port, url, script }
     })
   }
-  ctx.ipc.on('dev-servers', async ({ cwd }) => {
+  const devServers = async ({ cwd }) => {
     if (!cwd) return
     const r = remoteOf(cwd)
     let text = null, error = ''
@@ -2011,7 +2012,8 @@ module.exports = async function setup(ctx) {
     const ports = [...new Set(configs.map((c) => c.port).filter(Boolean))]
     const listen = ports.length ? await portOwners(cwd, ports) : {}
     ctx.ipc.send('dev-servers', { cwd, exists: true, file: cwd.replace(/\/$/, '') + '/.claude/launch.json', configs, error, own, listen })
-  })
+  }
+  ctx.ipc.on('dev-servers', devServers)
   // port -> [{ pid, cmd }] of the processes listening on it. Local (macOS): lsof, always there. Remote: /proc/net/tcp{,6} + /proc/*/fd
   // (no lsof/ss needed; only the user's own processes are seen, which is what was started from here), lsof as the fallback without /proc.
   const portOwners = async (cwd, ports) => {
@@ -2161,13 +2163,42 @@ module.exports = async function setup(ctx) {
     fwdTick()
   })
   ctx.ipc.on('port-forwards', ({ cwd }) => { if (cwd) fwdSend(cwd) })
-  // Stop a server that was not started from a tab here: SIGTERM to the processes that listen on its port
-  ctx.ipc.on('dev-kill', async ({ cwd, pids }) => {
+  // Stop a dev server for good. The process on the port is often only a worker: `next dev`, `nest start --watch`, nodemon, `bun run`
+  // keep a parent that starts the worker again when it dies, so stopping only the worker (or all of them one by one) loses a race.
+  // So the whole process group of the server is signalled at once (a server run from a terminal or a tab is its own group), and also
+  // its parents while they work in this agent's folder (walking up through `sh -c` wrappers). Never a group led by an interactive
+  // shell, ssh, systemd, a multiplexer, a process manager or Claude, and never our own group. TERM first, KILL after 3 s.
+  const TREE_KILL = 'info() { PP=; NM=; DR=; GP=; I0=$1; if [ -r /proc/$I0/stat ]; then while read -r k v; do case $k in PPid:) PP=$v ;; Name:) NM=$v ;; esac; done < /proc/$I0/status; ' +
+    'DR=$(readlink /proc/$I0/cwd 2>/dev/null); read -r ST < /proc/$I0/stat; ST=${ST##*) }; set -- $ST; GP=$3; ' +
+    'else PP=$(ps -o ppid= -p $1 2>/dev/null | tr -d " "); GP=$(ps -o pgid= -p $1 2>/dev/null | tr -d " "); NM=$(ps -o comm= -p $1 2>/dev/null); NM=${NM##*/}; X1=$1; DR=$(lsof -a -p $X1 -d cwd -Fn 2>/dev/null | sed -n "s/^n//p"); fi; }; ' +
+    'inroot() { case "$1/" in "$R"/*) return 0 ;; esac; return 1; }; ' +
+    'bad() { case "$1" in -*|sshd*|ssh|systemd*|init|launchd|login|su|sudo|tmux*|screen*|python*|Python|claude*|[0-9]*|pm2*|PM2*|supervisor*|docker*|containerd*|zsh|fish) return 0 ;; esac; return 1; }; ' +
+    'info $$; ME=$GP; T=; G=; for X in $PIDS; do T="$T $X"; info $X; ' +
+    'if [ -n "$GP" ] && [ "$GP" -gt 1 ] 2>/dev/null && [ "$GP" != "$ME" ]; then L0=$GP; info $L0; if ! bad "$NM" && inroot "$DR"; then case " $G " in *" $L0 "*) ;; *) G="$G $L0" ;; esac; fi; fi; ' +
+    'P=$X; N=0; while [ $N -lt 20 ]; do N=$((N+1)); info $P; Q=$PP; { [ -n "$Q" ] && [ "$Q" -gt 1 ]; } 2>/dev/null || break; info $Q; ' +
+    'bad "$NM" && break; case "$NM" in bash|dash|sh|ksh|mksh|ash|csh|tcsh) [ -r /proc/$Q/cmdline ] && ! tr "\\000" " " < /proc/$Q/cmdline | grep -q -- " -c " && break ;; esac; ' +
+    'inroot "$DR" || break; T="$T $Q"; P=$Q; done; done; ' +
+    'for Y in $G; do kill -TERM -- -$Y 2>/dev/null; done; kill -TERM $T 2>/dev/null; ' +
+    'for i in 1 2 3 4 5 6; do sleep 0.5; A=; for X in $T; do kill -0 $X 2>/dev/null && A="$A $X"; done; B=; for Y in $G; do kill -0 -- -$Y 2>/dev/null && B="$B $Y"; done; [ -z "$A$B" ] && break; done; ' +
+    'for Y in $B; do kill -KILL -- -$Y 2>/dev/null; done; [ -n "$A" ] && kill -KILL $A 2>/dev/null; true'
+  const treeKill = async (cwd, pids) => {
     const list = (pids || []).map(Number).filter((n) => n > 1)
     if (!cwd || !list.length) return
     const r = remoteOf(cwd)
-    if (r) await sshExec(r.dest, 'kill ' + list.join(' ') + ' 2>/dev/null; true', { timeout: 20000 })
-    else for (const pid of list) { try { process.kill(pid, 'SIGTERM') } catch (e) {} }
+    const root = (r ? r.path : cwd).replace(/\/+$/, '') || '/'
+    // the folder as the processes see it (/proc/<pid>/cwd and lsof give the real path: ~ expanded, symlinks resolved)
+    const script = 'R=$(cd ' + rq(root) + ' 2>/dev/null && pwd -P) || R=' + q(root) + '; PIDS=' + q(list.join(' ')) + '; ' + TREE_KILL
+    try {
+      if (r) await sshExec(r.dest, script, { timeout: 30000 })
+      else await new Promise((res) => ctx.childProcess.execFile('/bin/sh', ['-c', script], { timeout: 30000 }, () => res()))
+    } catch (e) { ctx.log('dev stop failed', e.message) }
+  }
+  // Stop a server that was not started from a tab here (or that outlived its tab); then send the list again, so the button
+  // follows at once (an SSH agent is otherwise polled only every 15 s)
+  ctx.ipc.on('dev-kill', async ({ cwd, pids }) => {
+    if (!cwd) return
+    await treeKill(cwd, pids)
+    devServers({ cwd })
   })
 
   // ── Shell terminals (bottom dock, like VS Code): any number of login shells per agent folder, keyed by tab id ──
@@ -2243,10 +2274,19 @@ module.exports = async function setup(ctx) {
     if (t && !t.done && cols > 0 && rows > 0) t.p.stdin.write(frame('r', Buffer.from([rows >> 8, rows & 255, cols >> 8, cols & 255])))
   })
   // Stop a dev server: Ctrl+C first (the TTY sends SIGINT to the whole foreground group: npm, its sh, node), then hang up, then kill
-  ctx.ipc.on('sh-stop', ({ id }) => {
+  // Then, with the port known, what still listens on it for this project is stopped with its whole group (a watcher such as
+  // `nest --watch` or `next dev` starts its worker again right after Ctrl+C), and the list is sent again.
+  ctx.ipc.on('sh-stop', ({ id, port }) => {
     const t = shells[id]
     if (!t || t.done) return
     try { t.p.stdin.write(frame('d', Buffer.from('\x03'))) } catch (e) {}
+    if (port > 0) ctx.setTimeout(async () => {
+      try {
+        const own = ((await portOwners(t.cwd, [Number(port)]))[port] || []).filter((x) => x.mine)
+        if (own.length) await treeKill(t.cwd, own.map((x) => x.pid))
+      } catch (e) {}
+      devServers({ cwd: t.cwd })
+    }, 1200)
     ctx.setTimeout(() => { if (t.done || shells[id] !== t) return; try { t.p.stdin.end() } catch (e) {} ; ctx.setTimeout(() => { if (!t.done) try { t.p.kill() } catch (e) {} }, 1500) }, 2500)
   })
   ctx.ipc.on('sh-close', ({ id }) => { const t = shells[id]; if (t) { delete shells[id]; try { t.p.stdin.end() } catch (e) {} ; ctx.setTimeout(() => { try { t.p.kill() } catch (e) {} }, 1000) } })
