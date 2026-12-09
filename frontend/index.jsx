@@ -2814,7 +2814,7 @@ function Inner({ ctx }) {
         { key: 'copy', label: 'Copy path', icon: <Icon name="copy" size={14} /> },
         ...(rel ? [{ key: 'rel', label: 'Copy relative path', icon: <Icon name="copy" size={14} /> }] : []),
         { type: 'divider' },
-        { key: 'rename', label: 'Rename (Enter)', icon: <Icon name="edit" size={14} /> },
+        { key: 'rename', label: 'Rename (Enter)', icon: <Icon name="pen" size={14} /> },
         { key: 'delete', label: remote ? 'Delete (⌫)' : 'Move to Trash (⌫)', icon: <Icon name="trash" size={14} />, danger: true },
       ],
       onClick: ({ key }) => {

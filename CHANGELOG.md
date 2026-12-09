@@ -1,5 +1,9 @@
 # Changelog
 
+## [1.12.2] - 2026-12-09
+
+- File tree: right-clicking a file or folder no longer crashes the app (the Rename item used an icon that does not exist).
+
 ## [1.12.1] - 2026-12-08
 
 - Dev servers: **Stop** now stops a server in one click, also over SSH. It stops the server's whole process group at once, so a watcher such as `next dev` or `nest start --watch` can no longer start its worker again right after the stop. A group led by a shell, ssh, tmux, a process manager or Claude is never touched.
