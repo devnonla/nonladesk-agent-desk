@@ -1782,7 +1782,8 @@ function StatusLine({ ctx, cwd, chat, phase }) {
 // each with what it runs, its live output and a Stop button. Background tasks never hold the chat: Claude is told when one finishes.
 function taskIcon(st, size = 16) {
   if (st === 'completed') return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" style={{ opacity: 0.55 }}><circle cx="12" cy="12" r="9.5" fill="var(--muted-foreground)" /><path d="m7.8 12.4 2.8 2.8 5.6-5.7" stroke="var(--background)" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" /></svg>
-  if (st === 'in_progress') return <svg className="ca-spin" width={size} height={size} viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.5" stroke="var(--border)" strokeWidth="2.4" /><path d="M12 3.5a8.5 8.5 0 0 1 8.5 8.5" stroke="var(--foreground)" strokeWidth="2.4" strokeLinecap="round" /></svg>
+  // in progress: a still circle, half filled (no spinner: the list stays on screen after the session stopped, and a spinner would say it still runs)
+  if (st === 'in_progress') return <svg width={size} height={size} viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.5" stroke="var(--foreground)" strokeWidth="1.8" /><path d="M12 5.5a6.5 6.5 0 0 1 0 13z" fill="var(--foreground)" /></svg>
   return <svg width={size} height={size} viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.5" stroke="var(--muted-foreground)" strokeWidth="1.8" strokeDasharray="3.3 3" /></svg>
 }
 const BG_KIND = (t) => (/agent/i.test(t.type) ? ['Agent', '#7c3aed'] : /bash|shell/i.test(t.type) ? ['Command', '#b45309'] : ['Task', '#475569'])
@@ -1845,7 +1846,7 @@ function BgNote({ m }) {
 }
 const WRAP = { flexShrink: 0, minWidth: 0, maxWidth: '100%' }
 // The task list (Claude Code's TaskCreate / TaskUpdate) as a card in the chat, right under the last message and above the "working" line,
-// like Claude Desktop: no header, the task in progress spins, done ones fade.
+// like Claude Desktop: no header, the task in progress has a half-filled circle, done ones fade.
 function TaskCard({ tasks }) {
   return (
     <div style={{ ...WRAP, border: '1px solid var(--border)', borderRadius: 14, background: 'var(--background)', padding: '10px 14px', display: 'flex', flexDirection: 'column', gap: 4, fontSize: 14 }}>

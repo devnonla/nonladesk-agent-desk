@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.12.3] - 2026-12-09
+
+- Dev servers (SSH agents): **Stop** works in one click on hosts whose `sh` is dash (Debian, Ubuntu). The whole process group is stopped again, so `nest start --watch` or `next dev` no longer starts the server back up, and **Stopping…** lasts a few seconds instead of 20.
+- Task list in the chat: the task in progress shows a still, half-filled circle instead of a spinner, so a list left over from a stopped session no longer looks like it is still running.
+
 ## [1.12.2] - 2026-12-09
 
 - File tree: right-clicking a file or folder no longer crashes the app (the Rename item used an icon that does not exist).

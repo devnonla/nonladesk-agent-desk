@@ -2178,9 +2178,9 @@ module.exports = async function setup(ctx) {
     'P=$X; N=0; while [ $N -lt 20 ]; do N=$((N+1)); info $P; Q=$PP; { [ -n "$Q" ] && [ "$Q" -gt 1 ]; } 2>/dev/null || break; info $Q; ' +
     'bad "$NM" && break; case "$NM" in bash|dash|sh|ksh|mksh|ash|csh|tcsh) [ -r /proc/$Q/cmdline ] && ! tr "\\000" " " < /proc/$Q/cmdline | grep -q -- " -c " && break ;; esac; ' +
     'inroot "$DR" || break; T="$T $Q"; P=$Q; done; done; ' +
-    'for Y in $G; do kill -TERM -- -$Y 2>/dev/null; done; kill -TERM $T 2>/dev/null; ' +
-    'for i in 1 2 3 4 5 6; do sleep 0.5; A=; for X in $T; do kill -0 $X 2>/dev/null && A="$A $X"; done; B=; for Y in $G; do kill -0 -- -$Y 2>/dev/null && B="$B $Y"; done; [ -z "$A$B" ] && break; done; ' +
-    'for Y in $B; do kill -KILL -- -$Y 2>/dev/null; done; [ -n "$A" ] && kill -KILL $A 2>/dev/null; true'
+    'for Y in $G; do kill -TERM -$Y 2>/dev/null; done; kill -TERM $T 2>/dev/null; ' +
+    'for i in 1 2 3 4 5 6; do sleep 0.5; A=; for X in $T; do kill -0 $X 2>/dev/null && A="$A $X"; done; B=; for Y in $G; do kill -0 -$Y 2>/dev/null && B="$B $Y"; done; [ -z "$A$B" ] && break; done; ' +
+    'for Y in $B; do kill -KILL -$Y 2>/dev/null; done; [ -n "$A" ] && kill -KILL $A 2>/dev/null; true'
   const treeKill = async (cwd, pids) => {
     const list = (pids || []).map(Number).filter((n) => n > 1)
     if (!cwd || !list.length) return
