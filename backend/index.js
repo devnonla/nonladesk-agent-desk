@@ -516,7 +516,6 @@ module.exports = async function setup(ctx) {
     if (EFFORTS.includes(effort)) args.push('--effort', effort)
     if (extra && extra.length) args.push(...extra)
     const r = remoteOf(cwd)
-    if (!r) args.push('--chrome') // Claude in Chrome lives in this Mac's Chrome, so only local sessions get it
     // Claude Code refuses bypassPermissions as root ("cannot be used with root/sudo privileges"): a root login on the host runs in auto mode instead
     // ssh stdin: first line is the login token (read by RTOKEN), everything after it is claude's stream-json input
     const rargs = args.map(qa).join(' ').replace('--permission-mode bypassPermissions', '--permission-mode "$PM"')
@@ -879,7 +878,7 @@ module.exports = async function setup(ctx) {
       const s = store[cwd] || {}
       const bound = s.sessionId ? s : null
       const r = remoteOf(cwd), ri = remoteInfo[cwd] || {}
-      return { cwd, name: r ? (path.basename(r.path) || r.dest) : path.basename(cwd), remote: r ? r.dest : null, rpath: r ? r.path : null, offline: !!ri.offline, disabledTools: Array.isArray(s.disabledTools) ? s.disabledTools : [], profile: s.profile || null, missing: r ? !!ri.missing : !fs.existsSync(cwd), team: s.team || null, order: typeof s.order === 'number' ? s.order : null, last: 0, bound, preview: bound ? (r ? ri.preview || null : preview(cwd, s.sessionId)) : null }
+      return { cwd, name: r ? (path.basename(r.path) || r.dest) : path.basename(cwd), remote: r ? r.dest : null, rpath: r ? r.path : null, offline: !!ri.offline, disabledTools: Array.isArray(s.disabledTools) ? s.disabledTools : [], browser: s.browser || null, profile: s.profile || null, missing: r ? !!ri.missing : !fs.existsSync(cwd), team: s.team || null, order: typeof s.order === 'number' ? s.order : null, last: 0, bound, preview: bound ? (r ? ri.preview || null : preview(cwd, s.sessionId)) : null }
     })
     ctx.ipc.send('people', list)
     if (noProbe !== true) refreshRemote(store)
@@ -1155,7 +1154,7 @@ module.exports = async function setup(ctx) {
     // the id is stored but Claude Code never wrote its file (empty terminal session, failed first run…): --resume would fail with
     // "No conversation found", so start it again under the same id instead
     if (!create && !(r ? /F/.test(rstate) : fs.existsSync(path.join(proj, enc(cwd), b.sessionId + '.jsonl')))) create = true
-    await run({ id: b.sessionId, cwd, text, create: create && !live[b.sessionId], name: b.name, mode, model, effort, extra: [...(await teamArgs(cwd)), ...offArgs(store[cwd])] })
+    await run({ id: b.sessionId, cwd, text, create: create && !live[b.sessionId], name: b.name, mode, model, effort, extra: [...(await teamArgs(cwd)), ...offArgs(store[cwd]), ...(await browsers.mcpArgs(cwd, store))] })
   }
   ctx.ipc.on('chat-send', (d) => chatSend(d, false))
   const flushQueue = (id) => { const q = queued[id]; if (q) { delete queued[id]; chatSend(q, true).then(() => ctx.ipc.send('running-list', busyList())) } }
@@ -1236,15 +1235,15 @@ module.exports = async function setup(ctx) {
   // Ask Claude Code itself: the init event of a headless run lists every slash command
   // usable there (built-ins, custom commands, skills, plugins). Kill it right after init.
   const cmdCache = {}
-  const claudeInitRaw = (cwd) => new Promise((resolve) => {
+  const claudeInitRaw = (cwd, extra) => new Promise((resolve) => {
     const bin = fs.existsSync(path.join(ctx.homePath, '.local', 'bin', 'claude')) ? path.join(ctx.homePath, '.local', 'bin', 'claude') : 'claude'
     let done = false, buf = ''
     const finish = (v) => { if (done) return; done = true; killHard(p); resolve(v) }
     const r = remoteOf(cwd)
-    // same --chrome as live sessions, so Anatomy lists the Claude in Chrome server and its tools
-    const iargs = ['-p', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--model', 'haiku', '--max-turns', '1', ...(r ? [] : ['--chrome']), '--', '.']
+    // extra: the agent's browser --mcp-config, so Anatomy lists that server and its tools like a live session has them
+    const iargs = ['-p', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--model', 'haiku', '--max-turns', '1', ...(extra || []), '--', '.']
     const p = own(r
-      ? sshSpawn(r.dest, RTOKEN + 'cd ' + q(r.path) + ' || exit 3; ' + RCLAUDE_RUN + iargs.join(' ') + ' </dev/null')
+      ? sshSpawn(r.dest, RTOKEN + 'cd ' + q(r.path) + ' || exit 3; ' + RCLAUDE_RUN + iargs.map(qa).join(' ') + ' </dev/null')
       : ctx.childProcess.spawn(bin, iargs, { cwd, env: claudeEnv() }))
     if (r) pushToken(p)
     p.stdout.on('data', (chunk) => {
@@ -1269,7 +1268,7 @@ module.exports = async function setup(ctx) {
     if (!force && c && c.init && Date.now() - c.at < 10 * 60 * 1000) return c.init
     // a probe that failed (host slow or unreachable) is not retried for a minute: every list / anatomy call would start one more ssh
     if (!force && c && c.failedAt && Date.now() - c.failedAt < 60 * 1000) return c.init || null
-    if (!initRuns[cwd]) initRuns[cwd] = claudeInitRaw(cwd).finally(() => { delete initRuns[cwd] })
+    if (!initRuns[cwd]) initRuns[cwd] = browsers.mcpArgs(cwd).catch(() => []).then((x) => claudeInitRaw(cwd, x)).finally(() => { delete initRuns[cwd] })
     const init = await initRuns[cwd]
     if (init) initCache[cwd] = { ...(initCache[cwd] || {}), at: Date.now(), init, failedAt: 0 }
     else initCache[cwd] = { ...(initCache[cwd] || {}), failedAt: Date.now() }
@@ -1927,7 +1926,7 @@ module.exports = async function setup(ctx) {
     if (live[b.sessionId] && !busy.has(b.sessionId) && !live[b.sessionId].tasks.length) await closeLive(b.sessionId)
     if (running.has(b.sessionId)) return ctx.ipc.send('term-exit', { cwd, error: live[b.sessionId] && !busy.has(b.sessionId) ? 'A background task of this session is still running in chat mode: stop it first, then open Terminal' : 'The session is running in chat mode, wait for the reply to finish, then open Terminal' })
     const bin = fs.existsSync(path.join(ctx.homePath, '.local', 'bin', 'claude')) ? path.join(ctx.homePath, '.local', 'bin', 'claude') : 'claude'
-    args.push(...(await teamArgs(cwd)), ...offArgs(store[cwd]), '--chrome')
+    args.push(...(await teamArgs(cwd)), ...offArgs(store[cwd]), ...(await browsers.mcpArgs(cwd, store)))
     const p = ctx.childProcess.spawn('python3', [ptyFile, fs.existsSync(cwd) ? cwd : ctx.homePath, bin, ...args], {
       env: claudeEnv({ TERM: 'xterm-256color', COLORTERM: 'truecolor', COLORFGBG: light ? '0;15' : '15;0', PTY_COLS: String(cols || 100), PTY_ROWS: String(rows || 30) }),
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -2385,7 +2384,1310 @@ module.exports = async function setup(ctx) {
     }))
     ctx.ipc.send('running-list', busyList())
   }
+  const browsers = setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf, claudeEnv, killHard, sshExec })
   adoptOrphans().catch((e) => ctx.log('adopt failed', e.message))
   ctx.log('Agent Desk backend ready:', dir)
-  return () => { if (setupProc) { try { setupProc.kill() } catch (e) {} } ; for (const k of Object.keys(terms)) { try { terms[k].p.kill() } catch (e) {} } ; for (const k of Object.keys(shells)) { try { shells[k].p.kill() } catch (e) {} } ; for (const p of kids) { try { p.kill('SIGKILL') } catch (e) {} } ; fwdCleanup(); ctx.log('cleanup') }
+  return () => { browsers.close(); if (setupProc) { try { setupProc.kill() } catch (e) {} } ; for (const k of Object.keys(terms)) { try { terms[k].p.kill() } catch (e) {} } ; for (const k of Object.keys(shells)) { try { shells[k].p.kill() } catch (e) {} } ; for (const p of kids) { try { p.kill('SIGKILL') } catch (e) {} } ; fwdCleanup(); ctx.log('cleanup') }
+}
+
+// ── Browsers: Chrome profiles that agents drive through Agent Desk's own MCP server ──
+// Each profile is a Chrome started with its own --user-data-dir (cookies, logins, extensions stay apart) and a DevTools port.
+// Agent Desk serves an MCP endpoint (Streamable HTTP, 127.0.0.1 only, bearer token) per profile with browser tools shaped
+// like Claude in Chrome's, and passes it to each agent with --mcp-config. SSH agents reach it through a reverse tunnel.
+function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf, claudeEnv, killHard, sshExec }) {
+  const http = require('http')
+  const baseDir = path.join(ctx.homePath, '.nonla-desk', 'agent-desk', 'browsers')
+  try { fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 }) } catch (e) {}
+  const sleep = (ms) => new Promise((r) => ctx.setTimeout(r, ms))
+  const SERVER = 'agent-desk-browser'
+  const CHROMES = [
+    ['Google Chrome', 'Applications/Google Chrome.app/Contents/MacOS/Google Chrome'],
+    ['Chromium', 'Applications/Chromium.app/Contents/MacOS/Chromium'],
+    ['Microsoft Edge', 'Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'],
+    ['Brave', 'Applications/Brave Browser.app/Contents/MacOS/Brave Browser'],
+  ]
+  const findChrome = () => {
+    for (const [name, rel] of CHROMES) for (const root of ['/', ctx.homePath]) { const bin = path.join(root, rel); if (fs.existsSync(bin)) return { name, bin } }
+    return null
+  }
+
+  // ── profiles ──
+  const getProfiles = async () => {
+    try { const o = JSON.parse((await ctx.storage.get('browsers')) || '{}'); return { list: Array.isArray(o.list) ? o.list : [], def: o.def || null, idleMin: o.idleMin === undefined ? 15 : o.idleMin } } catch (e) { return { list: [], def: null, idleMin: 15 } }
+  }
+  const saveProfiles = (o) => ctx.storage.set('browsers', JSON.stringify(o))
+  const profDir = (id) => path.join(baseDir, id)
+  // whether a process was started on this profile's folder
+  const runsIn = (cmd, id) => { const a = '--user-data-dir=' + profDir(id); return cmd.includes(a + ' --') || cmd.endsWith(a) }
+  // the profile an agent uses: its own pick, else the default; 'none' turns browsers off for it
+  const profileFor = async (cwd, store) => {
+    const { list, def } = await getProfiles()
+    const pick = store && store[cwd] ? store[cwd].browser : null
+    if (pick === 'none') return null
+    return list.find((x) => x.id === pick) || list.find((x) => x.id === def) || null
+  }
+
+  // ── Chrome processes ──
+  const cdpPort = async (id) => {
+    let port
+    try { port = Number(fs.readFileSync(path.join(profDir(id), 'DevToolsActivePort'), 'utf8').split('\n')[0]) } catch (e) { return null }
+    if (!port) return null
+    try { const r = await fetch('http://127.0.0.1:' + port + '/json/version', { signal: AbortSignal.timeout(1500) }); if (r.ok) return port } catch (e) {}
+    return null
+  }
+  // fewer background services and renderer processes; nothing a page can observe changes (still a normal, visible Chrome)
+  const LEAN = ['--disable-background-networking', '--disable-component-update', '--disable-sync', '--disable-default-apps',
+    '--disable-features=Translate,OptimizationHints,MediaRouter,InterestFeedContentSuggestions', '--renderer-process-limit=4']
+  const launching = {}
+  const lastUse = {} // id → last activity: a tool call, Open, or a tab that changed (the user browsing by hand)
+  const tabSig = {} // id → tabs' ids, urls and titles at the last idle check
+  const busy = {} // id → tool calls running now
+  const launch = (id) => launching[id] || (launching[id] = (async () => {
+    try {
+      const up = await cdpPort(id)
+      if (up) return up
+      const c = findChrome()
+      if (!c) throw new Error('No Chrome found on this Mac: install Google Chrome (or Chromium, Edge, Brave)')
+      fs.mkdirSync(profDir(id), { recursive: true, mode: 0o700 })
+      try { fs.unlinkSync(path.join(profDir(id), 'DevToolsActivePort')) } catch (e) {}
+      const p = ctx.childProcess.spawn(c.bin, ['--user-data-dir=' + profDir(id), '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check', ...LEAN], { detached: true, stdio: 'ignore' })
+      p.on('error', () => {})
+      p.unref()
+      for (let i = 0; i < 80; i++) { await sleep(250); const port = await cdpPort(id); if (port) { pushStatus(); return port } }
+      throw new Error('Chrome did not start for this profile')
+    } finally { delete launching[id] }
+  })())
+
+  // ── CDP: one browser-level WebSocket per profile, tabs attached as flat sessions ──
+  const conns = {}, connecting = {}
+  const connect = (id, start) => {
+    const have = conns[id]
+    if (have && !have.closed) return Promise.resolve(have)
+    if (connecting[id]) return connecting[id].then((B) => B || (start ? connect(id, start) : null))
+    return (connecting[id] = openConn(id, start).finally(() => { delete connecting[id] }))
+  }
+  const openConn = async (id, start) => {
+    let port = await cdpPort(id)
+    if (!port) { if (!start) return null; port = await launch(id) }
+    const ver = await (await fetch('http://127.0.0.1:' + port + '/json/version', { signal: AbortSignal.timeout(5000) })).json()
+    const B = { id, closed: false, seq: 0, pending: new Map(), sess: new Map(), tidOf: new Map(), logs: new Map(), net: new Map(), origin: new Map(), dialogWait: new Map() }
+    await new Promise((resolve, reject) => {
+      const ws = new WebSocket(ver.webSocketDebuggerUrl)
+      B.ws = ws
+      const t = ctx.setTimeout(() => { reject(new Error('Could not connect to the browser: timed out')); try { ws.close() } catch (e) {} }, 10000)
+      ws.onopen = () => { ctx.clearTimeout(t); resolve() }
+      ws.onerror = () => { ctx.clearTimeout(t); reject(new Error('Could not connect to the browser')) }
+      ws.onclose = () => {
+        B.closed = true
+        for (const p of B.pending.values()) p.reject(new Error('The browser was closed'))
+        B.pending.clear()
+        if (conns[id] === B) delete conns[id]
+        pushStatus()
+      }
+      ws.onmessage = (ev) => {
+        let m
+        try { m = JSON.parse(typeof ev.data === 'string' ? ev.data : Buffer.from(ev.data).toString('utf8')) } catch (e) { return }
+        if (m.id && B.pending.has(m.id)) {
+          const p = B.pending.get(m.id); B.pending.delete(m.id)
+          if (m.error) p.reject(new Error(m.error.message || 'CDP error')); else p.resolve(m.result || {})
+        } else if (m.method) onEvent(B, m)
+      }
+    })
+    B.send = (method, params, sessionId, ms) => new Promise((resolve, reject) => {
+      if (B.closed) return reject(new Error('The browser was closed'))
+      const mid = ++B.seq
+      const t = ctx.setTimeout(() => { if (B.pending.has(mid)) { B.pending.delete(mid); reject(new Error(method + ' timed out')) } }, ms || 30000)
+      B.pending.set(mid, { resolve: (v) => { ctx.clearTimeout(t); resolve(v) }, reject: (e) => { ctx.clearTimeout(t); reject(e) } })
+      try { B.ws.send(JSON.stringify({ id: mid, method, params: params || {}, ...(sessionId ? { sessionId } : {}) })) } catch (e) { B.pending.delete(mid); reject(e) }
+    })
+    conns[id] = B
+    return B
+  }
+  const clip = (t) => (t.length > 4000 ? t.slice(0, 4000) + '… [' + (t.length - 4000) + ' more characters]' : t)
+  const pushCap = (arr, v, max) => { arr.push(v); if (arr.length > max) arr.splice(0, arr.length - max) }
+  const argText = (a) => (a.value !== undefined ? (typeof a.value === 'string' ? a.value : JSON.stringify(a.value)) : a.description || a.type)
+  // events of attached tabs: console, network, dialogs; console and network reset when the tab moves to another site
+  const originOf = (u) => { try { return new URL(u).origin } catch (e) { return u } }
+  const onEvent = (B, m) => {
+    if (m.method === 'Target.detachedFromTarget') {
+      const tid = B.tidOf.get(m.params.sessionId); B.tidOf.delete(m.params.sessionId)
+      if (tid) { B.sess.delete(tid); B.logs.delete(tid); B.net.delete(tid); B.origin.delete(tid); forgetTab(tid) }
+      return
+    }
+    const tid = m.sessionId && B.tidOf.get(m.sessionId)
+    if (!tid) return
+    const logs = B.logs.get(tid) || B.logs.set(tid, []).get(tid)
+    const net = B.net.get(tid) || B.net.set(tid, new Map()).get(tid)
+    const p = m.params || {}
+    if (m.method === 'Runtime.consoleAPICalled') pushCap(logs, { level: p.type, text: clip((p.args || []).map(argText).join(' ')), at: Date.now() }, 1000)
+    else if (m.method === 'Runtime.exceptionThrown') pushCap(logs, { level: 'exception', text: clip((p.exceptionDetails && ((p.exceptionDetails.exception && p.exceptionDetails.exception.description) || p.exceptionDetails.text)) || 'Uncaught exception'), at: Date.now() }, 1000)
+    else if (m.method === 'Network.requestWillBeSent') {
+      net.set(p.requestId, { requestId: p.requestId, method: p.request.method, url: p.request.url.startsWith('data:') ? p.request.url.slice(0, 100) : clip(p.request.url), type: p.type || '', at: Date.now() })
+      if (net.size > 1000) net.delete(net.keys().next().value)
+    } else if (m.method === 'Network.responseReceived') { const e = net.get(p.requestId); if (e) Object.assign(e, { status: p.response.status, mimeType: p.response.mimeType }) }
+    else if (m.method === 'Network.loadingFailed') { const e = net.get(p.requestId); if (e) e.error = p.errorText }
+    else if (m.method === 'Page.frameNavigated' && p.frame && !p.frame.parentId) {
+      const o = originOf(p.frame.url), was = B.origin.get(tid)
+      if (was && was !== o) { logs.length = 0; net.clear() }
+      B.origin.set(tid, o)
+    } else if (m.method === 'Page.javascriptDialogOpening') {
+      const w = B.dialogWait.get(tid)
+      if (w) w(p)
+      else B.send('Page.handleJavaScriptDialog', { accept: p.type !== 'beforeunload' ? p.type === 'alert' : false }, m.sessionId).catch(() => {})
+    }
+  }
+  const pages = async (B) => {
+    const { targetInfos } = await B.send('Target.getTargets')
+    return (targetInfos || []).filter((t) => t.type === 'page' && !/^(devtools|chrome-extension):/.test(t.url))
+  }
+  const attach = (B, tid) => {
+    if (B.sess.has(tid)) return Promise.resolve(B.sess.get(tid))
+    B.attaching = B.attaching || new Map()
+    if (B.attaching.has(tid)) return B.attaching.get(tid)
+    const p = (async () => {
+      const { sessionId } = await B.send('Target.attachToTarget', { targetId: tid, flatten: true })
+      B.sess.set(tid, sessionId); B.tidOf.set(sessionId, tid)
+      await Promise.all(['Page.enable', 'Runtime.enable', 'Log.enable', 'Network.enable'].map((m) => B.send(m, {}, sessionId).catch(() => {})))
+      return sessionId
+    })().finally(() => B.attaching.delete(tid))
+    B.attaching.set(tid, p)
+    return p
+  }
+
+  // ── code run in the page: refs, accessibility-style tree, find, form input, text ──
+  // Refs are given out in the order elements are first listed and stay the same until the page reloads.
+  const PAGE_LIB = String.raw`(() => {
+    if (window.__adb && window.__adb.v === 5) return window.__adb
+    const refs = new Map(), ids = new WeakMap(); let next = 1
+    const refOf = (el) => { let id = ids.get(el); if (!id) { id = 'ref_' + next++; ids.set(el, id); refs.set(id, new WeakRef(el)) } return id }
+    const get = (id) => { const w = refs.get(id); const el = w && w.deref(); if (!el || !el.isConnected) throw new Error('No element found with reference: "' + id + '". The element may have been removed from the page.'); return el }
+    const SKIP = /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|HEAD|META|LINK|BR|WBR)$/
+    const TAG = { A: 'link', BUTTON: 'button', SELECT: 'combobox', TEXTAREA: 'textbox', IMG: 'img', H1: 'heading', H2: 'heading', H3: 'heading', H4: 'heading', H5: 'heading', H6: 'heading',
+      NAV: 'navigation', MAIN: 'main', FORM: 'form', LABEL: 'label', SUMMARY: 'button', SECTION: 'region', OPTION: 'option', DIALOG: 'dialog', TABLE: 'table', IFRAME: 'iframe', VIDEO: 'video', AUDIO: 'audio', PROGRESS: 'progressbar', METER: 'meter' }
+    const INPUT = { checkbox: 'checkbox', radio: 'radio', button: 'button', submit: 'button', reset: 'button', image: 'button', range: 'slider', search: 'searchbox', file: 'button', color: 'button' }
+    const role = (el) => {
+      const r = el.getAttribute('role'); if (r && r !== 'presentation' && r !== 'none') return r.split(' ')[0]
+      if (el.tagName === 'INPUT') return el.type === 'hidden' ? null : INPUT[el.type] || 'textbox'
+      if (el.tagName === 'A' && !el.hasAttribute('href')) return null
+      if (el.isContentEditable && el.getAttribute('contenteditable') !== null) return 'textbox'
+      return TAG[el.tagName] || null
+    }
+    const sp = (s) => String(s || '').replace(/\s+/g, ' ').trim()
+    const cut = (s) => { s = sp(s); return s.length > 100 ? s.slice(0, 100) : s }
+    const ownText = (el) => [...el.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join('')
+    const labelOf = (el) => {
+      const lb = el.getAttribute('aria-labelledby')
+      if (lb) { const t = lb.split(/\s+/).map((i) => document.getElementById(i)).filter(Boolean).map((e) => e.textContent).join(' '); if (sp(t)) return cut(t) }
+      if (el.labels && el.labels[0]) { const l = el.labels[0]; if (l.contains(el)) { const c = l.cloneNode(true); c.querySelectorAll('input,select,textarea,button').forEach((x) => x.remove()); return cut(c.textContent) } return cut(l.textContent) }
+      if (el.id) { const l = document.querySelector('label[for="' + CSS.escape(el.id) + '"]'); if (l) return cut(l.textContent) }
+      return ''
+    }
+    // name as the tree shows it: aria-label / alt / title, a field's value, else the element's own text (headings: all their text)
+    const name = (el, r) => {
+      const a = el.getAttribute('aria-label') || el.getAttribute('alt'); if (a) return cut(a)
+      if (el.tagName === 'INPUT') return cut(/checkbox|radio/.test(el.type) ? el.value : /submit|button|reset/.test(el.type) ? el.value : el.value || el.placeholder || '')
+      if (el.tagName === 'TEXTAREA') return cut(el.value || el.placeholder || '')
+      if (el.tagName === 'SELECT') return cut(el.selectedOptions[0] ? el.selectedOptions[0].text || el.selectedOptions[0].value : '')
+      if (r === 'heading' || el.tagName === 'OPTION') return cut(el.textContent)
+      if (el.getAttribute('title')) return cut(el.getAttribute('title'))
+      return cut(ownText(el))
+    }
+    // the fuller name find uses: also the text of children (a link whose text sits in a span)
+    const fullName = (el, r) => name(el, r) || (/^(link|button|tab|menuitem|option)$/.test(r) ? cut(el.textContent) : '')
+    const attrs = (el) => {
+      const o = []
+      if (el.tagName === 'INPUT' && el.type !== 'text' && INPUT[el.type] !== undefined || el.tagName === 'INPUT' && /^(tel|email|password|number|time|date|datetime-local|month|week|url|search)$/.test(el.type)) o.push('type="' + el.type + '"')
+      if (el.tagName === 'A' && el.getAttribute('href')) o.push('href="' + el.getAttribute('href') + '"')
+      return o.length ? ' ' + o.join(' ') : ''
+    }
+    const states = (el) => {
+      const s = []
+      if (el.tagName === 'OPTION' && el.selected) s.push('selected')
+      if (el.tagName === 'INPUT' && /checkbox|radio/.test(el.type) && el.checked) s.push('checked')
+      if (el.disabled) s.push('disabled')
+      if (el.getAttribute('aria-expanded') === 'true') s.push('expanded')
+      return s.length ? ' (' + s.join(', ') + ')' : ''
+    }
+    const interactive = (el, r) => /^(link|button|textbox|searchbox|combobox|checkbox|radio|slider|switch|tab|menuitem|option|spinbutton|listbox)$/.test(r || '') && el.tagName !== 'OPTION' ||
+      el.hasAttribute('onclick') || (el.hasAttribute('tabindex') && el.tabIndex >= 0 && !r)
+    const LANDMARK = /^(main|navigation)$/
+    // one node per listed element: options are listed without a ref, like the native tree
+    const line = (el, r, nm) => (r === 'option' ? 'option' + (nm ? ' "' + nm + '"' : '') + states(el) : r + (nm ? ' "' + nm.replace(/"/g, '\\"') + '"' : '') + ' [' + refOf(el) + ']' + attrs(el) + states(el))
+    const shown = (el) => {
+      if (SKIP.test(el.tagName)) return null
+      const r = role(el)
+      if (r) return r
+      if (sp(ownText(el))) return 'generic'
+      return null
+    }
+    const kids = (el) => [...el.children, ...(el.shadowRoot ? el.shadowRoot.children : [])]
+    const tree = (rootRef, filter, maxDepth) => {
+      const root = rootRef ? get(rootRef) : document.body
+      const out = []
+      const walk = (el, d) => {
+        if (SKIP.test(el.tagName) || d > maxDepth) return
+        const r = shown(el)
+        let dd = d
+        if (filter === 'interactive') {
+          const isOpt = r === 'option' && el.parentElement && el.parentElement.tagName === 'SELECT'
+          if (r && (interactive(el, r) && onScreen(el) || LANDMARK.test(r) || isOpt && onScreen(el.parentElement))) { out.push(' '.repeat(d) + line(el, r, name(el, r))); dd = d + 1 }
+        } else if (r) { out.push(' '.repeat(d) + line(el, r, name(el, r))); dd = d + 1 }
+        for (const c of kids(el)) walk(c, dd)
+      }
+      if (root === document.body) for (const c of kids(root)) walk(c, 0); else walk(root, 0)
+      return out
+    }
+    const onScreen = (el) => { const b = el.getBoundingClientRect(); return b.bottom > 0 && b.right > 0 && b.top < innerHeight && b.left < innerWidth && (b.width > 0 || b.height > 0) }
+    const STOP = new Set(['the', 'a', 'an', 'of', 'for', 'to', 'in', 'on', 'and', 'or', 'with', 'that', 'this', 'is', 'are', 'by', 'at', 'from', 'my', 'me', 'it', 'containing'])
+    const words = (s) => sp(s).toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w && !STOP.has(w)).map((w) => (w.length > 3 && w.endsWith('s') ? w.slice(0, -1) : w))
+    const find = (q) => {
+      tree(null, 'all', 1e9) // gives refs in tree order, so find and read_page agree
+      const qw = new Set(words(q))
+      const all = [...document.body.querySelectorAll('*')].filter((el) => !SKIP.test(el.tagName))
+      const hit = [], ctl = []
+      for (const el of all) {
+        const r = shown(el)
+        if (!r || r === 'option') continue
+        const nm = fullName(el, r), lb = /^(textbox|searchbox|combobox|checkbox|radio|slider)$/.test(r) ? labelOf(el) : ''
+        const hay = new Set(words([r, nm, lb, el.tagName === 'INPUT' ? el.type : '', el.getAttribute('placeholder'), el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('name'), el.id].join(' ')))
+        let score = 0
+        for (const w of qw) if (hay.has(w)) score++
+        const row = { el, r, nm, lb, score, scr: onScreen(el) }
+        if (score > 0) hit.push(row)
+        else if (interactive(el, r)) ctl.push(row)
+      }
+      hit.sort((x, y) => y.score - x.score || (y.scr - x.scr))
+      ctl.sort((x, y) => y.scr - x.scr)
+      const rowText = (x) => refOf(x.el) + ' ' + x.r + (x.nm ? ' "' + x.nm + '"' : '') + (x.lb && x.lb.toLowerCase() !== x.nm.toLowerCase() ? ' label "' + x.lb + '"' : '') + (x.scr ? '' : ' (off-screen)')
+      const list = hit.slice(0, 20).map(rowText)
+      const fill = list.length < 20 ? ctl.slice(0, 20 - list.length).map(rowText) : []
+      return { n: hit.length, list, fill, more: hit.length > 20 }
+    }
+    const center = (id) => {
+      const el = get(id); el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' })
+      const b = el.getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }
+    }
+    const fire = (el) => { el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })) }
+    const setValue = (id, v) => {
+      const el = get(id)
+      el.scrollIntoView({ block: 'center', behavior: 'instant' })
+      if (el.tagName === 'SELECT') {
+        const prev = el.selectedOptions[0] ? el.selectedOptions[0].text.trim() : ''
+        const o = [...el.options].find((x) => x.value === String(v)) || [...el.options].find((x) => x.text.trim() === String(v).trim())
+        if (!o) throw new Error('Option "' + v + '" not found. Available options: ' + [...el.options].map((x) => '"' + x.text.trim() + '"').join(', '))
+        el.value = o.value; fire(el); return 'Selected option "' + o.text.trim() + '" (previous: "' + prev + '")'
+      }
+      if (el.tagName === 'INPUT' && el.type === 'checkbox') {
+        const was = el.checked, want = v === true || v === 'true' || v === 1 || v === 'on' || v === 'checked'
+        if (was !== want) el.click()
+        if (el.checked !== want) { el.checked = want; fire(el) }
+        return 'Checkbox ' + (el.checked ? 'checked' : 'unchecked') + ' (previous: ' + (was ? 'checked' : 'unchecked') + ')'
+      }
+      if (el.tagName === 'INPUT' && el.type === 'radio') {
+        const was = el.checked
+        if (!was) el.click()
+        if (!el.checked) { el.checked = true; fire(el) }
+        return 'Radio button selected (previous: ' + (was ? 'selected' : 'not selected') + ')'
+      }
+      if (el.isContentEditable) { const prev = el.textContent; el.focus(); el.textContent = String(v); el.dispatchEvent(new InputEvent('input', { bubbles: true })); return 'Set text value to "' + String(v) + '" (previous: "' + sp(prev).slice(0, 100) + '")' }
+      if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+        const prev = el.value
+        const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype
+        el.focus(); Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, String(v)); fire(el)
+        return 'Set text value to "' + String(v) + '" (previous: "' + prev + '")'
+      }
+      throw new Error('Element type "' + el.tagName + '" is not a supported form input')
+    }
+    const text = () => {
+      const c = [...document.querySelectorAll('article, main, [role=main]')].find((x) => x.innerText.trim().length > 200)
+      const el = c || document.body
+      return { src: el.tagName.toLowerCase(), text: el.innerText.split('\n').map((l) => l.trim()).join('\n').replace(/\n{3,}/g, '\n\n').trim() }
+    }
+    return (window.__adb = { v: 5, get, tree, find, center, setValue, text, scrollTo: (id) => { get(id).scrollIntoView({ block: 'center', behavior: 'instant' }); return true } })
+  })()`
+  const evalPage = async (B, s, expr, byValue = true) => {
+    const r = await B.send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: byValue, userGesture: true, ...(byValue ? {} : { objectGroup: 'adb' }) }, s)
+    if (r.exceptionDetails) throw new Error((r.exceptionDetails.exception && r.exceptionDetails.exception.description || r.exceptionDetails.text || 'Script error').replace(/^Error: /, '').split('\n')[0])
+    return byValue ? r.result.value : r.result
+  }
+  const lib = (B, s, call) => evalPage(B, s, '(' + PAGE_LIB + ').' + call)
+
+  // ── keyboard and mouse ──
+  const MODS = { alt: 1, option: 1, opt: 1, ctrl: 2, control: 2, cmd: 4, meta: 4, command: 4, super: 4, win: 4, windows: 4, shift: 8 }
+  const modBits = (s) => String(s || '').toLowerCase().split('+').reduce((n, k) => n | (MODS[k.trim()] || 0), 0)
+  const K = (key, code, keyCode, text) => ({ key, code, keyCode, text })
+  const KEYS = { enter: K('Enter', 'Enter', 13, '\r'), return: K('Enter', 'Enter', 13, '\r'), kp_enter: K('Enter', 'NumpadEnter', 13, '\r'), tab: K('Tab', 'Tab', 9), backspace: K('Backspace', 'Backspace', 8),
+    delete: K('Delete', 'Delete', 46), escape: K('Escape', 'Escape', 27), esc: K('Escape', 'Escape', 27), space: K(' ', 'Space', 32, ' '), arrowup: K('ArrowUp', 'ArrowUp', 38), up: K('ArrowUp', 'ArrowUp', 38),
+    arrowdown: K('ArrowDown', 'ArrowDown', 40), down: K('ArrowDown', 'ArrowDown', 40), arrowleft: K('ArrowLeft', 'ArrowLeft', 37), left: K('ArrowLeft', 'ArrowLeft', 37), arrowright: K('ArrowRight', 'ArrowRight', 39),
+    right: K('ArrowRight', 'ArrowRight', 39), home: K('Home', 'Home', 36), end: K('End', 'End', 35), pageup: K('PageUp', 'PageUp', 33), page_up: K('PageUp', 'PageUp', 33), prior: K('PageUp', 'PageUp', 33),
+    pagedown: K('PageDown', 'PageDown', 34), page_down: K('PageDown', 'PageDown', 34), next: K('PageDown', 'PageDown', 34), insert: K('Insert', 'Insert', 45) }
+  for (let i = 1; i <= 12; i++) KEYS['f' + i] = K('F' + i, 'F' + i, 111 + i)
+  const PUNCT = { '-': ['Minus', 189], '=': ['Equal', 187], '[': ['BracketLeft', 219], ']': ['BracketRight', 221], '\\': ['Backslash', 220], ';': ['Semicolon', 186], "'": ['Quote', 222], ',': ['Comma', 188], '.': ['Period', 190], '/': ['Slash', 191], '`': ['Backquote', 192] }
+  const MAC_CMDS = { a: 'selectAll', c: 'copy', x: 'cut', v: 'paste', z: 'undo', y: 'redo' }
+  const ZOOM_KEY = /^(cmd|meta|command|ctrl|control)\+(=|\+|-|0|plus|minus)$/i
+  const pressKey = async (B, s, combo) => {
+    if (ZOOM_KEY.test(combo)) throw new Error('"' + combo + '" was not pressed: page zoom keyboard shortcuts are not supported. To magnify part of the page for closer inspection, use the zoom action with a region instead.')
+    const parts = combo.split('+'), k = parts.length > 1 && parts[parts.length - 1] === '' ? '+' : parts.pop(), mods = modBits(parts.join('+'))
+    let d = KEYS[k.toLowerCase()]
+    if (!d && k.length === 1) {
+      const up = k.toUpperCase()
+      if (/[a-z]/i.test(k)) d = K(mods & 8 ? up : k, 'Key' + up, up.charCodeAt(0), mods & 8 ? up : k)
+      else if (/\d/.test(k)) d = K(k, 'Digit' + k, k.charCodeAt(0), k)
+      else if (PUNCT[k]) d = K(k, PUNCT[k][0], PUNCT[k][1], k)
+      else d = K(k, '', 0, k)
+    }
+    if (!d) throw new Error('Unknown key "' + k + '"')
+    const text = mods & 6 ? undefined : d.text
+    const cmd = mods & 4 && MAC_CMDS[k.toLowerCase()] ? [mods & 8 && k.toLowerCase() === 'z' ? 'redo' : MAC_CMDS[k.toLowerCase()]] : undefined
+    await B.send('Input.dispatchKeyEvent', { type: text ? 'keyDown' : 'rawKeyDown', key: d.key, code: d.code, windowsVirtualKeyCode: d.keyCode, modifiers: mods, text, unmodifiedText: text, ...(cmd ? { commands: cmd } : {}) }, s)
+    await B.send('Input.dispatchKeyEvent', { type: 'keyUp', key: d.key, code: d.code, windowsVirtualKeyCode: d.keyCode, modifiers: mods }, s)
+  }
+  const mouse = (B, s, type, x, y, extra) => B.send('Input.dispatchMouseEvent', { type, x, y, ...(extra || {}) }, s)
+  const click = async (B, s, x, y, button, count, mods) => {
+    await mouse(B, s, 'mouseMoved', x, y, { modifiers: mods })
+    for (let i = 1; i <= count; i++) {
+      await mouse(B, s, 'mousePressed', x, y, { button, clickCount: i, modifiers: mods, buttons: button === 'right' ? 2 : 1 })
+      await mouse(B, s, 'mouseReleased', x, y, { button, clickCount: i, modifiers: mods })
+    }
+  }
+
+  // ── screenshots: the coordinate frame is the viewport scaled to fit 1568 tiles of 28px, like the native extension ──
+  const viewport = async (B, s) => {
+    const v = await evalPage(B, s, '({ w: innerWidth, h: innerHeight, dpr: devicePixelRatio })')
+    return { w: v.w, h: v.h, dpr: v.dpr || 1 }
+  }
+  const frameOf = (w, h) => {
+    let f = 1
+    const fits = (k) => Math.ceil(w * k / 28) * Math.ceil(h * k / 28) <= 1568
+    if (!fits(1)) { let lo = 0.05, hi = 1; for (let i = 0; i < 30; i++) { const m = (lo + hi) / 2; if (fits(m)) lo = m; else hi = m } f = lo }
+    return { fw: Math.round(w * f), fh: Math.round(h * f), f }
+  }
+  const shots = new Map() // ss_… → { data, mime, at }, for upload_image (kept a few minutes)
+  const keepShot = (data, mime) => {
+    const sid = 'ss_' + ctx.crypto.randomBytes(5).toString('hex').slice(0, 9)
+    shots.set(sid, { data, mime, at: Date.now() })
+    for (const [k, v] of shots) if (Date.now() - v.at > 10 * 60000 || shots.size > 30) shots.delete(k)
+    return sid
+  }
+  const capture = async (B, s, clipCss, outW, format) => {
+    const v = await viewport(B, s)
+    const r = await B.send('Page.captureScreenshot', { format, ...(format === 'jpeg' ? { quality: 80 } : {}), clip: { ...clipCss, scale: outW / clipCss.width / v.dpr }, captureBeyondViewport: false }, s, 20000)
+    return r.data
+  }
+  const screenshot = async (B, s, st, tid, scale) => {
+    await B.send('Page.bringToFront', {}, s).catch(() => {})
+    const v = await viewport(B, s)
+    const { fw, fh } = frameOf(v.w, v.h)
+    st.frames.set(tid, { fw, fh, w: v.w, h: v.h })
+    const k = scale > 0 && scale < 1 ? Math.max(0.1, scale) : 1
+    const W = Math.round(fw * k), H = Math.round(fh * k)
+    const data = await capture(B, s, { x: 0, y: 0, width: v.w, height: v.h }, W, 'jpeg')
+    return { data, W, H, fw, fh, k }
+  }
+  // frame coordinates → CSS pixels of the viewport
+  const toCss = async (B, s, st, tid, x, y) => {
+    let fr = st.frames.get(tid)
+    if (!fr) { const v = await viewport(B, s); const { fw, fh } = frameOf(v.w, v.h); fr = { fw, fh, w: v.w, h: v.h }; st.frames.set(tid, fr) }
+    return { x: x * fr.w / fr.fw, y: y * fr.h / fr.fh }
+  }
+
+  // ── tab groups: each MCP session (one Claude Code session) has its own tabs, with short numeric ids ──
+  let tabSeq = 1000000000 + Math.floor(Math.random() * 1e8)
+  const numOf = new Map(), tidByNum = new Map()
+  const forgetTab = (tid) => { const n = numOf.get(tid); numOf.delete(tid); if (n) { tidByNum.delete(n); for (const x of mcpSessions.values()) { x.group.delete(n); x.frames.delete(tid) } } }
+  const tabNum = (tid) => { let n = numOf.get(tid); if (!n) { n = ++tabSeq; numOf.set(tid, n); tidByNum.set(n, tid) } return n }
+  const groupTabs = async (B, st) => {
+    const live = new Map((await pages(B)).map((t) => [t.targetId, t]))
+    for (const n of [...st.group]) if (!live.has(tidByNum.get(n))) st.group.delete(n)
+    return [...st.group].map((n) => ({ n, t: live.get(tidByNum.get(n)) }))
+  }
+  // as Chrome's extension API reports them: a blank tab has no url or title, and a page without a title shows its url
+  const tabUrl = (t) => (t.url === 'about:blank' ? '' : t.url)
+  const tabTitle = (t) => { const u = tabUrl(t); return !t.title || t.title === 'about:blank' || t.title === u.replace(/^https?:\/\//, '') ? u : t.title }
+  const tabLine = ({ n, t }) => '  • tabId ' + n + ': "' + tabTitle(t) + '" ("' + tabUrl(t) + '")'
+  const tabContext = async (B, st, execOn) => {
+    const list = await groupTabs(B, st)
+    return '\n\nTab Context:\n' + (execOn ? '- Executed on tabId: ' + execOn + '\n' : '') + '- Available tabs:\n' + list.map(tabLine).join('\n')
+  }
+  const newTab = async (B, st, url, newWindow) => {
+    const { targetId } = await B.send('Target.createTarget', { url: 'about:blank', ...(newWindow ? { newWindow: true } : {}) })
+    const n = tabNum(targetId)
+    st.group.add(n); st.everGroup = true
+    const s = await attach(B, targetId)
+    if (url) await go(B, s, targetId, url)
+    return n
+  }
+  // one creation at a time per session: parallel first calls share one tab
+  // and one at a time across sessions, so two agents starting together never both take Chrome's lone New Tab
+  let groupQueue = Promise.resolve()
+  const createGroup = (B, st) => st.creating || (st.creating = (groupQueue = groupQueue.catch(() => {}).then(async () => { if (!(await groupTabs(B, st)).length) await makeGroup(B, st) })).finally(() => { st.creating = null }))
+  const makeGroup = async (B, st) => {
+    // a Chrome just started for this call shows one empty New Tab: use it instead of opening a second window
+    const all = await pages(B)
+    const owned = new Set([...mcpSessions.values()].flatMap((x) => [...x.group].map((n) => tidByNum.get(n))))
+    const blank = all.length === 1 && /^(chrome:\/\/newtab\/|about:blank)$/.test(all[0].url) && !owned.has(all[0].targetId) ? all[0] : null
+    if (blank) { st.group.add(tabNum(blank.targetId)); st.everGroup = true; return }
+    await newTab(B, st, null, true)
+  }
+  const resolveTab = async (B, st, tabId) => {
+    if (tabId === undefined || tabId === null || tabId === '') throw new Error('tabId is required. Use tabs_context_mcp first to get available tabs.')
+    const n = Number(tabId)
+    const list = await groupTabs(B, st)
+    if (!list.some((x) => x.n === n)) throw new Error('Tab ' + tabId + ' is not in this session\'s tab group. Use tabs_context_mcp to get valid tab IDs.')
+    const tid = tidByNum.get(n)
+    return { tid, n, s: await attach(B, tid) }
+  }
+  const waitLoad = async (B, s) => {
+    await sleep(200)
+    for (let i = 0; i < 80; i++) { const r = await evalPage(B, s, 'document.readyState').catch(() => null); if (r === 'complete') return; await sleep(250) }
+  }
+  const normUrl = (u) => (/^[a-z][a-z0-9+.-]*:/i.test(u) ? u : 'https://' + u)
+  // navigate, refusing a "Leave site?" dialog unless force
+  const go = async (B, s, tid, url, force) => {
+    let dialog = null
+    B.dialogWait.set(tid, (p) => { if (p.type === 'beforeunload') { dialog = p; B.send('Page.handleJavaScriptDialog', { accept: !!force }, s).catch(() => {}) } else B.send('Page.handleJavaScriptDialog', { accept: p.type === 'alert' }, s).catch(() => {}) })
+    try {
+      if (url === 'back' || url === 'forward') {
+        const h = await B.send('Page.getNavigationHistory', {}, s)
+        const e = h.entries[h.currentIndex + (url === 'back' ? -1 : 1)]
+        if (!e) throw new Error('No ' + (url === 'back' ? 'previous' : 'next') + ' page in this tab\'s history')
+        await B.send('Page.navigateToHistoryEntry', { entryId: e.id }, s)
+      } else {
+        const r = await B.send('Page.navigate', { url: normUrl(url) }, s, 60000)
+        await sleep(150)
+        if (r.errorText && !(dialog && !force)) throw new Error('Navigation failed: ' + r.errorText)
+      }
+      await sleep(150)
+      if (dialog && !force) throw new Error('Navigation blocked: the page shows a "Leave site?" dialog because of unsaved changes. Navigate again with force: true to discard them, only if the unsaved input is your own or the user agreed to lose it.')
+      await waitLoad(B, s)
+    } finally { B.dialogWait.delete(tid) }
+    return evalPage(B, s, 'location.href').catch(() => url)
+  }
+
+  // ── GIF recording: frames after each action of the group, encoded in a blank tab with a canvas ──
+  const GIF_LIB = String.raw`async (frames, opt) => {
+    const load = (src) => new Promise((ok, no) => { const i = new Image(); i.onload = () => ok(i); i.onerror = no; i.src = src })
+    const imgs = await Promise.all(frames.map((f) => load('data:image/jpeg;base64,' + f.data)))
+    const W = imgs[0].width, H = imgs[0].height
+    const c = document.createElement('canvas'); c.width = W; c.height = H
+    const g = c.getContext('2d', { willReadFrequently: true })
+    // fixed 6×7×6 colour cube + 4 greys: fast, no per-frame palette
+    const pal = []
+    for (let r = 0; r < 6; r++) for (let gg = 0; gg < 7; gg++) for (let b = 0; b < 6; b++) pal.push([Math.round(r * 51), Math.round(gg * 42.5), Math.round(b * 51)])
+    pal.push([32, 32, 32], [96, 96, 96], [160, 160, 160], [224, 224, 224])
+    const idx = (r, gg, b) => Math.round(r / 51) * 42 + Math.round(gg / 42.5) * 6 + Math.round(b / 51)
+    const out = []
+    const w8 = (v) => out.push(v & 255), w16 = (v) => { w8(v); w8(v >> 8) }
+    const str = (s) => { for (const ch of s) w8(ch.charCodeAt(0)) }
+    str('GIF89a'); w16(W); w16(H); w8(0xF7); w8(0); w8(0)
+    for (let i = 0; i < 256; i++) { const p = pal[i] || [0, 0, 0]; w8(p[0]); w8(p[1]); w8(p[2]) }
+    w8(0x21); w8(0xFF); w8(11); str('NETSCAPE2.0'); w8(3); w8(1); w16(0); w8(0)
+    const lzw = (px) => {
+      const minCode = 8, clear = 256, eoi = 257
+      let size = minCode + 1, dict = new Map(), nextCode = 258, cur = '', bits = 0, acc = 0
+      const bytes = []
+      const emit = (code) => { acc |= code << bits; bits += size; while (bits >= 8) { bytes.push(acc & 255); acc >>= 8; bits -= 8 } }
+      emit(clear)
+      let prefix = px[0]
+      for (let i = 1; i < px.length; i++) {
+        const k = prefix * 256 + px[i], hit = dict.get(k)
+        if (hit !== undefined) { prefix = hit; continue }
+        emit(prefix)
+        if (nextCode < 4096) { dict.set(k, nextCode++); if (nextCode > (1 << size) && size < 12) size++ }
+        else { emit(clear); dict = new Map(); nextCode = 258; size = minCode + 1 }
+        prefix = px[i]
+      }
+      emit(prefix); emit(eoi)
+      if (bits > 0) bytes.push(acc & 255)
+      w8(minCode)
+      for (let i = 0; i < bytes.length; i += 255) { const n = Math.min(255, bytes.length - i); w8(n); for (let j = 0; j < n; j++) w8(bytes[i + j]) }
+      w8(0)
+    }
+    frames.forEach((f, i) => {
+      g.drawImage(imgs[i], 0, 0, W, H)
+      const a = f.action || {}
+      if (opt.showDragPaths !== false && a.from && a.to) {
+        g.strokeStyle = '#e11d48'; g.lineWidth = 3; g.beginPath(); g.moveTo(a.from[0], a.from[1]); g.lineTo(a.to[0], a.to[1]); g.stroke()
+        const ang = Math.atan2(a.to[1] - a.from[1], a.to[0] - a.from[0]); g.beginPath(); g.moveTo(a.to[0], a.to[1])
+        g.lineTo(a.to[0] - 12 * Math.cos(ang - 0.5), a.to[1] - 12 * Math.sin(ang - 0.5)); g.lineTo(a.to[0] - 12 * Math.cos(ang + 0.5), a.to[1] - 12 * Math.sin(ang + 0.5)); g.closePath(); g.fillStyle = '#e11d48'; g.fill()
+      }
+      if (opt.showClickIndicators !== false && a.at) { g.strokeStyle = '#f97316'; g.lineWidth = 3; g.beginPath(); g.arc(a.at[0], a.at[1], 14, 0, 7); g.stroke(); g.fillStyle = 'rgba(249,115,22,.35)'; g.fill() }
+      if (opt.showActionLabels !== false && a.label) {
+        g.font = '600 14px -apple-system, system-ui, sans-serif'; const tw = g.measureText(a.label).width
+        g.fillStyle = 'rgba(0,0,0,.78)'; g.fillRect(10, H - 44, tw + 20, 28); g.fillStyle = '#fff'; g.fillText(a.label, 20, H - 25)
+      }
+      if (opt.showProgressBar !== false) { g.fillStyle = '#f97316'; g.fillRect(0, H - 5, W * (i + 1) / frames.length, 5) }
+      if (opt.showWatermark !== false) { g.font = '600 12px -apple-system, system-ui, sans-serif'; g.fillStyle = 'rgba(0,0,0,.45)'; g.fillText('Agent Desk', W - 80, 18) }
+      const d = g.getImageData(0, 0, W, H).data, px = new Uint8Array(W * H)
+      for (let p = 0, q = 0; q < px.length; p += 4, q++) px[q] = idx(d[p], d[p + 1], d[p + 2])
+      w8(0x21); w8(0xF9); w8(4); w8(0); w16(i === frames.length - 1 ? 250 : 120); w8(0); w8(0)
+      w8(0x2C); w16(0); w16(0); w16(W); w16(H); w8(0)
+      lzw(px)
+    })
+    w8(0x3B)
+    let bin = ''; for (let i = 0; i < out.length; i += 8192) bin += String.fromCharCode.apply(null, out.slice(i, i + 8192))
+    return { b64: btoa(bin), W, H, n: frames.length }
+  }`
+  const recordFrame = async (B, s, st, tid, action) => {
+    const rec = st.rec
+    if (!rec || !rec.on || rec.frames.length >= 200) return
+    try {
+      const v = await viewport(B, s)
+      const W = Math.min(800, v.w), k = W / v.w
+      const data = await capture(B, s, { x: 0, y: 0, width: v.w, height: v.h }, W, 'jpeg')
+      const fr = st.frames.get(tid)
+      const toG = (p) => (p && fr ? [p[0] * fr.w / fr.fw * k, p[1] * fr.h / fr.fh * k] : null)
+      rec.frames.push({ data, action: action ? { label: action.label, at: toG(action.at), from: toG(action.from), to: toG(action.to) } : null })
+    } catch (e) {}
+  }
+  const uploadsDir = path.join(ctx.homePath, '.nonla-desk', 'agent-desk', 'uploads')
+  const cleanUploads = () => {
+    try { for (const d of fs.readdirSync(uploadsDir)) { const fp = path.join(uploadsDir, d); if (Date.now() - fs.statSync(fp).mtimeMs > 24 * 3600e3) fs.rmSync(fp, { recursive: true, force: true }) } } catch (e) {}
+  }
+  const writeTmp = (name, buf) => {
+    cleanUploads()
+    const dir = path.join(uploadsDir, ctx.crypto.randomBytes(6).toString('hex'))
+    fs.mkdirSync(dir, { recursive: true })
+    const base = path.basename(String(name || ''))
+    const fp = path.join(dir, base && base !== '.' && base !== '..' ? base : 'file')
+    fs.writeFileSync(fp, buf)
+    return fp
+  }
+  const dropFiles = async (B, s, st, tid, coordinate, files) => {
+    const p = await toCss(B, s, st, tid, coordinate[0], coordinate[1])
+    const data = { items: [], files, dragOperationsMask: 1 }
+    for (const type of ['dragEnter', 'dragOver', 'drop']) await B.send('Input.dispatchDragEvent', { type, x: p.x, y: p.y, data }, s)
+  }
+
+  // ── temp files for base64 uploads and GIF drops (any size; Chrome streams files from disk) ──
+  // files an agent may never upload: keys, tokens, keychains, Agent Desk's own data.
+  // A page could talk an agent into it, and these reads skip Claude Code's own file permissions.
+  const SECRET = /(^|\/)(\.ssh|\.gnupg|\.aws|\.kube|\.docker|\.netrc|\.nonla-desk|\.password-store)(\/|$)|(^|\/)\.config\/(gcloud|gh)(\/|$)|(^|\/)\.claude\/\.credentials|\/Library\/Keychains(\/|$)|(^|\/)\.env(\.[\w-]+)?$|\.(pem|p12|pfx)$/i
+  const refuseSecret = (p) => { if (SECRET.test(p)) throw new Error('Refused to upload ' + p + ': it looks like a key, token or credentials file. Ask the user to upload it themselves.') }
+
+  // ── tools (same names, inputs and output text as Claude in Chrome) ──
+  const tabIdProp = (what) => ({ tabId: { type: 'number', description: 'Tab ID to ' + what + '. Must be a tab in the current group. Use tabs_context_mcp first if you don\'t have a valid tab ID.' } })
+  const COMPUTER_ACTIONS = ['left_click', 'right_click', 'type', 'screenshot', 'wait', 'scroll', 'key', 'left_click_drag', 'double_click', 'triple_click', 'zoom', 'scroll_to', 'hover']
+  const SUMMARY = { type: 'string', description: 'A few words saying what this action does on the page and to what, for example \'Sends the drafted reply to pat@example.com\' or \'Opens the Filters menu\'. Set it on every left_click, right_click, double_click, triple_click, left_click_drag, key and type action. State the effect only, and accurately: no reasons, nothing about what you were asked or allowed to do, no passwords or other secrets.' }
+  const TOOLS = [
+    { name: 'tabs_context_mcp', description: 'Get context information about the current MCP tab group. Returns all tab IDs inside the group if it exists. CRITICAL: You must get the context at least once before using other browser automation tools so you know what tabs exist. Each new conversation should create its own new tab (using tabs_create_mcp) rather than reusing existing tabs, unless the user explicitly asks to use an existing tab. Not needed before navigate with newTab: true.',
+      inputSchema: { type: 'object', properties: { createIfEmpty: { type: 'boolean', description: 'Creates a new MCP tab group if none exists, creates a new Window with a new tab group containing an empty tab (which can be used for this conversation). If a MCP tab group already exists, this parameter has no effect.' } } } },
+    { name: 'tabs_create_mcp', description: 'Creates a new empty tab in the MCP tab group. CRITICAL: You must get the context using tabs_context_mcp at least once before using other browser automation tools so you know what tabs exist. Tabs you create are yours to clean up: close each one with tabs_close_mcp as soon as you no longer need it, and close any that remain before finishing your task. Leave a tab open only if the user asked to see it or wants it kept open. To open a URL in a new tab, call navigate with newTab: true instead.', inputSchema: { type: 'object', properties: {} } },
+    { name: 'tabs_close_mcp', description: 'Close a tab in the MCP tab group by its ID. Use to clean up tabs you\'re done with. Only tabs in this session\'s group are closable; call tabs_context_mcp first to get valid IDs. If you close the group\'s last tab, the group is removed — the next tabs_context_mcp with createIfEmpty starts fresh.',
+      inputSchema: { type: 'object', properties: { tabId: { type: 'number', description: 'The ID of the tab to close. Must be in this session\'s tab group. Get valid IDs from tabs_context_mcp.' } }, required: ['tabId'] } },
+    { name: 'navigate', description: 'Navigate to a URL, or go forward/back in browser history. tabId may be omitted for URL navigation when calling navigate STANDALONE (not inside browser_batch): tabs_context_mcp{createIfEmpty:true} is called for you and the first tab in the session\'s group is navigated — its result is appended to this call\'s output so you have the tab list and ids for subsequent calls. Inside browser_batch, navigate (and other tools that act on a page) requires an explicit tabId. tabId is required for url:"back"/"forward". A tab opened for you this way is yours to clean up, the same as one from tabs_create_mcp. To open a page in a new tab, call navigate with newTab: true; tabs_context_mcp and tabs_create_mcp are not needed first. Wait for its result, which gives the tab\'s ID, before you act on that page.',
+      inputSchema: { type: 'object', properties: {
+        url: { type: 'string', description: 'The URL to navigate to. Can be provided with or without protocol (defaults to https://). Use "forward" to go forward in history or "back" to go back in history.' },
+        tabId: { type: 'number', description: 'Tab ID to navigate. Must be a tab in the current group. If omitted for URL navigation when calling navigate standalone, tabs_context_mcp{createIfEmpty:true} is called for you. Required for url:"back"/"forward" and for navigate inside browser_batch.' },
+        newTab: { type: 'boolean', description: 'Open the URL in a new tab of this session\'s group. tabId is ignored. Not for use inside browser_batch.' },
+        force: { type: 'boolean', description: 'If the page shows a "Leave site?" dialog because of unsaved changes, discard those changes and navigate anyway. Defaults to false: navigation is blocked and an error is returned so you can decide first. Set it only after that error, and only if the unsaved input is your own or the user agreed to lose it.' } }, required: ['url'] } },
+    { name: 'computer', description: 'Use a mouse and keyboard to interact with a web browser, and take screenshots. If you don\'t have a valid tab ID, use tabs_context_mcp first to get available tabs.\n* Whenever you intend to click on an element like an icon, you should consult a screenshot to determine the coordinates of the element before moving the cursor.\n* If you tried clicking on a program or link but it failed to load, even after waiting, try adjusting your click location so that the tip of the cursor visually falls on the element that you want to click.\n* Make sure to click any buttons, links, icons, etc with the cursor tip in the center of the element. Don\'t click boxes on their edges unless asked.',
+      inputSchema: { type: 'object', properties: {
+        action: { type: 'string', enum: COMPUTER_ACTIONS, description: 'The action to perform:\n* `left_click`: Click the left mouse button at the specified coordinates.\n* `right_click`: Click the right mouse button at the specified coordinates to open context menus.\n* `double_click`: Double-click the left mouse button at the specified coordinates.\n* `triple_click`: Triple-click the left mouse button at the specified coordinates.\n* `type`: Type a string of text.\n* `screenshot`: Take a screenshot of the screen.\n* `wait`: Wait for a specified number of seconds.\n* `scroll`: Scroll up, down, left, or right at the specified coordinates.\n* `key`: Press a specific keyboard key.\n* `left_click_drag`: Drag from start_coordinate to coordinate.\n* `zoom`: Take a screenshot of a specific region for closer inspection.\n* `scroll_to`: Scroll an element into view using its element reference ID from read_page or find tools.\n* `hover`: Move the mouse cursor to the specified coordinates or element without clicking. Useful for revealing tooltips, dropdown menus, or triggering hover states.' },
+        action_summary: SUMMARY,
+        coordinate: { type: 'array', items: { type: 'number' }, description: '(x, y): The x (pixels from the left edge) and y (pixels from the top edge) coordinates. Required for `left_click`, `right_click`, `double_click`, `triple_click`, and `scroll`. For `left_click_drag`, this is the end position.' },
+        duration: { type: 'number', minimum: 0, maximum: 10, description: 'The number of seconds to wait. Required for `wait`. Maximum 10 seconds.' },
+        modifiers: { type: 'string', description: 'Modifier keys for click actions. Supports: "ctrl", "shift", "alt", "cmd" (or "meta"), "win" (or "windows"). Can be combined with "+" (e.g., "ctrl+shift", "cmd+alt"). Optional.' },
+        ref: { type: 'string', description: 'Element reference ID from read_page or find tools (e.g., "ref_38", "ref_412877"). Required for `scroll_to` action. Can be used as alternative to `coordinate` for click actions.' },
+        region: { type: 'array', items: { type: 'number' }, description: '(x0, y0, x1, y1): The rectangular region to capture for `zoom`. Coordinates define a rectangle from top-left (x0, y0) to bottom-right (x1, y1) in pixels from the viewport origin. Required for `zoom` action. Useful for inspecting small UI elements like icons, buttons, or text.' },
+        repeat: { type: 'number', minimum: 1, maximum: 100, description: 'Number of times to repeat the key sequence. Only applicable for `key` action. Must be a positive integer between 1 and 100. Default is 1. Useful for navigation tasks like pressing arrow keys multiple times.' },
+        save_to_disk: { type: 'boolean', description: 'For screenshot/zoom actions: save the image to disk so it can be attached to a message for the user. Returns the saved path in the tool result. Only set this when you intend to share the image — screenshots you\'re just looking at don\'t need saving.' },
+        scale: { type: 'number', minimum: 0.1, maximum: 1, description: 'For `screenshot` and `zoom` only. Scale factor in [0.1, 1] for the returned image; 1 (default) uses the full image token budget, 0.5 returns an image at half the width and height (~quarter of the tokens). Coordinates are ALWAYS in the full-resolution coordinate frame (reported with every scaled screenshot), never in the scaled image\'s own pixels.' },
+        scroll_amount: { type: 'number', minimum: 1, maximum: 10, description: 'The number of scroll wheel ticks. Optional for `scroll`, defaults to 3.' },
+        scroll_direction: { type: 'string', enum: ['up', 'down', 'left', 'right'], description: 'The direction to scroll. Required for `scroll`.' },
+        start_coordinate: { type: 'array', items: { type: 'number' }, description: '(x, y): The starting coordinates for `left_click_drag`.' },
+        text: { type: 'string', description: 'The text to type (for `type` action) or the key(s) to press (for `key` action). For `key` action: Provide space-separated keys (e.g., "Backspace Backspace Delete"). Supports keyboard shortcuts using the platform\'s modifier key (use "cmd" on Mac, "ctrl" on Windows/Linux, e.g., "cmd+a" or "ctrl+a" for select all). Page zoom shortcuts (e.g. "cmd+=", "ctrl+-", "cmd+0") are not supported and will return an error - use the `zoom` action to magnify a region of the page instead.' },
+        ...tabIdProp('execute the action on') }, required: ['action', 'tabId'] } },
+    { name: 'read_page', description: 'Get an accessibility tree representation of elements on the page. By default returns all elements including non-visible ones. Output is limited to 50000 characters by default. If the output exceeds this limit it is truncated at a line boundary, with a note giving the full size — pass a larger max_chars, or use depth/ref_id to focus on part of the page. Optionally filter for only interactive elements. If you don\'t have a valid tab ID, use tabs_context_mcp first to get available tabs.',
+      inputSchema: { type: 'object', properties: {
+        depth: { type: 'number', description: 'Maximum depth of the tree to traverse (default: 15). Use a smaller depth if output is too large.' },
+        filter: { type: 'string', enum: ['interactive', 'all'], description: 'Filter elements: "interactive" for buttons/links/inputs only, "all" for all elements including non-visible ones (default: all elements)' },
+        max_chars: { type: 'number', description: 'Maximum characters for output (default: 50000). Set to a higher value if your client can handle large outputs.' },
+        ref_id: { type: 'string', description: 'Reference ID of a parent element to read. Will return the specified element and all its children. Use this to focus on a specific part of the page when output is too large.' },
+        ...tabIdProp('read from') }, required: ['tabId'] } },
+    { name: 'find', description: 'Find elements on the page using natural language. Can search for elements by their purpose (e.g., "search bar", "login button") or by text content (e.g., "organic mango product"). Returns up to 20 matching elements with references that can be used with other tools. If more than 20 matches exist, you\'ll be notified to use a more specific query. If you don\'t have a valid tab ID, use tabs_context_mcp first to get available tabs.',
+      inputSchema: { type: 'object', properties: { query: { type: 'string', description: 'Natural language description of what to find (e.g., "search bar", "add to cart button", "product title containing organic")' }, ...tabIdProp('search in') }, required: ['query', 'tabId'] } },
+    { name: 'form_input', description: 'Set values in form elements using element reference ID from read_page or find tools. If you don\'t have a valid tab ID, use tabs_context_mcp first to get available tabs.',
+      inputSchema: { type: 'object', properties: { action_summary: { type: 'string', description: 'A few words saying what this form fill does on the page and to what, for example \'Sets the delivery date to 29 September\'. State the effect only, and accurately: no reasons, nothing about what you were asked or allowed to do, no passwords or other secrets.' },
+        ref: { type: 'string', description: 'Element reference ID from read_page or find tools (e.g., "ref_38", "ref_412877")' }, value: { description: 'The value to set. For checkboxes use boolean, for selects use option value or text, for other inputs use appropriate string/number' }, ...tabIdProp('set form value in') }, required: ['ref', 'value', 'tabId'] } },
+    { name: 'get_page_text', description: 'Extract raw text content from the page, prioritizing article content. Ideal for reading articles, blog posts, or other text-heavy pages. Returns plain text without HTML formatting. If you don\'t have a valid tab ID, use tabs_context_mcp first to get available tabs.',
+      inputSchema: { type: 'object', properties: { max_chars: { type: 'number', description: 'Maximum characters for output (default: 50000). Set to a higher value if your client can handle large outputs.' }, ...tabIdProp('extract text from') }, required: ['tabId'] } },
+    { name: 'javascript_tool', description: 'Execute JavaScript code in the context of the current page. The code runs in the page\'s context and can interact with the DOM, window object, and page variables. Returns the result of the last expression or any thrown errors. If you don\'t have a valid tab ID, use tabs_context_mcp first to get available tabs.',
+      inputSchema: { type: 'object', properties: { action: { type: 'string', description: 'Must be set to \'javascript_exec\'' }, text: { type: 'string', description: 'The JavaScript code to execute. Evaluated in the page context with REPL semantics: top-level `await` works, and the result of the last expression is returned automatically — write the expression you want (e.g. `window.myData.value`, or `await fetch(url).then(r=>r.json())`) rather than `return ...`. You can access and modify the DOM, call page functions, and interact with page variables.' }, ...tabIdProp('execute the code in') }, required: ['action', 'text', 'tabId'] } },
+    { name: 'read_console_messages', description: 'Read browser console messages (console.log, console.error, console.warn, etc.) from a specific tab. Useful for debugging JavaScript errors, viewing application logs, or understanding what\'s happening in the browser console. Returns console messages from the current domain only. If you don\'t have a valid tab ID, use tabs_context_mcp first to get available tabs. IMPORTANT: Always provide a pattern to filter messages - without a pattern, you may get too many irrelevant messages.',
+      inputSchema: { type: 'object', properties: { clear: { type: 'boolean', description: 'If true, clear the console messages after reading to avoid duplicates on subsequent calls. Default is false.' }, limit: { type: 'number', description: 'Maximum number of messages to return. Defaults to 100. Increase only if you need more results.' }, onlyErrors: { type: 'boolean', description: 'If true, only return error and exception messages. Default is false (return all message types).' }, pattern: { type: 'string', description: 'Regex pattern to filter console messages. Only messages matching this pattern will be returned (e.g., \'error|warning\' to find errors and warnings, \'MyApp\' to filter app-specific logs). You should always provide a pattern to avoid getting too many irrelevant messages.' }, ...tabIdProp('read console messages from') }, required: ['tabId'] } },
+    { name: 'read_network_requests', description: 'Read HTTP network requests (XHR, Fetch, documents, images, etc.) from a specific tab. Useful for debugging API calls, monitoring network activity, or understanding what requests a page is making. Returns all network requests made by the current page, including cross-origin requests. Requests are automatically cleared when the page navigates to a different domain. If you don\'t have a valid tab ID, use tabs_context_mcp first to get available tabs.',
+      inputSchema: { type: 'object', properties: { clear: { type: 'boolean', description: 'If true, clear the network requests after reading to avoid duplicates on subsequent calls. Default is false.' }, limit: { type: 'number', description: 'Maximum number of requests to return. Defaults to 100. Increase only if you need more results.' }, urlPattern: { type: 'string', description: 'Optional URL pattern to filter requests. Only requests whose URL contains this string will be returned (e.g., \'/api/\' to filter API calls, \'example.com\' to filter by domain).' }, ...tabIdProp('read network requests from') }, required: ['tabId'] } },
+    { name: 'resize_window', description: 'Resize the current browser window to specified dimensions. Useful for testing responsive designs or setting up specific screen sizes. If you don\'t have a valid tab ID, use tabs_context_mcp first to get available tabs.',
+      inputSchema: { type: 'object', properties: { height: { type: 'number', description: 'Target window height in pixels' }, width: { type: 'number', description: 'Target window width in pixels' }, ...tabIdProp('get the window for') }, required: ['width', 'height', 'tabId'] } },
+    { name: 'file_upload', description: 'Upload one or multiple files to a file input element on the page. Do not click on file upload buttons or file inputs — clicking opens a native file picker dialog that you cannot see or interact with. Instead, use read_page or find to locate the file input element, then use this tool with its ref to upload files directly. Pass absolute `paths` of files on the Mac that runs the browser (not on an SSH host the agent may run on). There is no size limit.',
+      inputSchema: { type: 'object', properties: { files: { type: 'array', description: 'Populated by the client from `paths` after it reads them under its own file-read permissions; do not set this yourself.', items: { type: 'object', properties: { data: { type: 'string', description: 'Base64-encoded file contents.' }, mimeType: { type: 'string', description: 'MIME type of the file.' }, name: { type: 'string', description: 'File name shown to the page.' } }, required: ['data', 'name'] } }, paths: { type: 'array', items: { type: 'string' }, description: 'Absolute paths to the files to upload.' }, ref: { type: 'string', description: 'Element reference ID of the file input from read_page or find tools (e.g., "ref_38", "ref_412877").' }, ...tabIdProp('upload in') }, required: ['ref', 'tabId'] } },
+    { name: 'upload_image', description: 'Upload a screenshot you took with the computer tool\'s screenshot action to a file input or drag & drop target. Screenshot IDs expire a few minutes after capture, so take the screenshot of what you want to upload right before uploading. This tool cannot upload user-attached images or other files; use file_upload with the file\'s path for those. Supports two approaches: (1) ref - for targeting specific elements, especially hidden file inputs, (2) coordinate - for drag & drop to visible locations like Google Docs. Provide either ref or coordinate, not both.',
+      inputSchema: { type: 'object', properties: { coordinate: { type: 'array', items: { type: 'number' }, description: 'Viewport coordinates [x, y] for drag & drop to a visible location. Use this for drag & drop targets like Google Docs. Provide either ref or coordinate, not both.' }, filename: { type: 'string', description: 'Optional filename for the uploaded file (default: "image.png")' }, imageId: { type: 'string', description: 'ID of a screenshot from the computer tool\'s screenshot action, taken shortly before this call.' }, ref: { type: 'string', description: 'Element reference ID from read_page or find tools (e.g., "ref_38", "ref_412877"). Use this for file inputs (especially hidden ones) or specific elements. Provide either ref or coordinate, not both.' }, tabId: { type: 'number', description: 'Tab ID where the target element is located. This is where the image will be uploaded to.' } }, required: ['imageId', 'tabId'] } },
+    { name: 'gif_creator', description: 'Manage GIF recording and export for browser automation sessions. Control when to start/stop recording browser actions (clicks, scrolls, navigation), then export as an animated GIF with visual overlays (click indicators, action labels, progress bar, watermark). All operations are scoped to the tab\'s group. When starting recording, take a screenshot immediately after to capture the initial state as the first frame. When stopping recording, take a screenshot immediately before to capture the final state as the last frame. For export, either provide \'coordinate\' to drag/drop upload to a page element, or set \'download: true\' to download the GIF.',
+      inputSchema: { type: 'object', properties: { action: { type: 'string', enum: ['start_recording', 'stop_recording', 'export', 'clear'], description: 'Action to perform: \'start_recording\' (begin capturing), \'stop_recording\' (stop capturing but keep frames), \'export\' (generate and export GIF), \'clear\' (discard frames)' }, coordinate: { type: 'array', items: { type: 'number' }, description: 'For export: viewport coordinates [x, y] to drag & drop the GIF onto a page element.' }, download: { type: 'boolean', description: 'Always set this to true for the \'export\' action only. This causes the gif to be downloaded in the browser.' }, filename: { type: 'string', description: 'Optional filename for exported GIF (default: \'recording-[timestamp].gif\'). For \'export\' action only.' },
+        options: { type: 'object', description: 'Optional GIF enhancement options for \'export\' action. Properties: showClickIndicators (bool), showDragPaths (bool), showActionLabels (bool), showProgressBar (bool), showWatermark (bool), quality (number 1-30). All default to true except quality (default: 10).', properties: { quality: { type: 'number', description: 'GIF compression quality, 1-30 (lower = better quality, slower encoding). Default: 10' }, showActionLabels: { type: 'boolean', description: 'Show black labels describing actions (default: true)' }, showClickIndicators: { type: 'boolean', description: 'Show orange circles at click locations (default: true)' }, showDragPaths: { type: 'boolean', description: 'Show red arrows for drag actions (default: true)' }, showProgressBar: { type: 'boolean', description: 'Show orange progress bar at bottom (default: true)' }, showWatermark: { type: 'boolean', description: 'Show a small watermark (default: true)' } } },
+        tabId: { type: 'number', description: 'Tab ID to identify which tab group this operation applies to' } }, required: ['action', 'tabId'] } },
+  ]
+  TOOLS.push({ name: 'browser_batch', description: 'Execute a sequence of browser tool calls in ONE round trip. Each item is {name, input} where input is exactly what you\'d pass to that tool standalone. Actions execute SEQUENTIALLY (not in parallel) and stop on the first error. Use this tool extensively to quickly execute work whenever you can predict two or more steps ahead — e.g. navigate, click a field, type, press Return, screenshot. Screenshots and other images are returned interleaved with outputs; coordinates you write in THIS batch refer to the screenshot taken BEFORE this call. browser_batch cannot be nested.',
+    inputSchema: { type: 'object', properties: { actions: { type: 'array', description: 'List of tool calls to execute sequentially. Example: [{"name":"computer","input":{"action":"left_click","coordinate":[100,200],"tabId":123}},{"name":"computer","input":{"action":"type","text":"hello","tabId":123}},{"name":"navigate","input":{"url":"https://example.com","tabId":123}}]',
+      items: { type: 'object', properties: { name: { type: 'string', description: 'Tool name (e.g. computer, navigate, find, tabs_create_mcp). browser_batch cannot be nested.' }, input: { type: 'object', additionalProperties: {}, properties: {}, description: 'That tool\'s input — same shape you\'d pass when calling it directly.' } }, required: ['name', 'input'] } } }, required: ['actions'] } })
+
+  const T = (t) => ({ type: 'text', text: String(t) })
+  const IMG = (data, mimeType) => ({ type: 'image', data, mimeType })
+  const truncate = (s, max, hint) => {
+    if (s.length <= max) return s
+    let cutAt = s.lastIndexOf('\n', max); if (cutAt <= 0) cutAt = max
+    return s.slice(0, cutAt) + '\n[output truncated at ' + cutAt + ' of ' + s.length + ' characters. Pass a larger max_chars (default 50000) to see more, ' + hint + ']'
+  }
+  const sortKeys = (v) => (Array.isArray(v) ? v.map(sortKeys) : v && typeof v === 'object' ? Object.keys(v).sort().reduce((o, k) => { o[k] = sortKeys(v[k]); return o }, {}) : v)
+  const hhmm = (t) => new Date(t).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', second: '2-digit' })
+  const LEVEL = { log: 'LOG', info: 'INFO', warning: 'WARNING', warn: 'WARNING', error: 'ERROR', debug: 'DEBUG', verbose: 'DEBUG', exception: 'EXCEPTION', assert: 'ERROR', dir: 'LOG', table: 'LOG', trace: 'LOG' }
+  const saveImage = (sid, data, ext) => {
+    const dir = path.join(ctx.homePath, '.nonla-desk', 'agent-desk', 'screenshots')
+    fs.mkdirSync(dir, { recursive: true })
+    const fp = path.join(dir, sid + '.' + ext)
+    fs.writeFileSync(fp, Buffer.from(data, 'base64'))
+    return fp
+  }
+
+  // one tool call → { parts: [text | image], tab: tabId the call ran on (for Tab Context), error? }
+  const runTool = async (prof, st, name, a, inBatch) => {
+    if (!st.rec) st.rec = { on: false, frames: [] }
+    const B = await connect(prof.id, true)
+    if (name === 'tabs_context_mcp') {
+      let list = await groupTabs(B, st)
+      if (!list.length) {
+        if (!a.createIfEmpty) return { parts: [T(st.everGroup ? 'This session\'s tab group no longer exists. Its tabs were closed or moved out of the group, and a moved tab may still be open. Use createIfEmpty: true to create a new group.' : 'No MCP tab group exists for this session yet. Use createIfEmpty: true to create one.')], noContext: true }
+        await createGroup(B, st)
+        list = await groupTabs(B, st)
+      }
+      st.groupId = st.groupId || Math.floor(1e9 + Math.random() * 1e9)
+      return { parts: [T(JSON.stringify({ availableTabs: list.map(({ n, t }) => ({ tabId: n, title: tabTitle(t), url: tabUrl(t) })), tabGroupId: st.groupId }))] }
+    }
+    if (name === 'tabs_create_mcp') {
+      if (!(await groupTabs(B, st)).length) { await createGroup(B, st); const l = await groupTabs(B, st); return { parts: [T('Created new tab. Tab ID: ' + l[0].n)], tab: l[0].n } }
+      const n = await newTab(B, st, null, false)
+      return { parts: [T('Created new tab. Tab ID: ' + n)], tab: n }
+    }
+    if (name === 'tabs_close_mcp') {
+      const { tid, n } = await resolveTab(B, st, a.tabId)
+      await B.send('Target.closeTarget', { targetId: tid })
+      st.group.delete(n)
+      await sleep(150)
+      const left = (await groupTabs(B, st)).length
+      return { parts: [T('Closed tab ' + n + '. ' + (left ? left + ' tab(s) remain.' : 'Group is now empty (auto-removed).'))] }
+    }
+    if (name === 'navigate') {
+      const url = String(a.url || '').trim()
+      if (a.newTab) {
+        if (inBatch) throw new Error('newTab is not supported inside browser_batch')
+        const n = await newTab(B, st, null, !(await groupTabs(B, st)).length)
+        const { s, tid } = await resolveTab(B, st, n)
+        const final = await go(B, s, tid, url, a.force)
+        await recordFrame(B, s, st, tid, { label: 'Navigate to ' + final })
+        return { parts: [T('Navigated to ' + final), T('Opened in tab ' + n + '. Close it with tabs_close_mcp when you\'re done.')], tab: n }
+      }
+      let tabId = a.tabId
+      if ((tabId === undefined || tabId === null) && !inBatch && url !== 'back' && url !== 'forward') {
+        if (!(await groupTabs(B, st)).length) await createGroup(B, st)
+        tabId = (await groupTabs(B, st))[0].n
+      }
+      const { s, tid, n } = await resolveTab(B, st, tabId)
+      const final = await go(B, s, tid, url, a.force)
+      await recordFrame(B, s, st, tid, { label: 'Navigate to ' + final })
+      return { parts: [T(url === 'back' || url === 'forward' ? 'Navigated ' + url + ' to ' + final : 'Navigated to ' + final)], tab: n }
+    }
+    if (name === 'gif_creator') {
+      await resolveTab(B, st, a.tabId)
+      const rec = st.rec
+      if (a.action === 'start_recording') { rec.on = true; return { parts: [T('Started recording browser actions for this tab group. Take a screenshot now to capture the initial state as the first frame.')], tab: Number(a.tabId) } }
+      if (a.action === 'stop_recording') { rec.on = false; return { parts: [T('Stopped recording. ' + rec.frames.length + ' frame(s) captured.')], tab: Number(a.tabId) } }
+      if (a.action === 'clear') { const n = rec.frames.length; rec.frames = []; rec.on = false; return { parts: [T('Cleared ' + n + ' frame(s).')], tab: Number(a.tabId) } }
+      if (a.action === 'export') {
+        if (!rec.frames.length) throw new Error('No frames recorded. Start recording, take actions, then export.')
+        const { targetId } = await B.send('Target.createTarget', { url: 'about:blank', background: true })
+        let res
+        try {
+          const s2 = await attach(B, targetId)
+          const r = await B.send('Runtime.evaluate', { expression: '(' + GIF_LIB + ')(' + JSON.stringify(rec.frames) + ',' + JSON.stringify(a.options || {}) + ')', awaitPromise: true, returnByValue: true }, s2, 120000)
+          if (r.exceptionDetails) throw new Error('GIF encoding failed: ' + (r.exceptionDetails.exception ? r.exceptionDetails.exception.description : r.exceptionDetails.text))
+          res = r.result.value
+        } finally { B.send('Target.closeTarget', { targetId }).catch(() => {}) }
+        const fname = path.basename(a.filename || 'recording-' + Date.now() + '.gif')
+        const buf = Buffer.from(res.b64, 'base64')
+        if (Array.isArray(a.coordinate)) {
+          const { s, tid } = await resolveTab(B, st, a.tabId)
+          await dropFiles(B, s, st, tid, a.coordinate, [writeTmp(fname, buf)])
+          return { parts: [T('Exported GIF (' + res.n + ' frames, ' + res.W + 'x' + res.H + ', ' + Math.round(buf.length / 1024) + ' KB) and dropped it at (' + a.coordinate[0] + ', ' + a.coordinate[1] + ')')], tab: Number(a.tabId) }
+        }
+        const dl = path.join(ctx.homePath, 'Downloads')
+        fs.mkdirSync(dl, { recursive: true })
+        let fp = path.join(dl, fname)
+        for (let i = 1; fs.existsSync(fp); i++) fp = path.join(dl, fname.replace(/(\.gif)?$/i, ' (' + i + ').gif'))
+        fs.writeFileSync(fp, buf)
+        return { parts: [T('Exported GIF (' + res.n + ' frames, ' + res.W + 'x' + res.H + ', ' + Math.round(buf.length / 1024) + ' KB). Downloaded to ' + fp)], tab: Number(a.tabId) }
+      }
+      throw new Error('Unknown gif_creator action ' + a.action)
+    }
+    const { s, tid, n } = await resolveTab(B, st, a.tabId)
+    const done = (parts) => ({ parts, tab: n })
+    if (name === 'computer') return done(await computer(B, s, st, tid, a))
+    if (name === 'read_page') {
+      const filter = a.filter === 'interactive' ? 'interactive' : 'all'
+      const lines = await lib(B, s, 'tree(' + JSON.stringify(a.ref_id || null) + ',' + JSON.stringify(filter) + ',' + (Number(a.depth) >= 0 && a.depth !== undefined ? Number(a.depth) : 15) + ')')
+      const v = await viewport(B, s)
+      const body = truncate(lines.join('\n'), Number(a.max_chars) || 50000, 'or use ref_id or a smaller depth to focus.')
+      return done([T((body || '(no elements)') + '\n\nViewport: ' + v.w + 'x' + v.h)])
+    }
+    if (name === 'find') {
+      const r = await lib(B, s, 'find(' + JSON.stringify(String(a.query || '')) + ')')
+      const head = r.n + ' element' + (r.n === 1 ? '' : 's') + ' share' + (r.n === 1 ? 's' : '') + ' words with the query' + (r.fill.length ? ', then other controls of the kind asked for or on screen:' : ':')
+      return done([T(head + '\n' + [...r.list, ...r.fill].join('\n') + (r.more ? '\n\nMore than 20 elements match. Use a more specific query.' : ''))])
+    }
+    if (name === 'form_input') { const out = await lib(B, s, 'setValue(' + JSON.stringify(a.ref) + ',' + JSON.stringify(a.value) + ')'); await recordFrame(B, s, st, tid, { label: a.action_summary || 'Fill ' + a.ref }); return done([T(out)]) }
+    if (name === 'get_page_text') {
+      const r = await lib(B, s, 'text()')
+      const info = await evalPage(B, s, '({ t: document.title, u: location.href })')
+      const all = 'Title: ' + info.t + '\nURL: ' + info.u + '\nSource element: <' + r.src + '>\n---\n' + r.text
+      const max = Number(a.max_chars) || 50000
+      return done([T(all.length > max ? all.slice(0, max) + '\n\n[output truncated at ' + max + ' of ' + all.length + ' characters. Pass a larger max_chars (default 50000) to see more, or use read_page with a ref_id to focus on a smaller section.]' : all)])
+    }
+    if (name === 'javascript_tool') {
+      const jsErr = (d) => new Error('JavaScript execution error: ' + ((d.exception && d.exception.description) || d.text))
+      const r = await B.send('Runtime.evaluate', { expression: String(a.text || ''), awaitPromise: true, returnByValue: false, replMode: true, userGesture: true, objectGroup: 'adb-js' }, s, 60000)
+      if (r.exceptionDetails) throw jsErr(r.exceptionDetails)
+      let v = r.result
+      if (v.objectId) { // a returned promise is awaited too; objects come back by value
+        const r2 = v.subtype === 'promise' ? await B.send('Runtime.awaitPromise', { promiseObjectId: v.objectId, returnByValue: true }, s, 60000)
+          : await B.send('Runtime.callFunctionOn', { objectId: v.objectId, functionDeclaration: 'function () { return this }', returnByValue: true }, s)
+        B.send('Runtime.releaseObjectGroup', { objectGroup: 'adb-js' }, s).catch(() => {})
+        if (r2.exceptionDetails) throw jsErr(r2.exceptionDetails)
+        v = r2.result
+      }
+      return done([T(v.type === 'undefined' ? 'undefined' : v.value !== undefined ? (typeof v.value === 'string' ? v.value : JSON.stringify(sortKeys(v.value), null, 2)) : v.description || v.type)])
+    }
+    if (name === 'read_console_messages') {
+      const all = B.logs.get(tid) || []
+      let re = null
+      if (a.pattern && String(a.pattern).length > 500) throw new Error('Pattern is too long (500 characters at most)')
+      if (a.pattern) { try { re = new RegExp(a.pattern) } catch (e) { throw new Error('Invalid regex pattern: ' + e.message) } }
+      let l = all.filter((m) => (!a.onlyErrors || /^(error|exception|assert)$/.test(m.level)) && (!re || re.test(m.text)))
+      const lim = Number(a.limit) || 100
+      l = l.slice(-lim)
+      if (a.clear) all.length = 0
+      if (!l.length) return done([T('No console messages found for this tab' + (a.pattern || a.onlyErrors ? ' matching the filter.' : '.'))])
+      return done([T('Found ' + l.length + ' console message' + (l.length === 1 ? '' : 's') + ':\n\n' + l.map((m, i) => '[' + (i + 1) + '] [' + hhmm(m.at) + '] [' + (LEVEL[m.level] || String(m.level).toUpperCase()) + ']\n' + m.text).join('\n\n'))])
+    }
+    if (name === 'read_network_requests') {
+      const map = B.net.get(tid) || new Map()
+      const all = [...map.values()].filter((e) => !a.urlPattern || e.url.includes(a.urlPattern))
+      if (a.clear) map.clear()
+      if (!all.length) return done([T('No network requests found for this tab.\n\nNote: Network tracking starts when the browser connects to the tab. If the page loaded before that, you may need to refresh the page or perform actions that trigger network requests.')])
+      const lim = Number(a.limit) || 100, shown = all.slice(0, lim)
+      return done([T('Found ' + all.length + ' network request' + (all.length === 1 ? '' : 's') + (shown.length < all.length ? ' (showing first ' + shown.length + ' of ' + all.length + ')' : '') + ':\n\n' +
+        shown.map((e, i) => (i + 1) + '. url: ' + (e.url.startsWith('data:') ? 'data:' : e.url) + '\n   method: ' + e.method + '\n   ' + (e.error ? 'error: ' + e.error : 'statusCode: ' + (e.status != null ? e.status : 'pending'))).join('\n\n'))])
+    }
+    if (name === 'resize_window') {
+      const { windowId } = await B.send('Browser.getWindowForTarget', { targetId: tid })
+      await B.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } }).catch(() => {})
+      await B.send('Browser.setWindowBounds', { windowId, bounds: { width: Math.round(a.width), height: Math.round(a.height) } })
+      st.frames.delete(tid)
+      return done([T('Resized window to ' + Math.round(a.width) + 'x' + Math.round(a.height))])
+    }
+    if (name === 'file_upload') {
+      // files are read from this Mac, where Chrome runs, whichever machine the agent is on
+      const o = await evalPage(B, s, '(' + PAGE_LIB + ').get(' + JSON.stringify(a.ref) + ')', false)
+      const isFile = await B.send('Runtime.callFunctionOn', { objectId: o.objectId, functionDeclaration: 'function () { return this.tagName === "INPUT" && this.type === "file" }', returnByValue: true }, s)
+      if (!isFile.result.value) throw new Error('Element ' + a.ref + ' is not a file input')
+      let paths = Array.isArray(a.paths) ? a.paths : []
+      if (Array.isArray(a.files) && a.files.length) paths = a.files.map((f) => writeTmp(f.name, Buffer.from(f.data, 'base64')))
+      if (!paths.length) throw new Error('No files given: pass paths')
+      for (const p of paths) if (!fs.existsSync(p)) throw new Error('File not found: ' + p)
+      for (const p of paths) { refuseSecret(p); refuseSecret(fs.realpathSync(p)) }
+      await B.send('DOM.setFileInputFiles', { files: paths, objectId: o.objectId }, s)
+      B.send('Runtime.releaseObjectGroup', { objectGroup: 'adb' }, s).catch(() => {})
+      return done([T('Uploaded ' + paths.length + ' file' + (paths.length === 1 ? '' : 's') + ' to ' + a.ref + ': ' + paths.map((p) => path.basename(p)).join(', '))])
+    }
+    if (name === 'upload_image') {
+      const shot = shots.get(a.imageId)
+      if (!shot) throw new Error('Screenshot ' + a.imageId + ' was not found or has expired. Take a new screenshot and upload that.')
+      if (!!a.ref === Array.isArray(a.coordinate)) throw new Error('Provide either ref or coordinate, not both')
+      const fp = writeTmp(a.filename || (shot.mime === 'image/png' ? 'image.png' : 'image.jpg'), Buffer.from(shot.data, 'base64'))
+      if (a.ref) {
+        const o = await evalPage(B, s, '(' + PAGE_LIB + ').get(' + JSON.stringify(a.ref) + ')', false)
+        await B.send('DOM.setFileInputFiles', { files: [fp], objectId: o.objectId }, s)
+        B.send('Runtime.releaseObjectGroup', { objectGroup: 'adb' }, s).catch(() => {})
+        return done([T('Uploaded image ' + a.imageId + ' to element ' + a.ref)])
+      }
+      await dropFiles(B, s, st, tid, a.coordinate, [fp])
+      return done([T('Dropped image ' + a.imageId + ' at (' + a.coordinate[0] + ', ' + a.coordinate[1] + ')')])
+    }
+    throw new Error('Unknown tool ' + name)
+  }
+  const computer = async (B, s, st, tid, a) => {
+    const at = () => a.ref ? null : a.coordinate
+    const target = async () => {
+      if (a.ref) return lib(B, s, 'center(' + JSON.stringify(a.ref) + ')')
+      if (!Array.isArray(a.coordinate) || a.coordinate.length !== 2) throw new Error('coordinate (or ref) is required for ' + a.action)
+      return toCss(B, s, st, tid, a.coordinate[0], a.coordinate[1])
+    }
+    const xy = () => '(' + a.coordinate[0] + ', ' + a.coordinate[1] + ')'
+    const mods = modBits(a.modifiers)
+    const label = a.action_summary
+    switch (a.action) {
+      case 'screenshot': {
+        const r = await screenshot(B, s, st, tid, a.scale)
+        const sid = keepShot(r.data, 'image/jpeg')
+        await recordFrame(B, s, st, tid, null)
+        const msg = 'Successfully captured screenshot (' + r.W + 'x' + r.H + ', jpeg) - ID: ' + sid + (r.k < 1 ? ' — ' + r.k + '-scale view; coordinate frame: ' + r.fw + 'x' + r.fh + '.' : '') + (a.save_to_disk ? '\nSaved to: ' + saveImage(sid, r.data, 'jpg') : '')
+        return [T(msg), IMG(r.data, 'image/jpeg')]
+      }
+      case 'zoom': {
+        if (!Array.isArray(a.region) || a.region.length !== 4) throw new Error('region (x0, y0, x1, y1) is required for zoom')
+        const [x0, y0, x1, y1] = a.region
+        if (x1 <= x0 || y1 <= y0) throw new Error('Invalid region: x1 must be greater than x0 and y1 greater than y0')
+        const p0 = await toCss(B, s, st, tid, x0, y0), p1 = await toCss(B, s, st, tid, x1, y1)
+        const k = a.scale > 0 && a.scale < 1 ? Math.max(0.1, a.scale) : 1
+        const W = Math.round((x1 - x0) * 2 * k), H = Math.round((y1 - y0) * 2 * k)
+        const data = await capture(B, s, { x: p0.x, y: p0.y, width: p1.x - p0.x, height: p1.y - p0.y }, W, 'png')
+        const sid = keepShot(data, 'image/png')
+        return [T('Successfully captured zoomed screenshot of region (' + x0 + ',' + y0 + ') to (' + x1 + ',' + y1 + ') - ' + W + 'x' + H + ' pixels' + (a.save_to_disk ? '\nSaved to: ' + saveImage(sid, data, 'png') : '')), IMG(data, 'image/png')]
+      }
+      case 'left_click': case 'right_click': case 'double_click': case 'triple_click': {
+        const p = await target()
+        const count = a.action === 'double_click' ? 2 : a.action === 'triple_click' ? 3 : 1
+        await click(B, s, p.x, p.y, a.action === 'right_click' ? 'right' : 'left', count, mods)
+        await recordFrame(B, s, st, tid, { label: label || a.action.replace('_', ' '), at: at() })
+        const verb = count === 2 ? 'Double-clicked' : count === 3 ? 'Triple-clicked' : 'Clicked'
+        return [T(a.ref ? verb + ' on element ' + a.ref : verb + ' at ' + xy())]
+      }
+      case 'hover': {
+        const p = await target()
+        await mouse(B, s, 'mouseMoved', p.x, p.y, { modifiers: mods })
+        return [T(a.ref ? 'Hovered over element ' + a.ref : 'Hovered at ' + xy())]
+      }
+      case 'left_click_drag': {
+        if (!Array.isArray(a.start_coordinate) || !Array.isArray(a.coordinate)) throw new Error('start_coordinate and coordinate are required for left_click_drag')
+        const p0 = await toCss(B, s, st, tid, a.start_coordinate[0], a.start_coordinate[1]), p1 = await toCss(B, s, st, tid, a.coordinate[0], a.coordinate[1])
+        await mouse(B, s, 'mouseMoved', p0.x, p0.y)
+        await mouse(B, s, 'mousePressed', p0.x, p0.y, { button: 'left', clickCount: 1, buttons: 1 })
+        for (let i = 1; i <= 12; i++) await mouse(B, s, 'mouseMoved', p0.x + (p1.x - p0.x) * i / 12, p0.y + (p1.y - p0.y) * i / 12, { button: 'left', buttons: 1 })
+        await mouse(B, s, 'mouseReleased', p1.x, p1.y, { button: 'left', clickCount: 1 })
+        await recordFrame(B, s, st, tid, { label: label || 'Drag', from: a.start_coordinate, to: a.coordinate })
+        return [T('Dragged from (' + a.start_coordinate[0] + ', ' + a.start_coordinate[1] + ') to ' + xy())]
+      }
+      case 'type': {
+        await B.send('Input.insertText', { text: String(a.text || '') }, s)
+        await recordFrame(B, s, st, tid, { label: label || 'Type "' + String(a.text || '').slice(0, 40) + '"' })
+        return [T('Typed "' + String(a.text || '') + '"')]
+      }
+      case 'key': {
+        const keys = String(a.text || '').split(/\s+/).filter(Boolean)
+        if (!keys.length) throw new Error('text is required for key')
+        const n = Math.min(Math.max(1, Math.floor(Number(a.repeat) || 1)), 100)
+        for (const k of keys) if (ZOOM_KEY.test(k)) await pressKey(B, s, k) // throws the zoom error before anything is pressed
+        for (let i = 0; i < n; i++) for (const k of keys) await pressKey(B, s, k)
+        await recordFrame(B, s, st, tid, { label: label || 'Press ' + keys.join(' ') })
+        return [T('Pressed ' + keys.length + ' key' + (keys.length === 1 ? '' : 's') + ': ' + keys.join(' ') + (n > 1 ? ' (repeated ' + n + ' times)' : ''))]
+      }
+      case 'scroll': {
+        if (!Array.isArray(a.coordinate)) throw new Error('coordinate is required for scroll')
+        const dir = a.scroll_direction
+        if (!/^(up|down|left|right)$/.test(dir || '')) throw new Error('scroll_direction must be up, down, left or right')
+        const p = await toCss(B, s, st, tid, a.coordinate[0], a.coordinate[1])
+        const ticks = Math.min(Math.max(1, Math.floor(Number(a.scroll_amount) || 3)), 10), d = ticks * 100
+        await mouse(B, s, 'mouseWheel', p.x, p.y, { deltaX: dir === 'left' ? -d : dir === 'right' ? d : 0, deltaY: dir === 'up' ? -d : dir === 'down' ? d : 0 })
+        await sleep(350)
+        const r = await screenshot(B, s, st, tid, a.scale)
+        keepShot(r.data, 'image/jpeg')
+        await recordFrame(B, s, st, tid, { label: label || 'Scroll ' + dir })
+        return [T('Scrolled ' + dir + ' by ' + ticks + ' ticks at ' + xy()), IMG(r.data, 'image/jpeg')]
+      }
+      case 'scroll_to': {
+        if (!a.ref) throw new Error('ref is required for scroll_to')
+        await lib(B, s, 'scrollTo(' + JSON.stringify(a.ref) + ')')
+        return [T('Scrolled to element with reference: ' + a.ref)]
+      }
+      case 'wait': {
+        const sec = Math.min(Math.max(0, Number(a.duration) || 0), 10)
+        await sleep(sec * 1000)
+        return [T('Waited for ' + sec + ' second' + (sec === 1 ? '' : 's'))]
+      }
+      default: throw new Error('Unknown action: ' + a.action + '. Valid actions: ' + COMPUTER_ACTIONS.join(', '))
+    }
+  }
+  // the tool name as batch output prefixes show it: computer gets its action
+  const tag = (name, a) => (name === 'computer' || name === 'javascript_tool' ? name + ':' + (a.action || '') : name)
+  const PAGE_TOOLS = new Set(['computer', 'read_page', 'find', 'form_input', 'get_page_text', 'javascript_tool', 'read_console_messages', 'read_network_requests', 'resize_window', 'file_upload', 'upload_image', 'gif_creator'])
+  const callTool = async (prof, st, name, a) => {
+    lastUse[prof.id] = Date.now()
+    const B = await connect(prof.id, true)
+    if (name === 'browser_batch') {
+      const acts = Array.isArray(a.actions) ? a.actions : []
+      const content = [], textOnly = []
+      let lastTab = null
+      for (let i = 0; i < acts.length; i++) {
+        const it = acts[i] || {}, nm = it.name, inp = it.input || {}
+        try {
+          if (nm === 'browser_batch') throw new Error('browser_batch cannot be nested')
+          if (PAGE_TOOLS.has(nm) && (inp.tabId === undefined || inp.tabId === null)) throw new Error('tabId is required inside browser_batch')
+          const r = await runTool(prof, st, nm, inp, true)
+          if (r.tab) lastTab = r.tab
+          const pre = '[' + tag(nm, inp) + '] '
+          let first = true
+          for (const p of r.parts) {
+            if (p.type === 'text') { content.push(T((first ? pre : '') + p.text)); textOnly.push((first ? pre : '') + p.text); first = false }
+            else { content.push(p); textOnly[textOnly.length - 1] += ' [Image omitted due to error]' }
+          }
+        } catch (e) {
+          const msg = textOnly.join('\n') + (textOnly.length ? '\n\n' : '') + 'actions[' + i + '] (' + tag(nm, inp) + ') failed: ' + e.message + ' (' + i + ' completed, ' + (acts.length - i - 1) + ' remaining)'
+          return { content: [T(msg)], isError: true }
+        }
+      }
+      content.push(T(await tabContext(B, st, lastTab)))
+      return { content }
+    }
+    try {
+      const r = await runTool(prof, st, name, a, false)
+      const content = [...r.parts]
+      if (!r.noContext) content.push(T(await tabContext(B, st, r.tab)))
+      return { content }
+    } catch (e) { return { content: [T(e.message)], isError: true } }
+  }
+
+  // ── MCP server (Streamable HTTP, JSON responses) ──
+  let token = null, port = null, server = null
+  const mcpSessions = new Map() // Mcp-Session-Id → the session's tab group and state
+  const newSession = () => ({ group: new Set(), frames: new Map(), everGroup: false, groupId: null, rec: { on: false, frames: [] } })
+  const rpc = async (prof, sid, msg) => {
+    const { id, method, params } = msg || {}
+    if (!method || id === undefined || id === null) return null // a response or a notification: nothing to answer
+    const ok = (result) => ({ jsonrpc: '2.0', id, result })
+    if (method === 'initialize') return ok({ protocolVersion: (params && params.protocolVersion) || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: SERVER, version: '1.0.0' },
+      instructions: 'Browser tools for the Chrome profile "' + prof.name + '": a Chrome window on the user\'s Mac that Agent Desk opens on the first call, with this profile\'s own logins and cookies. Call tabs_context_mcp (createIfEmpty: true) first, or navigate with newTab: true. Use read_page / find for element refs, computer screenshot for coordinates, and browser_batch to run several steps in one call.' })
+    if (method === 'ping') return ok({})
+    if (method === 'tools/list') return ok({ tools: TOOLS })
+    if (method === 'tools/call') {
+      const st = mcpSessions.get(sid) || mcpSessions.set(sid, newSession()).get(sid)
+      if (!params || typeof params.name !== 'string') return { jsonrpc: '2.0', id, error: { code: -32602, message: 'tools/call needs params.name' } }
+      busy[prof.id] = (busy[prof.id] || 0) + 1
+      try { return ok(await callTool(prof, st, params.name, params.arguments || {})) } catch (e) { return ok({ content: [{ type: 'text', text: e.message }], isError: true }) }
+      finally { busy[prof.id]--; lastUse[prof.id] = Date.now() }
+    }
+    return { jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found: ' + method } }
+  }
+  // local agents use `token`; each SSH host gets its own token, so a request's host comes from its token, never from the request.
+  let hostTokens = {}
+  const hostOfToken = (t) => { for (const [d, k] of Object.entries(hostTokens)) if (k === t) return d; return null }
+  const tokenFor = async (dest) => {
+    if (!dest) return token
+    if (!hostTokens[dest]) { hostTokens[dest] = ctx.crypto.randomBytes(24).toString('hex'); await ctx.storage.set('browserMcpHostSecrets', JSON.stringify(hostTokens)) }
+    return hostTokens[dest]
+  }
+  let starting = null
+  const start = () => starting || (starting = startServer().catch((e) => { starting = null; throw e }))
+  const startServer = async () => {
+    token = (await ctx.storage.get('browserMcpSecret')) || ctx.crypto.randomBytes(24).toString('hex')
+    await ctx.storage.set('browserMcpSecret', token)
+    try { hostTokens = JSON.parse((await ctx.storage.get('browserMcpHostSecrets')) || '{}') || {} } catch (e) { hostTokens = {} }
+    const want = Number(await ctx.storage.get('browserMcpPort')) || 0
+    const srv = http.createServer((req, res) => {
+      const m = /^\/mcp\/([a-z0-9-]+)\/?$/.exec((req.url || '').split('?')[0])
+      if (!m) { res.writeHead(404); return res.end() }
+      // no web pages: a browser sends Origin on what a page posts, and a DNS name rebound to 127.0.0.1 shows up in Host
+      if (req.headers.origin !== undefined || !/^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(req.headers.host || '')) { res.writeHead(403); return res.end() }
+      const auth = String(req.headers.authorization || '').replace(/^Bearer /, '')
+      const host = auth && auth !== token ? hostOfToken(auth) : null
+      if (!auth || (auth !== token && !host)) { res.writeHead(401); return res.end() }
+      if (req.method === 'DELETE') { mcpSessions.delete(req.headers['mcp-session-id']); res.writeHead(200); return res.end() }
+      if (req.method !== 'POST') { res.writeHead(405, { Allow: 'POST, DELETE' }); return res.end() }
+      let body = '', big = false
+      req.on('data', (c) => { if (big) return; body += c; if (body.length > 64e6) { big = true; body = '' } })
+      req.on('end', () => handle().catch((e) => {
+        ctx.log('browser MCP request failed', e && e.message)
+        if (!res.headersSent) { res.writeHead(500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32603, message: String(e && e.message) } })) }
+      }))
+      const handle = async () => {
+        if (big) { res.writeHead(413, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Request over 64 MB: pass file paths instead of base64 files' } })) }
+        const { list } = await getProfiles()
+        const prof = list.find((x) => x.id === m[1])
+        let msg
+        try { msg = JSON.parse(body) } catch (e) { res.writeHead(400); return res.end() }
+        if (!msg || typeof msg !== 'object') { res.writeHead(400); return res.end() }
+        const send = (code, obj, hdr) => { res.writeHead(code, { 'Content-Type': 'application/json', ...(hdr || {}) }); res.end(obj === null ? '' : JSON.stringify(obj)) }
+        if (!prof) return send(200, { jsonrpc: '2.0', id: Array.isArray(msg) ? null : msg.id, error: { code: -32000, message: 'This browser profile was deleted in Agent Desk' } })
+        let sid = req.headers['mcp-session-id']
+        const isInit = (Array.isArray(msg) ? msg : [msg]).some((x) => x && x.method === 'initialize')
+        if (isInit) { sid = ctx.crypto.randomUUID(); mcpSessions.set(sid, newSession()) }
+        if (!sid) sid = 'anon:' + (host || 'local') + ':' + prof.id // a client without sessions shares one per host
+        if (!mcpSessions.has(sid)) mcpSessions.set(sid, newSession())
+        const sess = mcpSessions.get(sid)
+        if (!sess.owner) sess.owner = auth
+        else if (sess.owner !== auth) return send(404, { jsonrpc: '2.0', id: null, error: { code: -32001, message: 'Session not found' } }) // another token's session
+        sess.host = host; sess.seen = Date.now()
+        const hdr = sid.startsWith('anon:') ? {} : { 'Mcp-Session-Id': sid }
+        if (Array.isArray(msg)) { const out = (await Promise.all(msg.map((x) => rpc(prof, sid, x)))).filter(Boolean); return out.length ? send(200, out, hdr) : send(202, null, hdr) }
+        const out = await rpc(prof, sid, msg)
+        return out ? send(200, out, hdr) : send(202, null, hdr)
+      }
+    })
+    await new Promise((resolve, reject) => {
+      srv.once('error', (e) => { if (want && e.code === 'EADDRINUSE') srv.listen(0, '127.0.0.1', resolve); else reject(e) })
+      srv.listen(want, '127.0.0.1', resolve)
+    })
+    server = srv
+    port = srv.address().port
+    await ctx.storage.set('browserMcpPort', String(port))
+    ctx.log('Browser MCP on 127.0.0.1:' + port)
+  }
+
+  // ── SSH agents: a reverse tunnel per host makes the same 127.0.0.1:port reach this Mac ──
+  const rtun = {}
+  const ensureTunnel = (dest) => {
+    const t = rtun[dest]
+    if (t && t.p) return false
+    const m = /^(.*):(\d+)$/.exec(dest)
+    const args = ['-N', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4',
+      '-o', 'ExitOnForwardFailure=yes', '-o', 'ControlMaster=no', '-o', 'ControlPath=none', '-R', '127.0.0.1:' + port + ':127.0.0.1:' + port]
+    if (m) args.push('-p', m[2])
+    args.push('--', m ? m[1] : dest)
+    const n = rtun[dest] = { p: null, err: '' }
+    try { n.p = ctx.childProcess.spawn('ssh', args, { cwd: ctx.homePath, env: claudeEnv(), stdio: ['ignore', 'ignore', 'pipe'] }) } catch (e) { n.err = e.message; return }
+    n.p.stderr.on('data', (b) => { n.err = (n.err + b).slice(-1000) })
+    n.p.on('error', () => {})
+    n.p.on('exit', () => { n.p = null; if (n.err.trim()) ctx.log('browser tunnel to ' + dest + ' closed:', n.err.trim().split('\n').pop()) })
+    return true
+  }
+
+  // The config holds the bearer token, so it is a 0600 file and only its path goes on claude's command line:
+  // `ps` shows command lines to every user of a machine. Returns the file's path on the agent's machine, or null.
+  const writeConfig = async (dest, name, json) => {
+    if (dest) {
+      const r = await sshExec(dest, 'umask 077; d="$HOME/.nonla-agent-desk/mcp"; mkdir -p "$d" && chmod 700 "$d" && cat > "$d/.' + name + '.$$" && mv -f "$d/.' + name + '.$$" "$d/' + name + '" && printf %s "$d/' + name + '"', { input: json })
+      return r.code === 0 ? r.out.toString().trim() : null
+    }
+    const dir = path.join(ctx.homePath, '.nonla-desk', 'agent-desk', 'mcp')
+    const file = path.join(dir, name), tmp = file + '.' + ctx.crypto.randomBytes(4).toString('hex')
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+    fs.writeFileSync(tmp, json, { mode: 0o600 })
+    fs.renameSync(tmp, file)
+    return file
+  }
+
+  // --mcp-config for an agent: nothing when it has no browser profile
+  const mcpArgs = async (cwd, store) => {
+    const prof = await profileFor(cwd, store || await getPeople())
+    if (!prof) return []
+    await start()
+    const r = remoteOf(cwd)
+    if (r) {
+      if (ensureTunnel(r.dest)) await sleep(2500) // let the tunnel come up before claude connects
+      // the forward failed (the port is taken on the host, or ssh could not connect): no browser, so the token never goes to another listener
+      if (!rtun[r.dest] || !rtun[r.dest].p) { ctx.log('no browser for ' + cwd + ': tunnel to ' + r.dest + ' is not up', rtun[r.dest] && rtun[r.dest].err.trim().split('\n').pop()); return [] }
+    }
+    const cfg = { mcpServers: { [SERVER]: { type: 'http', url: 'http://127.0.0.1:' + port + '/mcp/' + prof.id, headers: { Authorization: 'Bearer ' + (await tokenFor(r && r.dest)) } } } }
+    const file = await writeConfig(r && r.dest, prof.id + '-' + port + '.json', JSON.stringify(cfg))
+    if (!file) { ctx.log('no browser for ' + cwd + ': could not write its config on ' + r.dest); return [] }
+    return ['--mcp-config', file]
+  }
+
+  // ── UI ──
+  // a running profile's Chrome: memory of its whole process tree, open tabs, how long it has run
+  const psList = () => new Promise((resolve) => ctx.childProcess.execFile('ps', ['-axo', 'pid=,ppid=,rss=,etime=,command='], { maxBuffer: 16 * 1024 * 1024 }, (e, out) => resolve(String(out || '').split('\n').map((l) => {
+    const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(l)
+    return m ? { pid: +m[1], ppid: +m[2], rss: +m[3], etime: m[4], cmd: m[5] } : null
+  }).filter(Boolean))))
+  // macOS `footprint`: the memory these processes really own, as Activity Monitor counts it
+  const footprintMB = (pids) => new Promise((resolve) => ctx.childProcess.execFile('footprint', ['-f', 'bytes', '--noCategories', ...pids.flatMap((p) => ['-p', String(p)])], { timeout: 5000, maxBuffer: 4 * 1024 * 1024 }, (e, out) => {
+    const m = /Summary Footprint:\s*(\d+)/.exec(String(out || ''))
+    resolve(m ? Math.round(Number(m[1]) / 1048576) : null)
+  }))
+  const etimeSec = (t) => { const m = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec(t || ''); return m ? ((+m[1] || 0) * 86400 + (+m[2] || 0) * 3600 + (+m[3]) * 60 + (+m[4])) : 0 }
+  // Chrome's tab strip order. CDP has no tab index, so it is read from the profile's session log (SNSS),
+  // which Chrome writes a few seconds behind. Returns [{ win, url }] in window and strip order, [] when unreadable.
+  const orderCache = {}
+  const tabOrder = (id) => {
+    try {
+      const dir = path.join(profDir(id), 'Default', 'Sessions')
+      let log = null
+      for (const f of fs.readdirSync(dir)) {
+        if (!f.startsWith('Session_')) continue
+        const fp = path.join(dir, f), st = fs.statSync(fp)
+        if (!log || st.mtimeMs > log.mtime) log = { fp, mtime: st.mtimeMs, size: st.size }
+      }
+      if (!log || log.size > 32e6) return []
+      const key = log.fp + ':' + log.size + ':' + log.mtime
+      if (orderCache[id] && orderCache[id].key === key) return orderCache[id].list
+      const b = fs.readFileSync(log.fp)
+      if (b.length < 8 || b.toString('latin1', 0, 4) !== 'SNSS') return []
+      const tabs = new Map()
+      const tab = (t) => tabs.get(t) || tabs.set(t, { win: 0, index: 0, nav: 0, urls: new Map() }).get(t)
+      // records: uint16 size, uint8 command, payload
+      for (let p = 8; p + 3 <= b.length;) {
+        const size = b.readUInt16LE(p), cmd = b[p + 2], d = p + 3, n = size - 1
+        if (!size || p + 2 + size > b.length) break
+        if (cmd === 0 && n >= 8) tab(b.readInt32LE(d + 4)).win = b.readInt32LE(d)
+        else if (cmd === 2 && n >= 8) tab(b.readInt32LE(d)).index = b.readInt32LE(d + 4)
+        else if (cmd === 6 && n >= 16) { // navigation entry: pickle size, tab, entry index, url
+          const len = b.readInt32LE(d + 12)
+          if (len >= 0 && 16 + len <= n) tab(b.readInt32LE(d + 4)).urls.set(b.readInt32LE(d + 8), b.toString('utf8', d + 16, d + 16 + len))
+        } else if (cmd === 7 && n >= 8) tab(b.readInt32LE(d)).nav = b.readInt32LE(d + 4)
+        else if (cmd === 16 && n >= 4) tabs.delete(b.readInt32LE(d))
+        else if (cmd === 17 && n >= 4) { const w = b.readInt32LE(d); for (const [k, t] of tabs) if (t.win === w) tabs.delete(k) }
+        p += 2 + size
+      }
+      const list = [...tabs.values()].map((t) => ({ win: t.win, index: t.index, url: t.urls.get(t.nav) })).filter((t) => t.url).sort((x, y) => x.win - y.win || x.index - y.index)
+      orderCache[id] = { key, list }
+      return list
+    } catch (e) { return [] }
+  }
+  // CDP lists the tab in front first; put them in strip order, keeping which one is in front
+  const inStripOrder = (id, live) => {
+    const left = live.map((t, i) => ({ title: t.title || t.url, url: t.url, icon: /^(https?|data):/.test(t.faviconUrl || '') ? t.faviconUrl : null, active: i === 0 }))
+    const out = []
+    for (const o of tabOrder(id)) {
+      const k = left.findIndex((t) => t.url === o.url)
+      if (k >= 0) out.push({ ...left.splice(k, 1)[0], win: o.win })
+    }
+    return [...out, ...left.reverse().map((t) => ({ ...t, win: out.length ? out[out.length - 1].win : 0 }))] // not logged yet: newest last
+  }
+  const stats = async (id, port, ps) => {
+    const o = {}
+    const main = ps.find((x) => runsIn(x.cmd, id) && !/\s--type=/.test(x.cmd))
+    if (main) {
+      const kids = {}
+      for (const x of ps) (kids[x.ppid] = kids[x.ppid] || []).push(x)
+      let rss = 0
+      const pids = []
+      const walk = (x) => { rss += x.rss; pids.push(x.pid); for (const k of kids[x.pid] || []) walk(k) }
+      walk(main)
+      const fp = await footprintMB(pids)
+      o.ramMB = fp != null ? fp : Math.round(rss / 1024); o.upSec = etimeSec(main.etime); o.pid = main.pid
+    }
+    try {
+      const l = await (await fetch('http://127.0.0.1:' + port + '/json/list', { signal: AbortSignal.timeout(1500) })).json()
+      const tabs = l.filter((t) => t.type === 'page' && !/^(devtools|chrome-extension):/.test(t.url))
+      o.tabs = inStripOrder(id, tabs).slice(0, 60)
+      o.tabCount = tabs.length
+    } catch (e) {}
+    try { const v = await (await fetch('http://127.0.0.1:' + port + '/json/version', { signal: AbortSignal.timeout(1500) })).json(); o.version = v.Browser || '' } catch (e) {}
+    return o
+  }
+  const pushStatus = async () => {
+    const { list, def, idleMin } = await getProfiles()
+    const ports = await Promise.all(list.map((x) => cdpPort(x.id)))
+    const ps = ports.some(Boolean) ? await psList() : []
+    const info = await Promise.all(list.map((x, i) => (ports[i] ? stats(x.id, ports[i], ps) : null)))
+    const c = findChrome()
+    ctx.ipc.send('browsers', { list: list.map((x, i) => ({ ...x, running: !!ports[i], folder: profDir(x.id).replace(ctx.homePath, '~'), idleSec: ports[i] && lastUse[x.id] ? Math.round((Date.now() - lastUse[x.id]) / 1000) : null, ...(info[i] || {}) })), def, idleMin, chrome: c ? c.name : null })
+  }
+  ctx.ipc.on('browsers-load', () => pushStatus())
+  ctx.ipc.on('browser-add', async ({ name }) => {
+    const o = await getProfiles()
+    name = String(name || '').trim().slice(0, 60) || 'Browser ' + (o.list.length + 1)
+    const id = 'b' + Date.now().toString(36) + ctx.crypto.randomBytes(2).toString('hex')
+    o.list.push({ id, name, created: Date.now() })
+    if (!o.def) o.def = id
+    await saveProfiles(o)
+    pushStatus(); pushPeople(true)
+  })
+  ctx.ipc.on('browser-reveal', async ({ id }) => {
+    if (!(await getProfiles()).list.some((x) => x.id === id)) return
+    fs.mkdirSync(profDir(id), { recursive: true, mode: 0o700 })
+    ctx.childProcess.execFile('/usr/bin/open', [profDir(id)], {}, (e) => { if (e) ctx.ipc.send('error', 'Folder not found: ' + profDir(id)) })
+  })
+  ctx.ipc.on('browser-rename', async ({ id, name, tint }) => {
+    const o = await getProfiles(), x = o.list.find((p) => p.id === id)
+    if (!x) return
+    if (name !== undefined) x.name = String(name || '').trim().slice(0, 60) || x.name
+    if (tint !== undefined) x.tint = /^#[0-9a-f]{6}$/i.test(tint) ? tint : null
+    await saveProfiles(o); pushStatus()
+  })
+  ctx.ipc.on('browser-default', async ({ id }) => { const o = await getProfiles(); o.def = o.list.some((p) => p.id === id) ? id : null; await saveProfiles(o); pushStatus(); pushPeople(true) })
+  ctx.ipc.on('browser-open', async ({ id }) => {
+    lastUse[id] = Date.now()
+    try {
+      const B = await connect(id, true)
+      const list = await pages(B)
+      if (list[0]) await B.send('Target.activateTarget', { targetId: list[0].targetId }).catch(() => {})
+    } catch (e) { ctx.ipc.send('error', e.message) }
+    pushStatus()
+  })
+  const stop = async (id) => {
+    try { const B = await connect(id, false); if (B) await B.send('Browser.close', {}, null, 5000).catch(() => {}) } catch (e) {}
+    for (let i = 0; i < 20 && await cdpPort(id); i++) await sleep(250)
+  }
+  ctx.ipc.on('browser-stop', async ({ id }) => { await stop(id); pushStatus() })
+  ctx.ipc.on('browser-idle', async ({ min }) => { const o = await getProfiles(); o.idleMin = [0, 1, 5, 10, 15, 30, 60].includes(Number(min)) ? Number(min) : 15; await saveProfiles(o); for (const k of Object.keys(lastUse)) lastUse[k] = Date.now(); pushStatus() })
+  // the pid of the app in front, 0 when nobody has touched the Mac for 5 minutes
+  const output = (bin, args) => new Promise((resolve) => ctx.childProcess.execFile(bin, args, { timeout: 4000, maxBuffer: 1024 * 1024 }, (e, out) => resolve(e ? '' : String(out))))
+  const frontPid = async () => {
+    const m = /"HIDIdleTime" = (\d+)/.exec(await output('/usr/sbin/ioreg', ['-c', 'IOHIDSystem', '-d', '4']))
+    if (m && Number(m[1]) > 5 * 60e9) return 0
+    return Number(await output('/usr/bin/osascript', ['-l', 'JavaScript', '-e', 'ObjC.import("AppKit"); $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier'])) || 0
+  }
+  // every 15 s: a running browser with no activity for idleMin minutes is closed (0: never), whoever opened it; its logins stay in the profile.
+  // Activity is a tool call, Open, any tab opened, closed, navigated or retitled, or the user having its window in front.
+  let checking = false
+  const idleCheck = async () => {
+    for (const [k, x] of mcpSessions) if (Date.now() - (x.seen || 0) > 24 * 3600e3) mcpSessions.delete(k)
+    const o = await getProfiles()
+    const idle = o.idleMin === undefined ? 15 : o.idleMin
+    let front = null, procs = null
+    for (const p of o.list) {
+      const port = await cdpPort(p.id)
+      if (!port) { delete tabSig[p.id]; delete lastUse[p.id]; continue }
+      let sig = null
+      try { sig = JSON.stringify((await (await fetch('http://127.0.0.1:' + port + '/json/list', { signal: AbortSignal.timeout(1500) })).json()).filter((t) => t.type === 'page').map((t) => [t.id, t.url, t.title])) } catch (e) {}
+      if (!lastUse[p.id] || (sig !== null && sig !== tabSig[p.id])) lastUse[p.id] = Date.now()
+      tabSig[p.id] = sig
+      if (!idle) continue
+      if (front === null) { front = await frontPid(); procs = front ? await psList() : [] }
+      if (busy[p.id] || procs.some((x) => x.pid === front && runsIn(x.cmd, p.id))) lastUse[p.id] = Date.now()
+      if (Date.now() - lastUse[p.id] < idle * 60000) continue
+      ctx.log('closing idle browser', p.name)
+      delete lastUse[p.id]; delete tabSig[p.id]
+      await stop(p.id)
+      pushStatus()
+    }
+  }
+  ctx.setInterval(async () => {
+    if (checking) return
+    checking = true
+    try { await idleCheck() } catch (e) { ctx.log('idle check failed', e.message) } finally { checking = false }
+  }, 15000)
+  ctx.ipc.on('browser-delete', async ({ id }) => {
+    const o = await getProfiles()
+    if (!o.list.some((p) => p.id === id)) return
+    await stop(id)
+    for (let i = 0; i < 3; i++) {
+      const left = (await psList()).filter((x) => runsIn(x.cmd, id))
+      if (!left.length) break
+      for (const x of left) { try { process.kill(x.pid, i ? 'SIGKILL' : 'SIGTERM') } catch (e) {} }
+      await sleep(1000)
+    }
+    if ((await psList()).some((x) => runsIn(x.cmd, id))) { ctx.ipc.send('error', 'Chrome for this profile is still running; quit it and delete again'); return }
+    o.list = o.list.filter((p) => p.id !== id)
+    if (o.def === id) o.def = o.list[0] ? o.list[0].id : null
+    await saveProfiles(o)
+    try { fs.rmSync(profDir(id), { recursive: true, force: true }) } catch (e) { ctx.log('could not remove browser profile', e.message) }
+    pushStatus(); pushPeople(true)
+  })
+  ctx.ipc.on('set-browser', async ({ cwd, browser }) => {
+    const store = await getPeople()
+    if (!store[cwd]) return
+    if (browser) store[cwd].browser = browser; else delete store[cwd].browser
+    await ctx.storage.set('people', JSON.stringify(store))
+    pushPeople(true); pushStatus()
+  })
+
+  return {
+    mcpArgs,
+    close: () => {
+      for (const B of Object.values(conns)) { try { B.ws.close() } catch (e) {} }
+      for (const t of Object.values(rtun)) if (t.p) killHard(t.p)
+      if (server) { try { server.close() } catch (e) {} }
+    },
+  }
 }

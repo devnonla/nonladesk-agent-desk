@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.14.0] - 2026-12-13
+
+- **Browsers**, a new page in the sidebar: make Chrome profiles that agents drive, each with its own logins and cookies, apart from your everyday Chrome. Each profile shows as a browser window with its tabs and favicons, memory, tab count, uptime and folder. Open, stop, rename, delete, pick its color and choose the default.
+- Agents get browser tools from Agent Desk's own MCP server, `agent-desk-browser`: 17 tools with the same names and inputs as Claude in Chrome. They work in chat, in Terminal and for SSH agents (through an SSH reverse tunnel). An agent can use another profile, or none, from its right-click menu.
+- Claude in Chrome is no longer used: sessions do not start with `--chrome`, and the extension is not needed.
+- **Auto-close**: a browser nobody is using closes after 1, 5, 10, 15 (default), 30 or 60 minutes, or never. Logins stay in the profile.
+- Agents can upload files from this Mac with no size limit. Keys, tokens, `.env` files and keychains are refused.
+- Sidebar: **Search** is gone, and **New team** sits under the last team.
+
 ## [1.13.0] - 2026-12-13
 
 - Claude in Chrome: chat and Terminal sessions start with `--chrome`, so agents can drive your Chrome through the Claude in Chrome extension. Sessions over SSH are left out, since the extension runs on this Mac.

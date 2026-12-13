@@ -6,7 +6,7 @@ import { WebglAddon } from '@xterm/addon-webgl@0.19.0'
 import 'https://cdn.jsdelivr.net/npm/devnonla-ui@0.20.7/dist/nonla-ui.css'
 import 'https://cdn.jsdelivr.net/npm/@xyflow/react@12.12.0/dist/style.css'
 import { ReactFlow, Background, Controls, Handle, Position, MarkerType } from '@xyflow/react@12.12.0'
-import { App, Button, CodeBlock, ColorPicker, ContextMenu, Dropdown, Empty, Splitter, Tabs, Icon, Input, Modal, SearchInput, Select, SortableTree, Tag, TextArea, Tooltip, Tree, message  } from 'devnonla-ui@0.20.7/esm'
+import { App, Button, CodeBlock, ColorPicker, ContextMenu, Dropdown, Empty, Splitter, Tabs, Icon, Input, Modal, Select, SortableTree, Tag, TextArea, Tooltip, Tree, message  } from 'devnonla-ui@0.20.7/esm'
 import { ChatMarkdown, ChatSpinner, ChatThinking, ChatToolCall, ChatUserMessage, ToolUiTrailing, resolveToolUI } from 'devnonla-ui@0.20.7/esm/chat'
 import { MarkdownViewer } from 'devnonla-ui@0.20.7/esm/markdown'
 import { createRoot } from 'react-dom/client'
@@ -2165,7 +2165,6 @@ const Item = memo(function Item({ m, generating }) {
 
 function Inner({ ctx }) {
   const { useState, useEffect, useMemo, useRef, useCallback } = ctx
-  const [q, setQ] = useState('')
   const [people, setPeople] = useState([])
   const [cur, setCur] = useState(null)
   mainAgent.p = cur
@@ -2194,7 +2193,6 @@ function Inner({ ctx }) {
   useEffect(() => {
     ctx.storage.get('sidebarWidth').then((v) => { const n = Number(v); setSideW(n >= 200 ? Math.min(n, 360) : 288) }).catch(() => setSideW(288))
   }, [])
-  const [searchOpen, setSearchOpen] = useState(false)
   const [groupOpen, setGroupOpen] = useState(true)
   const [commands, setCommands] = useState([])
   const [infoOpen, setInfoOpen] = useState(false)
@@ -2235,6 +2233,11 @@ function Inner({ ctx }) {
   }
   const [teams, setTeams] = useState({})
   const [teamDlg, setTeamDlg] = useState(null) // { id?, name, brief, color, assign? }
+  const [browsers, setBrowsers] = useState({ list: [], def: null, chrome: null }) // Chrome profiles agents drive through Agent Desk's MCP server
+  const [brOpen, setBrOpen] = useState(false)
+  const [brName, setBrName] = useState('')
+  const [brAdding, setBrAdding] = useState(false)
+  const [brPaint, setBrPaint] = useState(null)
   const folded = {} // teams are always open
   const pendingAssign = useRef(null)
   const [termOpen, setTermOpen] = useState({}) // cwd -> true while a terminal process runs // cwd -> { phase, detail }
@@ -2418,6 +2421,7 @@ function Inner({ ctx }) {
       ctx.ipc.on('file-base', (d) => setBaseData((m) => (m[d.path] === d.base ? m : { ...m, [d.path]: d.base }))),
       ctx.ipc.on('file-content', (d) => { setFileData((m) => (m[d.path] && m[d.path].content === d.content && m[d.path].error === d.error ? m : { ...m, [d.path]: d })); setViewFile((v) => (v && v.path === d.path ? d : v)) }),
       ctx.ipc.on('teams', (t) => setTeams(t || {})),
+      ctx.ipc.on('browsers', (b) => setBrowsers(b || { list: [], def: null, chrome: null })),
       ctx.ipc.on('plan-usage', (u) => setPlanUsage(u || null)),
       ctx.ipc.on('port-forwards', (d) => setFwd((m) => ({ ...m, [d.cwd]: d }))),
       ctx.ipc.on('dev-servers', (d) => {
@@ -2479,6 +2483,7 @@ function Inner({ ctx }) {
     warmMermaid()
     ctx.ipc.send('load-people', {})
     ctx.ipc.send('load-teams', {})
+    ctx.ipc.send('browsers-load', {})
     ctx.ipc.send('running-list', {})
     ctx.ipc.send('plan-usage', {})
     return () => offs.forEach((o) => o())
@@ -2518,12 +2523,8 @@ function Inner({ ctx }) {
     if (last) { curRef.current = last; setCur(last); setChat([]); setSname('Chat · ' + last.name); ctx.ipc.send('chat-load', { cwd: last.cwd }) }
   }, [lastAgent, people])
 
-  const shown = useMemo(() => {
-    const s = q.toLowerCase()
-    return people.filter((p) => !s || (dName(p) + p.name + p.cwd).toLowerCase().includes(s))
-  }, [people, q])
-
   const pick = (p) => {
+    setBrOpen(false)
     if (cur && cur.cwd === p.cwd) return // already the open agent: clicking it again must not reload anything
     ctx.storage.set('lastAgent', p.cwd)
     ctx.ipc.send('check-folder', { cwd: p.cwd })
@@ -2610,6 +2611,13 @@ function Inner({ ctx }) {
     ctx.ipc.send('set-profile', { cwd: edit.cwd, name: edit.name.trim(), description: (edit.description || '').trim(), avatar: edit.avatar })
     setEdit(null)
   }
+  useEffect(() => {
+    if (!brOpen) return
+    ctx.ipc.send('browsers-load', {})
+    const t = setInterval(() => ctx.ipc.send('browsers-load', {}), 3000)
+    return () => clearInterval(t)
+  }, [brOpen])
+  const brDef = browsers.list.find((b) => b.id === browsers.def)
   const rowMenu = (p) => ({
     items: [
       { key: 'edit', label: 'Edit name, description & avatar', icon: <Icon name="pen" size={14} /> },
@@ -2620,6 +2628,13 @@ function Inner({ ctx }) {
         ...(p.team ? [{ key: 'team:none', label: 'Remove from team' }] : []),
         { type: 'divider' },
         { key: 'team:new', label: 'New team…' },
+      ] },
+      { key: 'browser', label: 'Browser', icon: <Icon name="globe" size={14} />, children: [
+        { key: 'browser:default', label: (!p.browser ? '✓ ' : '') + 'Default' + (brDef ? ' (' + brDef.name + ')' : ' (none)') },
+        ...browsers.list.map((b) => ({ key: 'browser:' + b.id, label: (p.browser === b.id ? '✓ ' : '') + b.name })),
+        { key: 'browser:none', label: (p.browser === 'none' ? '✓ ' : '') + 'No browser' },
+        { type: 'divider' },
+        { key: 'browser:manage', label: 'Manage browsers…' },
       ] },
       { type: 'divider' },
       { key: 'remove', label: 'Remove from list', icon: <Icon name="close" size={14} />, danger: true },
@@ -2632,6 +2647,8 @@ function Inner({ ctx }) {
       else if (key === 'team:none') ctx.ipc.send('set-team', { cwd: p.cwd, team: null })
       else if (key === 'team:new') { pendingAssign.current = p.cwd; setTeamDlg({ name: '', brief: '', color: TEAM_COLORS[Object.keys(teams).length % TEAM_COLORS.length] }) }
       else if (key.startsWith('team:')) ctx.ipc.send('set-team', { cwd: p.cwd, team: key.slice(5) })
+      else if (key === 'browser:manage') setBrOpen(true)
+      else if (key.startsWith('browser:')) ctx.ipc.send('set-browser', { cwd: p.cwd, browser: key === 'browser:default' ? null : key.slice(8) })
     },
   })
 
@@ -3527,32 +3544,21 @@ function Inner({ ctx }) {
         <div className="ca-row" onClick={openSsh} style={navRow}>
           <Icon name="globe" size={18} /><span>Add SSH agent</span>
         </div>
-        {searchOpen ? (
-          <div style={{ padding: '2px 0' }}>
-            <SearchInput autoFocus placeholder="Search agents…" allowClear wait={0} defaultValue={q}
-              onChange={(v) => setQ(v || '')}
-              onBlur={() => { if (!q) setSearchOpen(false) }}
-              onKeyDown={(e) => { if (e.key === 'Escape') { setQ(''); setSearchOpen(false) } }} />
-          </div>
-        ) : (
-          <div className="ca-row" onClick={() => setSearchOpen(true)} style={navRow}>
-            <Icon name="search" size={18} /><span>Search</span>
-          </div>
-        )}
-        <div className="ca-row" onClick={() => setTeamDlg({ name: '', brief: '', color: TEAM_COLORS[Object.keys(teams).length % TEAM_COLORS.length] })} style={navRow}>
-          <svg {...svgProps(18)}><circle cx="9" cy="8" r="3" /><circle cx="17" cy="9.5" r="2.3" /><path d="M3.5 19c.6-3.2 2.8-5 5.5-5s4.9 1.8 5.5 5M15 14.2c2.6-.4 4.8 1.2 5.5 4.3" /></svg><span>New team</span>
+        <div className={'ca-row' + (brOpen ? ' on' : '')} onClick={() => setBrOpen(true)} style={{ ...navRow, background: brOpen ? 'var(--muted)' : undefined, fontWeight: brOpen ? 600 : undefined }}>
+          <svg {...svgProps(18)}><circle cx="12" cy="12" r="10" /><circle cx="12" cy="12" r="4" /><path d="M10.88 21.94 15.46 14" /><path d="M21.17 8H12" /><path d="M3.95 6.06 8.54 14" /></svg><span>Browsers</span>
+          {browsers.list.length ? <span style={{ marginLeft: 'auto', fontSize: 12, color: T.mute }}>{browsers.list.length}</span> : null}
         </div>
       </div>
 
       <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '4px 10px 10px' }}>
-        {shown.length === 0 ? (
-          <div style={{ padding: '14px 12px', fontSize: 13, color: T.mute }}>{people.length ? 'Not found' : 'No agents yet. Click "Add agent".'}</div>
+        {people.length === 0 && !Object.keys(teams).length ? (
+          <div style={{ padding: '14px 12px', fontSize: 13, color: T.mute }}>No agents yet. Click "Add agent".</div>
         ) : (() => {
           const byOrder = (x, y) => ((x.order ?? 1e9) - (y.order ?? 1e9))
           const groups = [
             ...Object.entries(teams).sort((x, y) => ((x[1].order ?? 1e9) - (y[1].order ?? 1e9)) || ((x[1].created || 0) - (y[1].created || 0)))
-              .map(([id, t]) => ({ id, team: t, list: shown.filter((p) => p.team === id).sort(byOrder) })),
-            { id: '_none', team: null, list: shown.filter((p) => !p.team || !teams[p.team]).sort(byOrder) },
+              .map(([id, t]) => ({ id, team: t, list: people.filter((p) => p.team === id).sort(byOrder) })),
+            { id: '_none', team: null, list: people.filter((p) => !p.team || !teams[p.team]).sort(byOrder) },
           ].filter((g) => g.team || g.list.length)
           const items = groups.map((g) => ({ id: 'g:' + g.id, data: { kind: 'group', g }, children: folded[g.id] ? [] : g.list.map((p) => ({ id: 'a:' + p.cwd, data: { kind: 'agent', p, g } })) }))
           const onTree = (next) => {
@@ -3584,7 +3590,7 @@ function Inner({ ctx }) {
             )
           }
           const renderAgent = (p, g) => {
-            const active = cur && cur.cwd === p.cwd
+            const active = cur && cur.cwd === p.cwd && !brOpen
             const color = (g.team && g.team.color) || '#d97757'
             return (
               <ContextMenu menu={rowMenu(p)}>
@@ -3609,6 +3615,9 @@ function Inner({ ctx }) {
             </div>
           )
         })()}
+        <div className="ca-row" onClick={() => setTeamDlg({ name: '', brief: '', color: TEAM_COLORS[Object.keys(teams).length % TEAM_COLORS.length] })} style={{ ...navRow, marginTop: 6, color: T.mute }}>
+          <svg {...svgProps(18)}><circle cx="9" cy="8" r="3" /><circle cx="17" cy="9.5" r="2.3" /><path d="M3.5 19c.6-3.2 2.8-5 5.5-5s4.9 1.8 5.5 5M15 14.2c2.6-.4 4.8 1.2 5.5 4.3" /></svg><span>New team</span>
+        </div>
       </div>
     </div>
   )
@@ -3731,6 +3740,177 @@ function Inner({ ctx }) {
     <div style={{ height: '100%', display: 'flex', minWidth: 0 }}>{mainEl}</div>
   )
 
+  // Browsers page: replaces the chat column while open; picking an agent in the sidebar goes back to it
+  // one row per profile: its own colour while running, grey while stopped
+  const BR_TINTS = [['#15803d', 'Green'], ['#2563eb', 'Blue'], ['#7c3aed', 'Purple'], ['#db2777', 'Pink'], ['#ea580c', 'Orange'], ['#0891b2', 'Teal']]
+  const BR_OFF = '#8b8f98'
+  const brMix = (c, pct, base) => 'color-mix(in srgb, ' + c + ' ' + pct + '%, ' + (base || 'var(--card)') + ')'
+  const brIdle = browsers.idleMin === undefined ? 15 : browsers.idleMin
+  const brDur = (s) => (s >= 86400 ? Math.floor(s / 86400) + 'd ' + Math.floor(s % 86400 / 3600) + 'h' : s >= 3600 ? Math.floor(s / 3600) + 'h ' + Math.floor(s % 3600 / 60) + 'm' : Math.max(1, Math.floor(s / 60)) + 'm')
+  const brRam = (mb) => (mb >= 1024 ? (mb / 1024).toFixed(1) + ' GB' : mb + ' MB')
+  const brBlank = (u) => !u || /^(about:blank|chrome:\/\/newtab)/.test(u)
+  const brAddress = (t) => { if (!t || brBlank(t.url)) return 'New tab'; try { const u = new URL(t.url); return u.host ? u.host + (u.pathname === '/' ? '' : u.pathname) : u.protocol } catch (e) { return t.url } }
+  const brRunning = browsers.list.filter((b) => b.running)
+  const brTotal = brRunning.reduce((n, b) => n + (b.ramMB || 0), 0)
+  const brCancel = () => { setBrName(''); setBrAdding(false) }
+  const brAdd = () => { ctx.ipc.send('browser-add', { name: brName }); brCancel() }
+  const brStar = (size, filled) => <svg {...svgProps(size)} fill={filled ? 'currentColor' : 'none'}><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z" /></svg>
+  const brRow = (b) => {
+    const isDef = browsers.def === b.id, on = !!b.running, tint = b.tint || BR_TINTS[0][0], c = on ? tint : BR_OFF
+    // tabs come in Chrome's strip order; show up to 8 of them, always including the one in front
+    const tabs = on ? b.tabs || [] : []
+    const front = tabs.find((t) => t.active)
+    const from = Math.max(0, Math.min(tabs.indexOf(front) - 7, tabs.length - 8))
+    const shown = tabs.slice(from, from + 8), extra = Math.max(0, (b.tabCount || 0) - shown.length)
+    const favicon = (t) => (
+      <span key={t.icon || ''} style={{ width: 14, height: 14, flexShrink: 0, display: 'flex' }}>
+        {t.icon ? <img src={t.icon} alt="" width={14} height={14} referrerPolicy="no-referrer" style={{ borderRadius: 3 }} onError={(e) => { e.currentTarget.style.display = 'none'; e.currentTarget.nextSibling.style.display = 'block' }} /> : null}
+        <svg {...svgProps(14)} style={{ display: t.icon ? 'none' : 'block', opacity: .65 }}><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3a14 14 0 0 1 0 18a14 14 0 0 1 0-18" /></svg>
+      </span>
+    )
+    const tabName = (t) => (brBlank(t.url) ? 'New tab' : t.title)
+    const linkStyle = { flexShrink: 0, padding: 0, border: 0, background: 'none', font: 'inherit', fontWeight: 600, color: T.fg, cursor: 'pointer' }
+    const folderRow = (
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, fontSize: 12, color: T.mute }}>
+        <span style={{ flexShrink: 0 }}>Profile folder</span>
+        <span title={b.folder} style={{ minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', color: T.fg, userSelect: 'text' }}>{b.folder}</span>
+        <button type="button" title="Show in Finder" onClick={() => ctx.ipc.send('browser-reveal', { id: b.id })} style={linkStyle}>Show</button>
+      </div>
+    )
+    const stat = (label, value, under) => (
+      <div style={{ minWidth: 0, padding: '2px 16px', borderLeft: '2px solid ' + brMix(c, on ? 40 : 22) }}>
+        <div style={{ fontSize: 12, color: T.mute }}>{label}</div>
+        <div style={{ fontSize: 22, fontWeight: 700, lineHeight: 1.35, color: on ? brMix(c, 80, 'var(--foreground)') : T.mute, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{value}</div>
+        <div style={{ minHeight: 17, fontSize: 11.5, color: T.mute, display: 'flex', alignItems: 'center' }}>{under}</div>
+      </div>
+    )
+    // the input is exactly as wide as the name, so the default mark sits right after it
+    const nameRow = (
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+        <button type="button" title="Profile color" aria-label="Profile color" aria-expanded={brPaint === b.id} onClick={() => setBrPaint(brPaint === b.id ? null : b.id)}
+          style={{ width: 16, height: 16, flexShrink: 0, padding: 0, border: 0, borderRadius: 8, background: tint, cursor: 'pointer', boxShadow: '0 0 0 3px ' + brMix(tint, 22, 'transparent') }} />
+        <span style={{ display: 'inline-grid', minWidth: 0, maxWidth: 360, fontSize: 18, fontWeight: 700 }}>
+          <span aria-hidden style={{ gridArea: '1 / 1', visibility: 'hidden', whiteSpace: 'pre', overflow: 'hidden', height: 26 }}>{b.name + ' '}</span>
+          <input key={b.id + ':' + b.name} defaultValue={b.name} title="Click to rename" size={1} style={{ gridArea: '1 / 1', width: '100%', minWidth: 0, border: 0, padding: 0, background: 'transparent', color: T.fg, font: 'inherit' }}
+            onBlur={(e) => { const v = e.target.value.trim(); if (v && v !== b.name) ctx.ipc.send('browser-rename', { id: b.id, name: v }) }}
+            onKeyDown={(e) => { if (e.key === 'Enter') e.target.blur() }} />
+        </span>
+        {isDef
+          ? <span title="Agents use this profile" style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0, padding: '2px 10px 2px 8px', borderRadius: 999, fontSize: 11.5, fontWeight: 600, background: brMix(c, 14), color: brMix(c, 85, 'var(--foreground)') }}>{brStar(11, true)}Default</span>
+          : <Tooltip title="Make default for agents"><button type="button" aria-label="Make default" onClick={() => ctx.ipc.send('browser-default', { id: b.id })} style={{ display: 'flex', flexShrink: 0, padding: 3, border: 0, background: 'none', cursor: 'pointer', color: T.mute }}>{brStar(15, false)}</button></Tooltip>}
+        {brPaint === b.id
+          ? <span style={{ display: 'inline-flex', gap: 8, flexShrink: 0, marginLeft: 6, padding: '4px 8px', borderRadius: 999, background: T.muted }}>
+              {BR_TINTS.map(([hex, label]) => (
+                <button key={hex} type="button" title={label} aria-label={label} aria-pressed={hex === tint} onClick={() => { setBrPaint(null); ctx.ipc.send('browser-rename', { id: b.id, tint: hex }) }}
+                  style={{ width: 16, height: 16, padding: 0, borderRadius: 8, background: hex, cursor: 'pointer', border: '2px solid ' + (hex === tint ? T.fg : 'transparent') }} />
+              ))}
+            </span>
+          : null}
+      </div>
+    )
+    const trash = (
+      <button type="button" title="Delete" aria-label="Delete profile" onClick={() => Modal.confirm({ title: 'Delete browser "' + b.name + '"?', content: 'Its logins, cookies and history are deleted from this Mac.', okText: 'Delete', cancelText: 'Cancel', okButtonProps: { danger: true }, onOk: () => ctx.ipc.send('browser-delete', { id: b.id }) })}
+        style={{ display: 'flex', flexShrink: 0, padding: 4, border: 0, borderRadius: 6, background: 'none', cursor: 'pointer', color: T.mute }}><Icon name="trash" size={14} /></button>
+    )
+    return (
+      <div key={b.id} style={{ borderRadius: 12, overflow: 'hidden', background: T.card, border: '1px solid ' + brMix(c, on ? 55 : 28, 'var(--border)') }}>
+        {/* tab strip */}
+        <div style={{ display: 'flex', alignItems: 'flex-end', height: 40, padding: '0 10px 0 12px', background: brMix(c, on ? 26 : 16) }}>
+          <span style={{ display: 'flex', gap: 6, alignSelf: 'center', marginRight: 12, flexShrink: 0 }}>
+            {[0, 1, 2].map((k) => <span key={k} style={{ width: 10, height: 10, borderRadius: 5, background: brMix(c, on ? 80 : 50) }} />)}
+          </span>
+          {shown.map((t, k) => {
+            const next = shown[k + 1]
+            return (
+              <span key={from + k} style={{ display: 'contents' }}>
+                <span title={tabName(t) + '\n' + t.url} style={{ position: 'relative', flex: '0 1 180px', minWidth: 32, height: 32, display: 'flex', alignItems: 'center', gap: 7, padding: '0 9px', borderRadius: '10px 10px 0 0', fontSize: 12, fontWeight: t.active ? 600 : 400, background: t.active ? T.card : 'transparent', color: T.fg, overflow: 'hidden' }}>
+                  {favicon(t)}
+                  <span style={{ minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{tabName(t)}</span>
+                  {!t.active && next && !next.active && next.win === t.win ? <span style={{ position: 'absolute', right: 0, top: 9, bottom: 9, width: 1, background: brMix(c, 55) }} /> : null}
+                </span>
+                {next && next.win !== t.win ? <span title="Another window" style={{ alignSelf: 'center', width: 2, height: 18, margin: '0 7px', borderRadius: 1, flexShrink: 0, background: brMix(c, 70) }} /> : null}
+              </span>
+            )
+          })}
+          {extra ? <span title={tabs.filter((t) => !shown.includes(t)).map(tabName).join('\n')} style={{ alignSelf: 'center', marginLeft: 8, fontSize: 12, fontWeight: 600, color: T.mute, flexShrink: 0 }}>+{extra}</span> : null}
+        </div>
+        {on ? (<>
+        {/* toolbar: address of the active tab */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '7px 10px', borderBottom: '1px solid ' + T.border }}>
+          <div style={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: 8, padding: '4px 12px', borderRadius: 999, background: T.muted, fontSize: 12.5, color: T.mute }}>
+            <span className="adb-live" style={{ width: 7, height: 7, borderRadius: 4, flexShrink: 0, background: '#22c55e', animation: 'adb-pulse 2s ease-out infinite' }} />
+            <span style={{ minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{brAddress(front)}</span>
+          </div>
+          <Button size="small" onClick={() => ctx.ipc.send('browser-stop', { id: b.id })}>Stop</Button>
+          {trash}
+        </div>
+        {/* the window's page: the profile and its numbers */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 18, padding: '16px 18px 18px', background: brMix(c, 5) }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5, minWidth: 0 }}>{nameRow}{folderRow}</div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', rowGap: 14 }}>
+            {stat('Memory', b.ramMB != null ? brRam(b.ramMB) : '–', 'Chrome and its processes')}
+            {stat('Tabs', b.tabCount != null ? b.tabCount : '–', front ? brAddress(front) : null)}
+            {stat('Uptime', b.upSec ? brDur(b.upSec) : '–', b.version ? b.version.replace('/', ' ') : null)}
+          </div>
+        </div>
+        </>) : (
+          // stopped: an empty window whose whole page is the way to open it
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 14, padding: '16px 18px 18px' }}>
+            <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 5, flex: 1, minWidth: 0 }}>{nameRow}{folderRow}</div>
+              {trash}
+            </div>
+            <button type="button" className="adb-open" disabled={!browsers.chrome} onClick={() => ctx.ipc.send('browser-open', { id: b.id })}
+              style={{ '--tint': tint, display: 'flex', alignItems: 'center', justifyContent: 'center', height: 104, width: '100%', borderRadius: 10, border: '1.5px dashed ' + brMix(tint, 45, 'var(--border)'), cursor: browsers.chrome ? 'pointer' : 'default', opacity: browsers.chrome ? 1 : .5 }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 9, padding: '10px 22px', borderRadius: 999, background: tint, color: '#fff', fontSize: 14, fontWeight: 600 }}>
+                <svg {...svgProps(17)}><circle cx="12" cy="12" r="10" /><circle cx="12" cy="12" r="4" /><path d="M10.88 21.94 15.46 14" /><path d="M21.17 8H12" /><path d="M3.95 6.06 8.54 14" /></svg>
+                Open browser
+              </span>
+            </button>
+          </div>
+        )}
+      </div>
+    )
+  }
+  const browsersPage = (
+    <div style={{ height: '100%', overflowY: 'auto', padding: '24px 28px', background: T.bg }}>
+      <style>{'@keyframes adb-pulse{0%{box-shadow:0 0 0 0 rgba(34,197,94,.55)}70%,100%{box-shadow:0 0 0 6px rgba(34,197,94,0)}}@media (prefers-reduced-motion:reduce){.adb-live{animation:none!important}}.adb-open{background:color-mix(in srgb,var(--tint) 4%,transparent)}.adb-open:hover:not(:disabled){background:color-mix(in srgb,var(--tint) 11%,transparent)}'}</style>
+      <div style={{ maxWidth: 980, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 16 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <span style={{ fontSize: 20, fontWeight: 700, letterSpacing: '-.01em' }}>Browsers</span>
+          {brRunning.length ? <span style={{ fontSize: 12, fontWeight: 600, padding: '2px 10px', borderRadius: 999, background: 'rgba(34,197,94,.14)', color: '#16a34a' }}>{brRunning.length} running{brTotal ? ', ' + brRam(brTotal) : ''}</span> : null}
+          <span style={{ flex: 1 }} />
+          <Tooltip title="Close a window after this long without activity; logins stay">
+            <span style={{ fontSize: 12.5, color: T.mute, whiteSpace: 'nowrap' }}>Auto-close</span>
+          </Tooltip>
+          <div style={{ width: 96 }}>
+            <Select size="small" value={brIdle} onChange={(v) => ctx.ipc.send('browser-idle', { min: v })}
+              options={[{ value: 1, label: '1 min' }, { value: 5, label: '5 min' }, { value: 10, label: '10 min' }, { value: 15, label: '15 min' }, { value: 30, label: '30 min' }, { value: 60, label: '1 hour' }, { value: 0, label: 'Never' }]} />
+          </div>
+          <Button size="small" type="primary" onClick={() => setBrAdding(true)}>+ New</Button>
+        </div>
+
+        {!browsers.chrome ? <div style={{ fontSize: 12.5, color: '#a16207' }}>No Chrome found on this Mac.</div> : null}
+
+        {brAdding ? (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '7px 10px 7px 14px', borderRadius: 12, background: T.card, border: '1px solid ' + T.border }}>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <Input autoFocus size="small" value={brName} variant="borderless" placeholder="Profile name" onChange={(e) => setBrName(e.target.value)}
+                onKeyDown={(e) => { if (e.key === 'Enter') brAdd(); else if (e.key === 'Escape') brCancel() }} />
+            </div>
+            <Button size="small" type="text" onClick={brCancel}>Cancel</Button>
+            <Button size="small" type="primary" onClick={brAdd}>Add</Button>
+          </div>
+        ) : null}
+
+        {!browsers.list.length && !brAdding ? <div style={{ fontSize: 12.5, color: T.mute }}>No profiles.</div> : null}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          {browsers.list.map((b) => brRow(b))}
+        </div>
+      </div>
+    </div>
+  )
+
   return (
     <div style={{ height: '100%', display: 'flex', background: T.bg, color: T.fg }}>
       {sideW === null ? null : (
@@ -3738,7 +3918,7 @@ function Inner({ ctx }) {
           onResize={(sizes) => { if (!modalOpen && sizes && sizes[0]) setSideW(Math.round(sizes[0])) }}
           onResizeEnd={(sizes) => { if (!modalOpen && sizes && sizes[0]) ctx.storage.set('sidebarWidth', String(Math.round(sizes[0]))) }}>
           <Splitter.Panel size={sideEff} min={200} max={360}>{sidebarEl}</Splitter.Panel>
-          <Splitter.Panel min={320}>{chatEl}</Splitter.Panel>
+          <Splitter.Panel min={320}>{brOpen ? browsersPage : chatEl}</Splitter.Panel>
         </Splitter>
       )}
 
