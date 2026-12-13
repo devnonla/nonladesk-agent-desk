@@ -2442,10 +2442,12 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
   const lastUse = {} // id → last activity: a tool call, Open, or a tab that changed (the user browsing by hand)
   const tabSig = {} // id → tabs' ids, urls and titles at the last idle check
   const busy = {} // id → tool calls running now
+  const signing = {} // id → the plain window for signing in is being opened
   const launch = (id) => launching[id] || (launching[id] = (async () => {
     try {
       const up = await cdpPort(id)
       if (up) return up
+      if (signing[id] || plainPid(await psList(), id)) throw new Error('This browser profile is open for the user to sign in. Ask them to click Done on the Browsers page, then try again.')
       const c = findChrome()
       if (!c) throw new Error('No Chrome found on this Mac: install Google Chrome (or Chromium, Edge, Brave)')
       fs.mkdirSync(profDir(id), { recursive: true, mode: 0o700 })
@@ -3577,10 +3579,10 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
   const pushStatus = async () => {
     const { list, def, idleMin } = await getProfiles()
     const ports = await Promise.all(list.map((x) => cdpPort(x.id)))
-    const ps = ports.some(Boolean) ? await psList() : []
+    const ps = list.length ? await psList() : []
     const info = await Promise.all(list.map((x, i) => (ports[i] ? stats(x.id, ports[i], ps) : null)))
     const c = findChrome()
-    ctx.ipc.send('browsers', { list: list.map((x, i) => ({ ...x, running: !!ports[i], folder: profDir(x.id).replace(ctx.homePath, '~'), idleSec: ports[i] && lastUse[x.id] ? Math.round((Date.now() - lastUse[x.id]) / 1000) : null, ...(info[i] || {}) })), def, idleMin, chrome: c ? c.name : null })
+    ctx.ipc.send('browsers', { list: list.map((x, i) => ({ ...x, running: !!ports[i], signin: !ports[i] && !!plainPid(ps, x.id), folder: profDir(x.id).replace(ctx.homePath, '~'), idleSec: ports[i] && lastUse[x.id] ? Math.round((Date.now() - lastUse[x.id]) / 1000) : null, ...(info[i] || {}) })), def, idleMin, chrome: c ? c.name : null })
   }
   ctx.ipc.on('browsers-load', () => pushStatus())
   ctx.ipc.on('browser-add', async ({ name }) => {
@@ -3619,6 +3621,38 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
     for (let i = 0; i < 20 && await cdpPort(id); i++) await sleep(250)
   }
   ctx.ipc.on('browser-stop', async ({ id }) => { await stop(id); pushStatus() })
+
+  // ── signing in by hand ──
+  // Google and some other sites refuse a sign-in in a browser under control. So a profile can also open as a plain Chrome:
+  // no DevTools port, nothing attached. The user signs in there, and the logins are in the profile when agents use it next.
+  const mains = (ps, id) => ps.filter((x) => runsIn(x.cmd, id) && !/\s--type=/.test(x.cmd))
+  const plainPid = (ps, id) => (mains(ps, id).find((x) => !x.cmd.includes('--remote-debugging-port')) || {}).pid
+  ctx.ipc.on('browser-signin', async ({ id, google }) => {
+    if (signing[id] || launching[id] || !(await getProfiles()).list.some((p) => p.id === id)) return
+    signing[id] = true
+    try {
+      const c = findChrome()
+      if (!c) throw new Error('No Chrome found on this Mac')
+      if (plainPid(await psList(), id)) return
+      await stop(id)
+      // a Chrome that is still quitting would take over the new one and keep its port
+      for (let i = 0; i < 40 && mains(await psList(), id).length; i++) await sleep(250)
+      if (mains(await psList(), id).length) throw new Error('This browser is still closing; try again in a moment')
+      fs.mkdirSync(profDir(id), { recursive: true, mode: 0o700 })
+      try { fs.unlinkSync(path.join(profDir(id), 'DevToolsActivePort')) } catch (e) {}
+      const p = ctx.childProcess.spawn(c.bin, ['--user-data-dir=' + profDir(id), '--no-first-run', '--no-default-browser-check', ...(google ? ['https://accounts.google.com/'] : [])], { detached: true, stdio: 'ignore' })
+      p.on('error', () => {})
+      p.unref()
+      await sleep(1000)
+    } catch (e) { ctx.ipc.send('error', e.message) } finally { delete signing[id]; pushStatus() }
+  })
+  ctx.ipc.on('browser-done', async ({ id }) => {
+    const pid = plainPid(await psList(), id)
+    // SIGINT: Chrome saves its cookies before quitting (on SIGTERM a sign-in made seconds ago can be lost)
+    if (pid) { try { process.kill(pid, 'SIGINT') } catch (e) {} }
+    for (let i = 0; i < 40 && plainPid(await psList(), id); i++) await sleep(250)
+    pushStatus()
+  })
   ctx.ipc.on('browser-idle', async ({ min }) => { const o = await getProfiles(); o.idleMin = [0, 1, 5, 10, 15, 30, 60].includes(Number(min)) ? Number(min) : 15; await saveProfiles(o); for (const k of Object.keys(lastUse)) lastUse[k] = Date.now(); pushStatus() })
   // the pid of the app in front, 0 when nobody has touched the Mac for 5 minutes
   const output = (bin, args) => new Promise((resolve) => ctx.childProcess.execFile(bin, args, { timeout: 4000, maxBuffer: 1024 * 1024 }, (e, out) => resolve(e ? '' : String(out))))

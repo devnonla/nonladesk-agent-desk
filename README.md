@@ -132,7 +132,7 @@ Your agent learns how mini apps work from `nonladesk guide`, then checks and rel
 2. Click **Add agent** and pick a project folder, or **Add SSH agent** to use a folder on a server.
 3. Type a message. Claude Code works in that folder; switch agents any time, the others keep going.
 4. Open the side panel (top right) for **Info**, **Files**, **Anatomy** and **Git changes**.
-5. To let agents use a browser, open **Browsers** in the sidebar, click **+ New**, then **Open browser** and log in to the sites they need. New chat messages get the browser tools; an agent can pick another profile, or none, from its right-click menu.
+5. To let agents use a browser, open **Browsers** in the sidebar and click **+ New**. To log in to the sites they need, click **Sign in**, log in yourself in the Chrome window that opens, then click **Done** (Google refuses a sign-in in a window that is under control). New chat messages get the browser tools; an agent can pick another profile, or none, from its right-click menu.
 
 ## 🧰 Requirements
 
@@ -153,7 +153,7 @@ Your agent learns how mini apps work from `nonladesk guide`, then checks and rel
 
 An agent with a browser can act with every account you log in to in that profile. Log in only to what you want it to use.
 
-- Starts Chrome with a separate profile folder under `~/.nonla-desk/agent-desk/browsers/` and a DevTools port on `127.0.0.1`. **That port has no password**: any program running on this Mac can control an open profile.
+- Starts Chrome with a separate profile folder under `~/.nonla-desk/agent-desk/browsers/` and a DevTools port on `127.0.0.1`. **That port has no password**: any program running on this Mac can control an open profile. **Sign in** starts the same profile without that port.
 - Serves the MCP server on `127.0.0.1` only. It needs a random token the app makes, and it refuses requests from web pages. The token is written to a file only your user can read (`~/.nonla-desk/agent-desk/mcp/`, and `~/.nonla-agent-desk/mcp/` on an SSH host), never on a command line.
 - For SSH agents, opens `ssh -N -R` so the same port on the host reaches this Mac. While it is open, the agent on that host drives a browser on your Mac. Each host has its own token; root on the host can read it.
 - Uploads: an agent can attach any file on this Mac that your user can read, to a page, except keys, tokens, `.env` files, keychains and the app's own data. This does not go through Claude Code's file permissions.

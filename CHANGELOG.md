@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.14.1] - 2026-12-13
+
+- Browsers: **Sign in** opens a profile as a normal Chrome window, not under control, so you can log in to Google and other sites that refuse a sign-in in an automated browser. Click **Done** when finished; agents then use the logins. Agents cannot open that profile in the meantime.
+- Browsers: when Google has refused a sign-in, the profile shows a warning with a **Sign in by hand** button.
+
 ## [1.14.0] - 2026-12-13
 
 - **Browsers**, a new page in the sidebar: make Chrome profiles that agents drive, each with its own logins and cookies, apart from your everyday Chrome. Each profile shows as a browser window with its tabs and favicons, memory, tab count, uptime and folder. Open, stop, rename, delete, pick its color and choose the default.
