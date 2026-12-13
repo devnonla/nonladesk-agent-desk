@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.13.0] - 2026-12-13
+
+- Claude in Chrome: chat and Terminal sessions start with `--chrome`, so agents can drive your Chrome through the Claude in Chrome extension. Sessions over SSH are left out, since the extension runs on this Mac.
+- Anatomy: the MCP and Tools tabs list the `claude-in-chrome` server and its tools.
+
 ## [1.12.3] - 2026-12-09
 
 - Dev servers (SSH agents): **Stop** works in one click on hosts whose `sh` is dash (Debian, Ubuntu). The whole process group is stopped again, so `nest start --watch` or `next dev` no longer starts the server back up, and **Stopping…** lasts a few seconds instead of 20.

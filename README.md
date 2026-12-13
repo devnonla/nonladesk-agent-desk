@@ -136,6 +136,7 @@ Your agent learns how mini apps work from `nonladesk guide`, then checks and rel
 - Nonla Desk 0.7.0 or later.
 - [Claude Code](https://claude.com/claude-code) (`claude`) installed and logged in on this Mac (looked up on `PATH` and in `~/.local/bin`).
 - `python3` on this Mac, for the embedded terminal (it provides the PTY).
+- Optional: the [Claude in Chrome](https://claude.com/chrome) extension, for agents that drive your Chrome (local sessions start with `--chrome`).
 - For SSH agents: `ssh` access with keys or your SSH agent (no password prompts; `BatchMode`), and `claude` installed on the host. SSH agents log in to Claude with a token made by `claude setup-token`, which you paste once in **Add SSH agent → Claude login**; it is kept in the app's local storage and sent to the host only through ssh stdin.
 
 ## 🔒 What it touches

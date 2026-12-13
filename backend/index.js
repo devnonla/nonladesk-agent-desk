@@ -516,6 +516,7 @@ module.exports = async function setup(ctx) {
     if (EFFORTS.includes(effort)) args.push('--effort', effort)
     if (extra && extra.length) args.push(...extra)
     const r = remoteOf(cwd)
+    if (!r) args.push('--chrome') // Claude in Chrome lives in this Mac's Chrome, so only local sessions get it
     // Claude Code refuses bypassPermissions as root ("cannot be used with root/sudo privileges"): a root login on the host runs in auto mode instead
     // ssh stdin: first line is the login token (read by RTOKEN), everything after it is claude's stream-json input
     const rargs = args.map(qa).join(' ').replace('--permission-mode bypassPermissions', '--permission-mode "$PM"')
@@ -1239,8 +1240,9 @@ module.exports = async function setup(ctx) {
     const bin = fs.existsSync(path.join(ctx.homePath, '.local', 'bin', 'claude')) ? path.join(ctx.homePath, '.local', 'bin', 'claude') : 'claude'
     let done = false, buf = ''
     const finish = (v) => { if (done) return; done = true; killHard(p); resolve(v) }
-    const iargs = ['-p', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--model', 'haiku', '--max-turns', '1', '--', '.']
     const r = remoteOf(cwd)
+    // same --chrome as live sessions, so Anatomy lists the Claude in Chrome server and its tools
+    const iargs = ['-p', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--model', 'haiku', '--max-turns', '1', ...(r ? [] : ['--chrome']), '--', '.']
     const p = own(r
       ? sshSpawn(r.dest, RTOKEN + 'cd ' + q(r.path) + ' || exit 3; ' + RCLAUDE_RUN + iargs.join(' ') + ' </dev/null')
       : ctx.childProcess.spawn(bin, iargs, { cwd, env: claudeEnv() }))
@@ -1925,7 +1927,7 @@ module.exports = async function setup(ctx) {
     if (live[b.sessionId] && !busy.has(b.sessionId) && !live[b.sessionId].tasks.length) await closeLive(b.sessionId)
     if (running.has(b.sessionId)) return ctx.ipc.send('term-exit', { cwd, error: live[b.sessionId] && !busy.has(b.sessionId) ? 'A background task of this session is still running in chat mode: stop it first, then open Terminal' : 'The session is running in chat mode, wait for the reply to finish, then open Terminal' })
     const bin = fs.existsSync(path.join(ctx.homePath, '.local', 'bin', 'claude')) ? path.join(ctx.homePath, '.local', 'bin', 'claude') : 'claude'
-    args.push(...(await teamArgs(cwd)), ...offArgs(store[cwd]))
+    args.push(...(await teamArgs(cwd)), ...offArgs(store[cwd]), '--chrome')
     const p = ctx.childProcess.spawn('python3', [ptyFile, fs.existsSync(cwd) ? cwd : ctx.homePath, bin, ...args], {
       env: claudeEnv({ TERM: 'xterm-256color', COLORTERM: 'truecolor', COLORFGBG: light ? '0;15' : '15;0', PTY_COLS: String(cols || 100), PTY_ROWS: String(rows || 30) }),
       stdio: ['pipe', 'pipe', 'pipe'],
