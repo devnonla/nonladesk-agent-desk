@@ -2409,6 +2409,7 @@ const clients = new Set(), pending = new Map(), piped = new Map()
 const chrome = childProcess.spawn(bin, ['--user-data-dir=' + profile,
   '--remote-debugging-pipe', '--enable-unsafe-extension-debugging',
   '--disable-blink-features=AutomationControlled', // the pipe would otherwise set navigator.webdriver
+  '--disable-features=DestroyProfileOnBrowserClose', // closing the last window would otherwise unload the profile, extension and all
   '--test-type', // without it Chrome puts an "unsupported command-line flag" bar over the first tab
   '--silent-debugger-extension-api', // no "started debugging this browser" bar moving the page
   '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding', '--disable-background-timer-throttling', // a covered window still takes input
@@ -2505,6 +2506,8 @@ process.on('SIGTERM', quit)
   await pipe('Extensions.loadUnpacked', { path: extension })
   for (let i = 0; i < 150 && !ext; i++) await sleep(100)
   if (!ext) throw new Error('the extension did not connect')
+  // ready only once the startup window is there: a tab asked for before it would make a window of its own
+  for (let i = 0; i < 50 && !(await ask('Target.getTargets')).targetInfos.length; i++) await sleep(100)
   product = (await pipe('Browser.getVersion')).product
   clearTimeout(timer)
   writeState({ port: server.port, token, pid: process.pid })
@@ -2578,6 +2581,19 @@ async function idOf(tabId) {
 chrome.debugger.onEvent.addListener(async (source, method, params) => send({ method, params, sessionId: await idOf(source.tabId) }))
 chrome.debugger.onDetach.addListener(async (source) => send({ method: 'Target.detachedFromTarget', params: { sessionId: idByTab.get(source.tabId) } }))
 
+// one window per profile: every new tab joins it, and only a profile with no window at all gets one.
+// One at a time, or two first tabs would each make a window.
+let opening = Promise.resolve()
+function openTab(url, active) {
+  const next = opening.then(async () => {
+    const windows = await chrome.windows.getAll({ windowTypes: ['normal'] })
+    const win = windows.find((w) => w.focused) || windows[0]
+    return win ? chrome.tabs.create({ windowId: win.id, url, active }) : (await chrome.windows.create({ url, focused: active })).tabs[0]
+  })
+  opening = next.catch(() => {})
+  return next
+}
+
 async function handle(method, params, sessionId) {
   if (sessionId) return (await chrome.debugger.sendCommand({ tabId: await tabOf(sessionId) }, method, params)) || {}
   if (method === 'Target.getTargets') {
@@ -2590,10 +2606,7 @@ async function handle(method, params, sessionId) {
     }) }
   }
   if (method === 'Target.createTarget') {
-    const windows = await chrome.windows.getAll({ windowTypes: ['normal'] })
-    const tab = params.newWindow || !windows.length
-      ? (await chrome.windows.create({ url: params.url, focused: !params.background })).tabs[0]
-      : await chrome.tabs.create({ url: params.url, active: !params.background })
+    const tab = await openTab(params.url, !params.background)
     for (let i = 0; i < 50; i++) {
       const id = await idOf(tab.id)
       if (id) return { targetId: id }
@@ -3072,8 +3085,8 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
     const list = await groupTabs(B, st)
     return '\n\nTab Context:\n' + (execOn ? '- Executed on tabId: ' + execOn + '\n' : '') + '- Available tabs:\n' + list.map(tabLine).join('\n')
   }
-  const newTab = async (B, st, url, newWindow) => {
-    const { targetId } = await B.send('Target.createTarget', { url: 'about:blank', ...(newWindow ? { newWindow: true } : {}) })
+  const newTab = async (B, st, url) => {
+    const { targetId } = await B.send('Target.createTarget', { url: 'about:blank' })
     const n = tabNum(targetId)
     st.group.add(n); st.everGroup = true
     const s = await attach(B, targetId)
@@ -3085,12 +3098,12 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
   let groupQueue = Promise.resolve()
   const createGroup = (B, st) => st.creating || (st.creating = (groupQueue = groupQueue.catch(() => {}).then(async () => { if (!(await groupTabs(B, st)).length) await makeGroup(B, st) })).finally(() => { st.creating = null }))
   const makeGroup = async (B, st) => {
-    // a Chrome just started for this call shows one empty New Tab: use it instead of opening a second window
+    // a Chrome just started for this call shows one empty New Tab: use it instead of opening another tab
     const all = await pages(B)
     const owned = new Set([...mcpSessions.values()].flatMap((x) => [...x.group].map((n) => tidByNum.get(n))))
     const blank = all.length === 1 && /^(chrome:\/\/newtab\/|about:blank)$/.test(all[0].url) && !owned.has(all[0].targetId) ? all[0] : null
     if (blank) { st.group.add(tabNum(blank.targetId)); st.everGroup = true; return }
-    await newTab(B, st, null, true)
+    await newTab(B, st, null)
   }
   const resolveTab = async (B, st, tabId) => {
     if (tabId === undefined || tabId === null || tabId === '') throw new Error('tabId is required. Use tabs_context_mcp first to get available tabs.')
@@ -3191,6 +3204,13 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
     let bin = ''; for (let i = 0; i < out.length; i += 8192) bin += String.fromCharCode.apply(null, out.slice(i, i + 8192))
     return { b64: btoa(bin), W, H, n: frames.length }
   }`
+  // A profile has one window, shared by all its sessions: only the tab on screen takes input and draws frames.
+  // Whatever needs that brings its tab forward and runs one at a time.
+  const onScreen = (B, s, fn) => {
+    const run = (B.screen || Promise.resolve()).then(async () => { await B.send('Page.bringToFront', {}, s).catch(() => {}); return fn() })
+    B.screen = run.catch(() => {})
+    return run
+  }
   const recordFrame = async (B, s, st, tid, action) => {
     const rec = st.rec
     if (!rec || !rec.on || rec.frames.length >= 200) return
@@ -3219,7 +3239,7 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
   const dropFiles = async (B, s, st, tid, coordinate, files) => {
     const p = await toCss(B, s, st, tid, coordinate[0], coordinate[1])
     const data = { items: [], files, dragOperationsMask: 1 }
-    for (const type of ['dragEnter', 'dragOver', 'drop']) await B.send('Input.dispatchDragEvent', { type, x: p.x, y: p.y, data }, s)
+    await onScreen(B, s, async () => { for (const type of ['dragEnter', 'dragOver', 'drop']) await B.send('Input.dispatchDragEvent', { type, x: p.x, y: p.y, data }, s) })
   }
 
   // ── temp files for base64 uploads and GIF drops (any size; Chrome streams files from disk) ──
@@ -3330,7 +3350,7 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
     }
     if (name === 'tabs_create_mcp') {
       if (!(await groupTabs(B, st)).length) { await createGroup(B, st); const l = await groupTabs(B, st); return { parts: [T('Created new tab. Tab ID: ' + l[0].n)], tab: l[0].n } }
-      const n = await newTab(B, st, null, false)
+      const n = await newTab(B, st, null)
       return { parts: [T('Created new tab. Tab ID: ' + n)], tab: n }
     }
     if (name === 'tabs_close_mcp') {
@@ -3349,10 +3369,10 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
         let n
         const empty = !(await groupTabs(B, st)).length
         if (empty && !st.creating) { await createGroup(B, st); n = (await groupTabs(B, st))[0].n }
-        else { await st.creating; n = await newTab(B, st, null, false) }
+        else { await st.creating; n = await newTab(B, st, null) }
         const { s, tid } = await resolveTab(B, st, n)
         const final = await go(B, s, tid, url, a.force)
-        await recordFrame(B, s, st, tid, { label: 'Navigate to ' + final })
+        if (st.rec.on) await onScreen(B, s, () => recordFrame(B, s, st, tid, { label: 'Navigate to ' + final }))
         return { parts: [T('Navigated to ' + final), T('Opened in tab ' + n + '. Close it with tabs_close_mcp when you\'re done.')], tab: n }
       }
       let tabId = a.tabId
@@ -3362,7 +3382,7 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
       }
       const { s, tid, n } = await resolveTab(B, st, tabId)
       const final = await go(B, s, tid, url, a.force)
-      await recordFrame(B, s, st, tid, { label: 'Navigate to ' + final })
+      if (st.rec.on) await onScreen(B, s, () => recordFrame(B, s, st, tid, { label: 'Navigate to ' + final }))
       return { parts: [T(url === 'back' || url === 'forward' ? 'Navigated ' + url + ' to ' + final : 'Navigated to ' + final)], tab: n }
     }
     if (name === 'gif_creator') {
@@ -3399,7 +3419,7 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
     }
     const { s, tid, n } = await resolveTab(B, st, a.tabId)
     const done = (parts) => ({ parts, tab: n })
-    if (name === 'computer') return done(await computer(B, s, st, tid, a))
+    if (name === 'computer') return done(a.action === 'wait' ? await computer(B, s, st, tid, a) : await onScreen(B, s, () => computer(B, s, st, tid, a)))
     if (name === 'read_page') {
       const filter = a.filter === 'interactive' ? 'interactive' : 'all'
       const lines = await lib(B, s, 'tree(' + JSON.stringify(a.ref_id || null) + ',' + JSON.stringify(filter) + ',' + (Number(a.depth) >= 0 && a.depth !== undefined ? Number(a.depth) : 15) + ')')
@@ -3412,7 +3432,7 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
       const head = r.n + ' element' + (r.n === 1 ? '' : 's') + ' share' + (r.n === 1 ? 's' : '') + ' words with the query' + (r.fill.length ? ', then other controls of the kind asked for or on screen:' : ':')
       return done([T(head + '\n' + [...r.list, ...r.fill].join('\n') + (r.more ? '\n\nMore than 20 elements match. Use a more specific query.' : ''))])
     }
-    if (name === 'form_input') { const out = await lib(B, s, 'setValue(' + JSON.stringify(a.ref) + ',' + JSON.stringify(a.value) + ')'); await recordFrame(B, s, st, tid, { label: a.action_summary || 'Fill ' + a.ref }); return done([T(out)]) }
+    if (name === 'form_input') { const out = await lib(B, s, 'setValue(' + JSON.stringify(a.ref) + ',' + JSON.stringify(a.value) + ')'); if (st.rec.on) await onScreen(B, s, () => recordFrame(B, s, st, tid, { label: a.action_summary || 'Fill ' + a.ref })); return done([T(out)]) }
     if (name === 'get_page_text') {
       const r = await lib(B, s, 'text()')
       const info = await evalPage(B, s, '({ t: document.title, u: location.href })')
@@ -3496,8 +3516,6 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
     throw new Error('Unknown tool ' + name)
   }
   const computer = async (B, s, st, tid, a) => {
-    // a tab behind another one takes no input: Chrome never answers the event
-    if (a.action !== 'wait') await B.send('Page.bringToFront', {}, s).catch(() => {})
     const at = () => a.ref ? null : a.coordinate
     const target = async () => {
       if (a.ref) return lib(B, s, 'center(' + JSON.stringify(a.ref) + ')')

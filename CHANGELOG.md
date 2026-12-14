@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.15.2] - 2026-12-14
+
+- Browsers: a profile now has one window. Agents sharing it open tabs next to each other instead of a window each, and take turns for clicks, typing and screenshots.
+- Fixed: closing the last tab or window of a browser left it unusable until **Stop**.
+
 ## [1.15.1] - 2026-12-14
 
 - Fixed: a browser could open with an extra blank window when an agent's first step was to open a page in a new tab.
