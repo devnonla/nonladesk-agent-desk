@@ -3756,7 +3756,7 @@ function Inner({ ctx }) {
   const brAdd = () => { ctx.ipc.send('browser-add', { name: brName }); brCancel() }
   const brStar = (size, filled) => <svg {...svgProps(size)} fill={filled ? 'currentColor' : 'none'}><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z" /></svg>
   const brRow = (b) => {
-    const isDef = browsers.def === b.id, on = !!b.running, signin = !!b.signin, tint = b.tint || BR_TINTS[0][0], c = on || signin ? tint : BR_OFF
+    const isDef = browsers.def === b.id, on = !!b.running, tint = b.tint || BR_TINTS[0][0], c = on ? tint : BR_OFF
     // tabs come in Chrome's strip order; show up to 8 of them, always including the one in front
     const tabs = on ? b.tabs || [] : []
     const front = tabs.find((t) => t.active)
@@ -3808,9 +3808,6 @@ function Inner({ ctx }) {
           : null}
       </div>
     )
-    // Google's "this browser or app may not be secure" page: no retry works in a browser under control
-    const refused = on && tabs.some((t) => /^https:\/\/accounts\.google\.com\/.*\/signin\/rejected/.test(t.url))
-    const signIn = <Button size="small" title="Opens a normal Chrome, not under control, for Google and other sites that refuse to sign in here" onClick={() => ctx.ipc.send('browser-signin', { id: b.id })}>Sign in</Button>
     const trash = (
       <button type="button" title="Delete" aria-label="Delete profile" onClick={() => Modal.confirm({ title: 'Delete browser "' + b.name + '"?', content: 'Its logins, cookies and history are deleted from this Mac.', okText: 'Delete', cancelText: 'Cancel', okButtonProps: { danger: true }, onOk: () => ctx.ipc.send('browser-delete', { id: b.id }) })}
         style={{ display: 'flex', flexShrink: 0, padding: 4, border: 0, borderRadius: 6, background: 'none', cursor: 'pointer', color: T.mute }}><Icon name="trash" size={14} /></button>
@@ -3838,19 +3835,12 @@ function Inner({ ctx }) {
           {extra ? <span title={tabs.filter((t) => !shown.includes(t)).map(tabName).join('\n')} style={{ alignSelf: 'center', marginLeft: 8, fontSize: 12, fontWeight: 600, color: T.mute, flexShrink: 0 }}>+{extra}</span> : null}
         </div>
         {on ? (<>
-        {refused ? (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '10px 14px', background: 'rgba(161,98,7,.13)', fontSize: 13, fontWeight: 600 }}>
-            <span style={{ flex: 1, minWidth: 0 }}>Google does not allow signing in while the browser is under control</span>
-            <Button size="small" type="primary" onClick={() => ctx.ipc.send('browser-signin', { id: b.id, google: true })}>Sign in by hand</Button>
-          </div>
-        ) : null}
         {/* toolbar: address of the active tab */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '7px 10px', borderBottom: '1px solid ' + T.border }}>
           <div style={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: 8, padding: '4px 12px', borderRadius: 999, background: T.muted, fontSize: 12.5, color: T.mute }}>
             <span className="adb-live" style={{ width: 7, height: 7, borderRadius: 4, flexShrink: 0, background: '#22c55e', animation: 'adb-pulse 2s ease-out infinite' }} />
             <span style={{ minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{brAddress(front)}</span>
           </div>
-          {signIn}
           <Button size="small" onClick={() => ctx.ipc.send('browser-stop', { id: b.id })}>Stop</Button>
           {trash}
         </div>
@@ -3863,21 +3853,11 @@ function Inner({ ctx }) {
             {stat('Uptime', b.upSec ? brDur(b.upSec) : '–', b.version ? b.version.replace('/', ' ') : null)}
           </div>
         </div>
-        </>) : signin ? (
-          // a plain Chrome on this profile: the user is signing in by hand
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 14, padding: '16px 18px 18px', background: brMix(c, 5) }}>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 5, minWidth: 0 }}>{nameRow}{folderRow}</div>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 16, height: 104, borderRadius: 10, border: '1.5px dashed ' + brMix(tint, 45, 'var(--border)') }}>
-              <span style={{ fontSize: 14, fontWeight: 600 }}>Sign in in the Chrome window, then click Done</span>
-              <Button type="primary" onClick={() => ctx.ipc.send('browser-done', { id: b.id })}>Done</Button>
-            </div>
-          </div>
-        ) : (
+        </>) : (
           // stopped: an empty window whose whole page is the way to open it
           <div style={{ display: 'flex', flexDirection: 'column', gap: 14, padding: '16px 18px 18px' }}>
             <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 5, flex: 1, minWidth: 0 }}>{nameRow}{folderRow}</div>
-              {signIn}
               {trash}
             </div>
             <button type="button" className="adb-open" disabled={!browsers.chrome} onClick={() => ctx.ipc.send('browser-open', { id: b.id })}

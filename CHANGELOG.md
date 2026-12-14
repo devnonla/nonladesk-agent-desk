@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.15.0] - 2026-12-14
+
+- Browsers: agents now drive Chrome through Agent Desk's own extension, loaded automatically into each profile. There is no DevTools port any more, and pages see `navigator.webdriver` as `false`.
+- Browsers: one mode only. **Sign in**, **Done** and **Sign in by hand** are gone; log in right in the profile's window.
+- Browsers: console messages and network requests are tracked from the first time an agent asks for them on a tab.
+- Browsers: a browser left open by 1.14 is restarted the next time it is used; its logins stay.
+- Browsers: Agent Desk's extension shows the app's icon.
+- Fixed: clicking, typing or scrolling in a tab behind another one timed out.
+
 ## [1.14.1] - 2026-12-13
 
 - Browsers: **Sign in** opens a profile as a normal Chrome window, not under control, so you can log in to Google and other sites that refuse a sign-in in an automated browser. Click **Done** when finished; agents then use the logins. Agents cannot open that profile in the meantime.

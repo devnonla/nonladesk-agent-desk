@@ -2391,9 +2391,244 @@ module.exports = async function setup(ctx) {
 }
 
 // ── Browsers: Chrome profiles that agents drive through Agent Desk's own MCP server ──
-// Each profile is a Chrome started with its own --user-data-dir (cookies, logins, extensions stay apart) and a DevTools port.
+// Each profile is a Chrome started with its own --user-data-dir (cookies, logins, extensions stay apart). No DevTools port:
+// a small helper process (BRIDGE_HOST) starts Chrome, loads Agent Desk's extension (BRIDGE_EXTENSION) into it over
+// --remote-debugging-pipe and passes messages between this backend and the extension, which drives the tabs.
 // Agent Desk serves an MCP endpoint (Streamable HTTP, 127.0.0.1 only, bearer token) per profile with browser tools shaped
 // like Claude in Chrome's, and passes it to each agent with --mcp-config. SSH agents reach it through a reverse tunnel.
+
+// Runs detached, one per open profile, so a browser survives a restart of this backend. It ends when its Chrome ends.
+// Arguments: chrome, profile folder, extension folder, state file.
+const BRIDGE_HOST = String.raw`const fs = require('fs'), path = require('path'), crypto = require('crypto'), childProcess = require('child_process')
+const [bin, profile, extension, stateFile] = process.argv.slice(2)
+const token = crypto.randomBytes(24).toString('hex')
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+let ext = null, product = '', seq = 0, pipeSeq = 0
+const clients = new Set(), pending = new Map(), piped = new Map()
+
+const chrome = childProcess.spawn(bin, ['--user-data-dir=' + profile,
+  '--remote-debugging-pipe', '--enable-unsafe-extension-debugging',
+  '--disable-blink-features=AutomationControlled', // the pipe would otherwise set navigator.webdriver
+  '--test-type', // without it Chrome puts an "unsupported command-line flag" bar over the first tab
+  '--silent-debugger-extension-api', // no "started debugging this browser" bar moving the page
+  '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding', '--disable-background-timer-throttling', // a covered window still takes input
+  '--no-first-run', '--no-default-browser-check', 'about:blank'], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] })
+
+const pipe = (method, params, sessionId) => new Promise((resolve, reject) => {
+  piped.set(++pipeSeq, { resolve, reject })
+  chrome.stdio[3].write(JSON.stringify({ id: pipeSeq, method, params: params || {}, sessionId }) + '\0')
+})
+let buffer = ''
+chrome.stdio[4].setEncoding('utf8')
+chrome.stdio[4].on('data', (chunk) => {
+  buffer += chunk
+  for (let end = buffer.indexOf('\0'); end >= 0; end = buffer.indexOf('\0')) {
+    const m = JSON.parse(buffer.slice(0, end)); buffer = buffer.slice(end + 1)
+    const p = piped.get(m.id)
+    if (!p) continue
+    piped.delete(m.id)
+    if (m.error) p.reject(new Error(m.error.message)); else p.resolve(m.result || {})
+  }
+})
+
+const ask = async (method, params, sessionId) => {
+  for (let i = 0; i < 100 && !ext; i++) await sleep(100)
+  if (!ext) throw new Error('The browser extension is not connected')
+  return new Promise((resolve, reject) => {
+    pending.set(++seq, { resolve, reject })
+    ext.send(JSON.stringify({ id: seq, method, params: params || {}, sessionId }))
+  })
+}
+
+const run = async (m) => {
+  if (m.method === 'Browser.close') { pipe('Browser.close').catch(() => {}); return {} }
+  return ask(m.method, m.params, m.sessionId)
+}
+
+const server = Bun.serve({
+  hostname: '127.0.0.1',
+  port: 0,
+  async fetch(req, srv) {
+    const url = new URL(req.url), origin = req.headers.get('origin'), role = url.pathname.slice(1)
+    if (url.searchParams.get('token') !== token) return new Response('', { status: 401 })
+    // only the extension may come from a browser; web pages get nothing
+    if (role === 'ext' ? !String(origin).startsWith('chrome-extension://') : origin !== null) return new Response('', { status: 403 })
+    if (role === 'ext' || role === 'ctl') return srv.upgrade(req, { data: { role } }) ? undefined : new Response('', { status: 400 })
+    if (role === 'version') return Response.json({ Browser: product })
+    if (role === 'list') {
+      const { targetInfos } = await ask('Target.getTargets')
+      return Response.json(targetInfos.map((t) => ({ id: t.targetId, type: t.type, title: t.title, url: t.url, faviconUrl: t.faviconUrl })))
+    }
+    return new Response('', { status: 404 })
+  },
+  websocket: {
+    maxPayloadLength: 256 * 1024 * 1024,
+    backpressureLimit: 256 * 1024 * 1024,
+    idleTimeout: 0,
+    open(ws) { if (ws.data.role === 'ext') ext = ws; else clients.add(ws) },
+    close(ws) {
+      if (ext === ws) { ext = null; for (const p of pending.values()) p.reject(new Error('The browser extension disconnected')); pending.clear() }
+      clients.delete(ws)
+    },
+    message(ws, data) {
+      const m = JSON.parse(String(data))
+      if (ws.data.role === 'ctl') {
+        run(m).then((result) => ws.send(JSON.stringify({ id: m.id, result })), (e) => ws.send(JSON.stringify({ id: m.id, error: { message: e.message } })))
+      } else if (m.id) {
+        const p = pending.get(m.id)
+        if (!p) return
+        pending.delete(m.id)
+        if (m.error) p.reject(new Error(m.error.message)); else p.resolve(m.result)
+      } else if (m.method) for (const c of clients) c.send(String(data))
+    },
+  },
+})
+
+const writeState = (o) => {
+  fs.writeFileSync(stateFile + '.tmp', JSON.stringify(o), { mode: 0o600 })
+  fs.renameSync(stateFile + '.tmp', stateFile)
+}
+const end = () => {
+  try { if (JSON.parse(fs.readFileSync(stateFile, 'utf8')).token === token) fs.unlinkSync(stateFile) } catch (e) {}
+  process.exit(0)
+}
+chrome.on('error', (e) => { writeState({ error: e.message }); process.exit(1) })
+chrome.on('exit', end)
+// SIGINT lets Chrome save its cookies
+const quit = async () => { pipe('Browser.close').catch(() => {}); await sleep(8000); chrome.kill('SIGINT'); await sleep(2000); end() }
+process.on('SIGINT', quit)
+process.on('SIGTERM', quit)
+
+;(async () => {
+  fs.writeFileSync(path.join(extension, 'config.json'), JSON.stringify({ port: server.port, token }), { mode: 0o600 })
+  const timer = setTimeout(() => fail('Chrome did not answer'), 20000)
+  await pipe('Extensions.loadUnpacked', { path: extension })
+  for (let i = 0; i < 150 && !ext; i++) await sleep(100)
+  if (!ext) throw new Error('the extension did not connect')
+  product = (await pipe('Browser.getVersion')).product
+  clearTimeout(timer)
+  writeState({ port: server.port, token, pid: process.pid })
+})().catch((e) => fail(e.message))
+function fail(message) {
+  writeState({ error: message })
+  chrome.kill('SIGKILL')
+  process.exit(1)
+}
+`
+
+// Agent Desk's icon.svg as PNG: an extension cannot use SVG
+const BRIDGE_ICONS = { 16: 'icon16.png', 32: 'icon32.png', 48: 'icon48.png', 128: 'icon128.png' }
+
+// The extension: speaks the same messages as Chrome's DevTools protocol, so the tools below do not care that it is in between.
+// A session id is the tab's target id. Target.* and Browser.* are done with the extension API, the rest goes to chrome.debugger.
+const BRIDGE_EXTENSION = {
+  // base64
+  'icon16.png': 'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAAXNSR0IArs4c6QAAAERlWElmTU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAEKADAAQAAAABAAAAEAAAAAA0VXHyAAACjElEQVQ4EaWTzUtVQRjGnzPnnns8917RVLQPMCKouygrgyBIRaKFYJALiSToL6gWbYoK3LpoHQRtQuzDKDDCkkCSqI2flNpCsyxDvJoevR8d58xM78zpFm5rYIZh3uf38M77zgD/OawiPzjYGavf29Ye95KNQggHjgcEeQpLwE0BvADbtvlmITc0Ovu0t7m5MyyymJx8FN9YmOpRMqeU4jRp+HNq/e4F5d85r9TqTHSmY6TRWs38McjMDncosaHk5roSYV7xsScqc/OwWrxYrRYv1ajMjTq1OfJQCZ43Gq3VjDZgenG9ZBNYHDLk4C9vwe++DGQz8BIJJDy6Sm4FGz1XwF90QfKAqHjEEBvTBrCsGAIfvPca/OFnsOMuOGyoUJmw3ut81wZuo2z5M+yzXcTYhi0aqK/3ruNjfzcCp5TKFkASG+HGAzaVm1HE7XuA/QHDtjNXTTgyEAJsXwPsL9+hluYh8uuQUlAG3NBWzIGybDiJUrDqY6RtAojRwxhIybGrsQ3V9adAfcKPoX7k5qZR3txKEoW1wedI7kmjoqEFjpuAk0rBX/j018DkGhQgRQgrFEhu343g/SjC8ZFIlC2YM0tIowFpi/czGSipLMpZFxOFmSn4b19Bp539MGwMnMoarL0ZQBlpkgeO0tuSMAxFIwNL0asid2qRlz4Ip2YHVvp6wJKlxoCVlKDydAdiFVVRGx1GNdHM73cggsJrUzBFhWUMuelxxHfWIpGuM1Pvc9MTJgbSaK1mtIHJYIl/e8yWndbyyqpzjAzcEyfBXA/ZsXdag9SR45DBT7AYNZLZWF1euq8ZHdvymQ7VtrTbMaeR3oAj6Z7aTI/inlngIuRDE/P9Wz+TUf3j8gtWUE9z9h8dKAAAAABJRU5ErkJggg==',
+  'icon32.png': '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',
+  'icon48.png': 'iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAAAAXNSR0IArs4c6QAAAERlWElmTU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAMKADAAQAAAABAAAAMAAAAADbN2wMAAANBElEQVRoBe1ZWYwcxRn+unuOndmZnT289q4dbK8PfAHhChhsWIfESriCFCRQIvKQSIjwkoTwYCQUFKEQsASWorwkCkqUgAI4ErchiQ34AOP4wEAwtmOwMca7613vObM7M33m+6unZ3uO9Tpx8uaye7q6uuqv7/uvqq4FzpfzGjgnDWhnN9rTBj7dfQUca43rYKXrOinPc89u6Fn20ohE16M53cAuGNGt7Quv2gdo3nTDpyXQd+idG3R464xIbE26uTVmxBLQIxHKnWaoEWWfEklNB2xrOixw2ccx88iODJmObW51oa3vWLrqzTMNnBKF5x2I9R8eejgSid2faZ8d0eMpaLoAn6aIKiMN8PoOYeDlxwm8iLZb7oMx93LWC4A3rVLhuTbcYg6jAz22bZtPzFzS+pCmrTDrzVyXwLFjxxqSxZO/a8o03xXLdFDjcc5LbVbPHR4t7wyDSnfh7P0Lel/9FQb7TiJC5Sdb2jH3pnthXPM9kouDrsjOocGhagBSo9VckjdH+zA2OvL0RHzO3V1dXdRAZakzFDj18Y7H0i0t6+LNs6l1gjoLrQkwL9sP+9VfYHDPK+ifAFoaY4jqGvqyRbQ3eGi/uBvR238JrXmOskwllDpPtKbHoCuO9CA7PLx+1vLrHqjuVUNg4MjObkM3Njd1LIjq9GPvTOA5WgNVHGuAc/BN2K89ivEvDmPU4Ti+aUvqMAiif9yBSzlNhoPMrDmI3PwgjIu/CVimb9kaFJMwNcpxabGxvqOW4zpr2xdfu23yLQM//LBx40bDsawH022dJfDTZBpax+M/a8uvYT37E4yfPIIhO4Z0nFZjiRmaciFxo1RMR86NIHe6B+bGn8Lc9BjBO3Q7xpUoSVywziUKFEUKJsEmGJXw0k8F9+EjOy9zNWNX8+yFMfqOLzDcO1yP0mVGemG9vh7uPzeh4OropdvMSRnImh7Bg0R8GXnbw1jRRXvSwClao5lhkNAdaAtXIXbbQ9DaF9Ea+bD0qjphkuxIz1FT9+yVLYuv3R90qLAAc9fXU5mWmKb5fi/arf3HoQTvHtuL4h/vhvvByygiilME39loUOMaBHAyyuRbUmwiosGhMW2XccA+g8Sa9+hmR3ag+Kcfwvl4sx/cEthqkAwMX0yoxJTKNMcEYwBe7hUEXFdbaYhmS/98E5TsKgJpFQlq+92nOfHdjPbDMI0G9OYczKB2k1ENOdNVd3GbciGuxhjfWbQM22eldJJwkddoitOfwXz2Ptg7nqSSmZ1KyiuPVRUfkWATjOF34WlI2m3U6/okwcvCZE7AfPFnsJhpNKugtNibdTCLWk0RoMNuWRJoJBHhGxSpSwzkSYD/EWVszGrUMVwgCS8CzbVgbXoUFmV75ji8UvIQ//cvSmJdsAnGQK7cKwgwZ5XeyeyhS1Lk4HGYz/wYzp6NXPIJxtGUFjvo84kS4CIZCLg4XUZGh4tYROIix1iQwJP0OpMkRkhi3GIuk0z2/iso/uEHcE9+VHKpSQxiA1XKGP3HSgLSxn6isYC95Hf3+Hswn7oH7pG31UQ5WnqYLiBaVGBFNlGNEkwjfT+Yy5/C/xWZmQYdEzQBQ0F1iTDFzqT1hMQQ5WnRGLwTH8B67j64n+0hidjkYIUpLNGv1xAQLGUEFOAcfIOa/xEt8LkCLxONFByI5gW8aJNKV0EqwNJxapPP0ha+pE2CWe4mLWVwZtl1CN/OtIECA39wgiRoCY8Ll/nUvbB3/Rkety+yppQxCbxQqbO5KVHlQGf3c3D/+hgMx6Y2ohjgBOImbQxYmbBY9FRmEd8vULMmGRwZdJV2RePyzLBXrsNHBcOml46zrwS8EJSsJSRk0csWPAwwzbYnI9DtCTivPUIheRirvs8tCjHUMW0NAXEdSZN4/yVuCx7hZC5G6aODE6ZyG9GaRWCSFh25s3sAThQj9TMV0aWUYIyQYEiRjIYGlW65YnP9ENdqYmJo3LxBWV676jsM0aI/OPRbQ0DjhsztPYTPn38cn56YQM42FGCZkPP4pYRCbuIS51JErljFJiWxqojLmg5OMrtJ4DdFPcx7YQPmX3ApjJldNVOVMQVvZNnuObgXew58gmFTh02LCEjRlGhfXezM6v+siCy5ZB6RL3e5aGAMFTXsO9KDz/czgUiKryo1BFzbRNOFV6N54aXMyXl4/MhQblU18P/+SMXJB47Ltadp7lK0rFitnqvnraHkMWDTHfOw+oHf4/j259Gz+2/I9hzlGjZGx6WJS6uxqEjlIGrqv7cHVaz+yw8zvePwJmsRAzuZQtMFizH7irWY1307km2d8CzuV6pKDQF5L8xjjRksufUeLFx7F3J9xzFy7COMHD+IbO9R5GVHmRvh518BDgmrSblvFwCVRbFjEwGGisSZvy3R+bEUZYKLI5bKIDljNlIdXWietwzNXSuQ6uxCNJFW22nBVOMulFmHQEkb8mXl5tXeRzQhQsVRHbPIL8MJ2PksCtkhjH92GCP7dkDLZBDp/BKc/DicYp6TkhhlCHiNaUZjbEXiCWo2DavnBNzRYWQuvw6p+UsQT7ewvYlfokkYXAekiDJcpk75RpbirziVipD2GgK0JDweBqilW/VnjWnChVV2mUgiqUycaO2AuXMHUlwfdLeAzLL5aL7tRtVPvqTCRUiIuJFtr2P0wL/4zcuNXW8/WtZ8m+hk70SynNwpyldjLVCPyhNs1aWGQHWH8HOZlPgrSbqFPMyhU9QU3YdaH9zyAszhfrR+7TboJBm4lErN4xMY2vIisu/tpDW4ulLD5lC/spjWkKiPLjR54IyhJlWtdStlAlKd7k73MAiy5YZbCTah3EWjP2f3vYNTz/wW1uAANB6/yCV1aVPg2UdcSyfolq/eoojKQcC08wV4qhjUsYDYKbiqepcfqQ8ViBpSl1wFozGN05uegz3YT8BRFE58SsC/QdvNd9I7NL57FtbpU+qdgI3OmIUZN92JxKJlzCzcGarTDLqcgDxjqX1fh8CkMmplSRqlvzIjFI9/ou4S2AI6feV1GH3n73DHc+rZGhpA/8YnVeC7hYIPngB1kk1fuZpWsDF+4D01hexC47Pnqj7KTWsnVjqthT9FEPsnevW6+7YZeuNl5SoSmOUidVlG5WIRv/d46hDU/QpPGBgrw1teUudHqo0/4lLpK1ah9RsM6KmsIGLrQKpjAfaawt8EnMsskT96iF3kw8QHq4CorDNJQLWVyKh68KPWikokIktkimw9xo3kVCTqMKhLQMxYz5Ry1KrHG5C+7BqM7XorgDR5pxUkM00JgIQkO6mgnRylFiiRKbKr3wXdfDyVxOVdLYGgT3APJPCuhFDT6au7kVz6ZaZC2aOzEJh87I/t2Y4cs1DgRv7L0C9dJbnsUjR95Xq6TRC0jCtZ5DItpbZQ/4pqyNqh9hoC6lNSnWrXYSADpZkmNjLNvguJXH78ZP+xFbn970qPSQsELhRyCekTbW6jEtbInqVkLKpGUqkSLgLql3qbylAUcpCuj4tmFFdOqshMcecmSGlM+Iy9+waGGdhBPteTjYi0tZfHS13aFFoClb4yhrrnGFpCvo6EpFIOBda5CyZlNWJktVwqCNARdsk5ZD2m5RGliswhrpLdvR0jb23yWwlC/Lj1xjsQ77yAwOhivKTeetMdvo8LUBYZk929TcmY9O86yEtsBJNgE4z+ZP5vBQEjGtkykePBILWihCqtUGidu2yrZXGSvY0UlZUEPBev5JKLJuND3tk2khdehNZbuLCxj9r3sF3GqgWOsmS+M/4jJsEmGGW+oFQQ2Lr/iw9t29rG88fS+zNohNPxE4mLT4QfHUVqN0HwdyAh4CX/y9BQkRU3ISTYR/rKGFkARQZ1W1dJZcVRju5ZEGyCMSTWd/dwQ+/B7d2xSHRzPN0c9c9Iw28n64JPFrLCscPIf3KQWekSxOct8t2GoIZeeaa80iaXX4a2b33X93du5GQVnzj0odpKNHRdSJwqGiaFV9XkFLuYHbFM21rbuex6+t1kqclC0qH3420bGqzCOi/CXSLNW6PO0nhxtYYFS9GwaLkCJ1sMKepcTrld0NG3pIot9onPXYD4/MX+GLWwTTUDQ1cWTP5pyrTMDZ3LuyvAi/QKFypNh0LC/Xk2m30aPJuhMwcoWCeQ8CVeK0FvFUs+7wOVAQ0LlvCkLapO2xILl1bIkJjw6EJyV/KUvwVj5R5059zEIFgEU9AcvpNi/eId4B/5tNMPG5Ho/cl0U4SbZ5UxRL+ctf6gcKsE+amTqiXKv8qIJqcvonGfiA4GbXbMdmzriZnejIe0Ff/BH/nCE/Ud2HaDbhjreKC7JtHYGNO5aKmVN1ikwp2r64wFVehq0xUfN7/8uLjlx8dN13W3uo6zvmNF95tnGjulBaoHDRx6+0rXc9ZQjyvpVSk6cHWXc3zm39MM5Chkl64ZW9uXrt57jgLPDz+vgbPRwL8B5snN7fu1HFoAAAAASUVORK5CYII=',
+  'icon128.png': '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',
+  'manifest.json': JSON.stringify({
+    manifest_version: 3, name: 'Agent Desk', description: 'Lets the agents of Agent Desk use this browser.', version: '1.0.0', minimum_chrome_version: '125',
+    icons: BRIDGE_ICONS, action: { default_icon: BRIDGE_ICONS, default_title: 'Agent Desk' },
+    background: { service_worker: 'background.js' }, permissions: ['alarms', 'debugger', 'tabs'], host_permissions: ['<all_urls>'],
+  }),
+  'background.js': String.raw`let socket = null
+const send = (m) => { if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(m)) }
+
+async function connect() {
+  if (socket && socket.readyState <= WebSocket.OPEN) return
+  const config = await (await fetch(chrome.runtime.getURL('config.json'), { cache: 'no-store' })).json()
+  if (socket && socket.readyState <= WebSocket.OPEN) return
+  const ws = socket = new WebSocket('ws://127.0.0.1:' + config.port + '/ext?token=' + config.token)
+  ws.onclose = () => setTimeout(connect, 1000)
+  ws.onmessage = async ({ data }) => {
+    const m = JSON.parse(data)
+    try { send({ id: m.id, result: await handle(m.method, m.params, m.sessionId) }) }
+    catch (e) {
+      let message = String((e && e.message) || e)
+      try { message = JSON.parse(message).message || message } catch (x) {} // chrome.debugger wraps CDP errors in JSON
+      send({ id: m.id, error: { message } })
+    }
+  }
+}
+// traffic keeps the service worker alive; the alarm brings it back if it was stopped anyway
+setInterval(() => send({ type: 'ping' }), 20000)
+chrome.alarms.create('connect', { periodInMinutes: 0.5 })
+chrome.alarms.onAlarm.addListener(connect)
+chrome.runtime.onStartup.addListener(connect)
+chrome.runtime.onInstalled.addListener(connect)
+connect()
+
+const tabById = new Map(), idByTab = new Map()
+async function targets() {
+  const list = (await chrome.debugger.getTargets()).filter((t) => t.type === 'page' && t.tabId !== undefined)
+  for (const t of list) { tabById.set(t.id, t.tabId); idByTab.set(t.tabId, t.id) }
+  return list
+}
+async function tabOf(targetId) {
+  if (!tabById.has(targetId)) await targets()
+  if (!tabById.has(targetId)) throw new Error('No tab with id ' + targetId)
+  return tabById.get(targetId)
+}
+async function idOf(tabId) {
+  if (!idByTab.has(tabId)) await targets()
+  return idByTab.get(tabId)
+}
+
+chrome.debugger.onEvent.addListener(async (source, method, params) => send({ method, params, sessionId: await idOf(source.tabId) }))
+chrome.debugger.onDetach.addListener(async (source) => send({ method: 'Target.detachedFromTarget', params: { sessionId: idByTab.get(source.tabId) } }))
+
+async function handle(method, params, sessionId) {
+  if (sessionId) return (await chrome.debugger.sendCommand({ tabId: await tabOf(sessionId) }, method, params)) || {}
+  if (method === 'Target.getTargets') {
+    const [list, tabs, win] = await Promise.all([targets(), chrome.tabs.query({}), chrome.windows.getLastFocused().catch(() => null)])
+    const byId = new Map(tabs.map((t) => [t.id, t]))
+    const front = (t) => (t.active && win && t.windowId === win.id ? 2 : t.active ? 1 : 0)
+    return { targetInfos: list.filter((t) => byId.has(t.tabId)).sort((a, b) => front(byId.get(b.tabId)) - front(byId.get(a.tabId))).map((t) => {
+      const tab = byId.get(t.tabId)
+      return { targetId: t.id, type: 'page', title: tab.title || '', url: tab.url || tab.pendingUrl || t.url, faviconUrl: tab.favIconUrl || '', attached: t.attached }
+    }) }
+  }
+  if (method === 'Target.createTarget') {
+    const windows = await chrome.windows.getAll({ windowTypes: ['normal'] })
+    const tab = params.newWindow || !windows.length
+      ? (await chrome.windows.create({ url: params.url, focused: !params.background })).tabs[0]
+      : await chrome.tabs.create({ url: params.url, active: !params.background })
+    for (let i = 0; i < 50; i++) {
+      const id = await idOf(tab.id)
+      if (id) return { targetId: id }
+      await new Promise((r) => setTimeout(r, 100))
+    }
+    throw new Error('The new tab did not appear')
+  }
+  const tabId = params.targetId !== undefined ? await tabOf(params.targetId) : undefined
+  if (method === 'Target.attachToTarget') {
+    const tab = await chrome.tabs.get(tabId)
+    // extensions may not attach to Chrome's own pages; an empty New Tab can simply become a blank one
+    if (/^chrome:\/\/(newtab|new-tab-page)/.test(tab.url || tab.pendingUrl || '')) {
+      await chrome.tabs.update(tabId, { url: 'about:blank' })
+      for (let i = 0; i < 50 && (await chrome.tabs.get(tabId)).url !== 'about:blank'; i++) await new Promise((r) => setTimeout(r, 100))
+    }
+    try { await chrome.debugger.attach({ tabId }, '1.3') } catch (e) { if (!/already attached/i.test(e.message)) throw e }
+    return { sessionId: params.targetId }
+  }
+  if (method === 'Target.closeTarget') { await chrome.tabs.remove(tabId); return { success: true } }
+  if (method === 'Target.activateTarget') {
+    const tab = await chrome.tabs.update(tabId, { active: true })
+    await chrome.windows.update(tab.windowId, { focused: true })
+    return {}
+  }
+  if (method === 'Browser.getWindowForTarget') return { windowId: (await chrome.tabs.get(tabId)).windowId }
+  if (method === 'Browser.setWindowBounds') {
+    const b = params.bounds
+    await chrome.windows.update(params.windowId, b.windowState ? { state: b.windowState } : { width: b.width, height: b.height })
+    return {}
+  }
+  throw new Error(method + ' is not supported')
+}
+`,
+}
+
 function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf, claudeEnv, killHard, sshExec }) {
   const http = require('http')
   const baseDir = path.join(ctx.homePath, '.nonla-desk', 'agent-desk', 'browsers')
@@ -2428,34 +2663,59 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
   }
 
   // ── Chrome processes ──
-  const cdpPort = async (id) => {
-    let port
-    try { port = Number(fs.readFileSync(path.join(profDir(id), 'DevToolsActivePort'), 'utf8').split('\n')[0]) } catch (e) { return null }
-    if (!port) return null
-    try { const r = await fetch('http://127.0.0.1:' + port + '/json/version', { signal: AbortSignal.timeout(1500) }); if (r.ok) return port } catch (e) {}
+  const bridgeDir = path.join(ctx.homePath, '.nonla-desk', 'agent-desk', 'bridge')
+  const stateFile = (id) => path.join(profDir(id), 'AgentDeskBridge.json')
+  const readState = (id) => { try { return JSON.parse(fs.readFileSync(stateFile(id), 'utf8')) } catch (e) { return null } }
+  const bridgeUrl = (b, what) => 'http://127.0.0.1:' + b.port + '/' + what + '?token=' + b.token
+  // the helper of a running profile, null when there is none
+  const bridge = async (id) => {
+    const st = readState(id)
+    if (!st || !st.port) return null
+    try { const r = await fetch(bridgeUrl(st, 'version'), { signal: AbortSignal.timeout(1500) }); if (r.ok) return st } catch (e) {}
     return null
   }
-  // fewer background services and renderer processes; nothing a page can observe changes (still a normal, visible Chrome)
-  const LEAN = ['--disable-background-networking', '--disable-component-update', '--disable-sync', '--disable-default-apps',
-    '--disable-features=Translate,OptimizationHints,MediaRouter,InterestFeedContentSuggestions', '--renderer-process-limit=4']
+  // the helper and the extension are written out again at every start, so an update of the app reaches them
+  const writeBridge = () => {
+    const extension = path.join(bridgeDir, 'extension')
+    fs.mkdirSync(extension, { recursive: true, mode: 0o700 })
+    for (const [name, text] of Object.entries(BRIDGE_EXTENSION)) fs.writeFileSync(path.join(extension, name), name.endsWith('.png') ? Buffer.from(text, 'base64') : text)
+    fs.writeFileSync(path.join(bridgeDir, 'host.js'), BRIDGE_HOST)
+    return extension
+  }
+  const mains = (ps, id) => ps.filter((x) => runsIn(x.cmd, id) && !/\s--type=/.test(x.cmd))
+  // a Chrome on this profile that no helper owns (left from an earlier version): quit it, keeping its cookies
+  const quitLeftover = async (id) => {
+    for (const x of mains(await psList(), id)) { try { process.kill(x.pid, 'SIGINT') } catch (e) {} }
+    for (let i = 0; i < 40 && mains(await psList(), id).length; i++) await sleep(250)
+    if (mains(await psList(), id).length) throw new Error('This browser is still closing; try again in a moment')
+  }
   const launching = {}
   const lastUse = {} // id → last activity: a tool call, Open, or a tab that changed (the user browsing by hand)
   const tabSig = {} // id → tabs' ids, urls and titles at the last idle check
   const busy = {} // id → tool calls running now
-  const signing = {} // id → the plain window for signing in is being opened
   const launch = (id) => launching[id] || (launching[id] = (async () => {
     try {
-      const up = await cdpPort(id)
+      const up = await bridge(id)
       if (up) return up
-      if (signing[id] || plainPid(await psList(), id)) throw new Error('This browser profile is open for the user to sign in. Ask them to click Done on the Browsers page, then try again.')
       const c = findChrome()
       if (!c) throw new Error('No Chrome found on this Mac: install Google Chrome (or Chromium, Edge, Brave)')
       fs.mkdirSync(profDir(id), { recursive: true, mode: 0o700 })
-      try { fs.unlinkSync(path.join(profDir(id), 'DevToolsActivePort')) } catch (e) {}
-      const p = ctx.childProcess.spawn(c.bin, ['--user-data-dir=' + profDir(id), '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check', ...LEAN], { detached: true, stdio: 'ignore' })
+      await quitLeftover(id)
+      // one extension folder per profile: its config.json names that profile's helper
+      const extension = path.join(profDir(id), 'AgentDeskExtension')
+      fs.rmSync(extension, { recursive: true, force: true })
+      fs.cpSync(writeBridge(), extension, { recursive: true })
+      try { fs.unlinkSync(stateFile(id)) } catch (e) {}
+      const p = ctx.childProcess.spawn(process.execPath, [path.join(bridgeDir, 'host.js'), c.bin, profDir(id), extension, stateFile(id)], { detached: true, stdio: 'ignore' })
       p.on('error', () => {})
       p.unref()
-      for (let i = 0; i < 80; i++) { await sleep(250); const port = await cdpPort(id); if (port) { pushStatus(); return port } }
+      for (let i = 0; i < 100; i++) {
+        await sleep(250)
+        const st = readState(id)
+        if (st && st.error) throw new Error('The browser did not start: ' + st.error + ' (update ' + c.name + ' if it is old)')
+        const b = await bridge(id)
+        if (b) { pushStatus(); return b }
+      }
       throw new Error('Chrome did not start for this profile')
     } finally { delete launching[id] }
   })())
@@ -2469,12 +2729,11 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
     return (connecting[id] = openConn(id, start).finally(() => { delete connecting[id] }))
   }
   const openConn = async (id, start) => {
-    let port = await cdpPort(id)
-    if (!port) { if (!start) return null; port = await launch(id) }
-    const ver = await (await fetch('http://127.0.0.1:' + port + '/json/version', { signal: AbortSignal.timeout(5000) })).json()
+    let b = await bridge(id)
+    if (!b) { if (!start) return null; b = await launch(id) }
     const B = { id, closed: false, seq: 0, pending: new Map(), sess: new Map(), tidOf: new Map(), logs: new Map(), net: new Map(), origin: new Map(), dialogWait: new Map() }
     await new Promise((resolve, reject) => {
-      const ws = new WebSocket(ver.webSocketDebuggerUrl)
+      const ws = new WebSocket('ws://127.0.0.1:' + b.port + '/ctl?token=' + b.token)
       B.ws = ws
       const t = ctx.setTimeout(() => { reject(new Error('Could not connect to the browser: timed out')); try { ws.close() } catch (e) {} }, 10000)
       ws.onopen = () => { ctx.clearTimeout(t); resolve() }
@@ -2549,12 +2808,14 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
     const p = (async () => {
       const { sessionId } = await B.send('Target.attachToTarget', { targetId: tid, flatten: true })
       B.sess.set(tid, sessionId); B.tidOf.set(sessionId, tid)
-      await Promise.all(['Page.enable', 'Runtime.enable', 'Log.enable', 'Network.enable'].map((m) => B.send(m, {}, sessionId).catch(() => {})))
+      await B.send('Page.enable', {}, sessionId).catch(() => {})
       return sessionId
     })().finally(() => B.attaching.delete(tid))
     B.attaching.set(tid, p)
     return p
   }
+
+  const watch = (B, s) => Promise.all(['Runtime.enable', 'Log.enable', 'Network.enable'].map((m) => B.send(m, {}, s).catch(() => {})))
 
   // ── code run in the page: refs, accessibility-style tree, find, form input, text ──
   // Refs are given out in the order elements are first listed and stay the same until the page reloads.
@@ -3170,6 +3431,8 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
       return done([T(v.type === 'undefined' ? 'undefined' : v.value !== undefined ? (typeof v.value === 'string' ? v.value : JSON.stringify(sortKeys(v.value), null, 2)) : v.description || v.type)])
     }
     if (name === 'read_console_messages') {
+      await watch(B, s)
+      await sleep(100)
       const all = B.logs.get(tid) || []
       let re = null
       if (a.pattern && String(a.pattern).length > 500) throw new Error('Pattern is too long (500 characters at most)')
@@ -3182,10 +3445,11 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
       return done([T('Found ' + l.length + ' console message' + (l.length === 1 ? '' : 's') + ':\n\n' + l.map((m, i) => '[' + (i + 1) + '] [' + hhmm(m.at) + '] [' + (LEVEL[m.level] || String(m.level).toUpperCase()) + ']\n' + m.text).join('\n\n'))])
     }
     if (name === 'read_network_requests') {
+      await watch(B, s)
       const map = B.net.get(tid) || new Map()
       const all = [...map.values()].filter((e) => !a.urlPattern || e.url.includes(a.urlPattern))
       if (a.clear) map.clear()
-      if (!all.length) return done([T('No network requests found for this tab.\n\nNote: Network tracking starts when the browser connects to the tab. If the page loaded before that, you may need to refresh the page or perform actions that trigger network requests.')])
+      if (!all.length) return done([T('No network requests found for this tab.\n\nNote: Network tracking starts the first time this tool is called on a tab. If the page loaded before that, you may need to refresh the page or perform actions that trigger network requests.')])
       const lim = Number(a.limit) || 100, shown = all.slice(0, lim)
       return done([T('Found ' + all.length + ' network request' + (all.length === 1 ? '' : 's') + (shown.length < all.length ? ' (showing first ' + shown.length + ' of ' + all.length + ')' : '') + ':\n\n' +
         shown.map((e, i) => (i + 1) + '. url: ' + (e.url.startsWith('data:') ? 'data:' : e.url) + '\n   method: ' + e.method + '\n   ' + (e.error ? 'error: ' + e.error : 'statusCode: ' + (e.status != null ? e.status : 'pending'))).join('\n\n'))])
@@ -3228,6 +3492,8 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
     throw new Error('Unknown tool ' + name)
   }
   const computer = async (B, s, st, tid, a) => {
+    // a tab behind another one takes no input: Chrome never answers the event
+    if (a.action !== 'wait') await B.send('Page.bringToFront', {}, s).catch(() => {})
     const at = () => a.ref ? null : a.coordinate
     const target = async () => {
       if (a.ref) return lib(B, s, 'center(' + JSON.stringify(a.ref) + ')')
@@ -3554,7 +3820,7 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
     }
     return [...out, ...left.reverse().map((t) => ({ ...t, win: out.length ? out[out.length - 1].win : 0 }))] // not logged yet: newest last
   }
-  const stats = async (id, port, ps) => {
+  const stats = async (id, b, ps) => {
     const o = {}
     const main = ps.find((x) => runsIn(x.cmd, id) && !/\s--type=/.test(x.cmd))
     if (main) {
@@ -3568,21 +3834,21 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
       o.ramMB = fp != null ? fp : Math.round(rss / 1024); o.upSec = etimeSec(main.etime); o.pid = main.pid
     }
     try {
-      const l = await (await fetch('http://127.0.0.1:' + port + '/json/list', { signal: AbortSignal.timeout(1500) })).json()
+      const l = await (await fetch(bridgeUrl(b, 'list'), { signal: AbortSignal.timeout(1500) })).json()
       const tabs = l.filter((t) => t.type === 'page' && !/^(devtools|chrome-extension):/.test(t.url))
       o.tabs = inStripOrder(id, tabs).slice(0, 60)
       o.tabCount = tabs.length
     } catch (e) {}
-    try { const v = await (await fetch('http://127.0.0.1:' + port + '/json/version', { signal: AbortSignal.timeout(1500) })).json(); o.version = v.Browser || '' } catch (e) {}
+    try { const v = await (await fetch(bridgeUrl(b, 'version'), { signal: AbortSignal.timeout(1500) })).json(); o.version = v.Browser || '' } catch (e) {}
     return o
   }
   const pushStatus = async () => {
     const { list, def, idleMin } = await getProfiles()
-    const ports = await Promise.all(list.map((x) => cdpPort(x.id)))
+    const up = await Promise.all(list.map((x) => bridge(x.id)))
     const ps = list.length ? await psList() : []
-    const info = await Promise.all(list.map((x, i) => (ports[i] ? stats(x.id, ports[i], ps) : null)))
+    const info = await Promise.all(list.map((x, i) => (up[i] ? stats(x.id, up[i], ps) : null)))
     const c = findChrome()
-    ctx.ipc.send('browsers', { list: list.map((x, i) => ({ ...x, running: !!ports[i], signin: !ports[i] && !!plainPid(ps, x.id), folder: profDir(x.id).replace(ctx.homePath, '~'), idleSec: ports[i] && lastUse[x.id] ? Math.round((Date.now() - lastUse[x.id]) / 1000) : null, ...(info[i] || {}) })), def, idleMin, chrome: c ? c.name : null })
+    ctx.ipc.send('browsers', { list: list.map((x, i) => ({ ...x, running: !!up[i], folder: profDir(x.id).replace(ctx.homePath, '~'), idleSec: up[i] && lastUse[x.id] ? Math.round((Date.now() - lastUse[x.id]) / 1000) : null, ...(info[i] || {}) })), def, idleMin, chrome: c ? c.name : null })
   }
   ctx.ipc.on('browsers-load', () => pushStatus())
   ctx.ipc.on('browser-add', async ({ name }) => {
@@ -3618,41 +3884,10 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
   })
   const stop = async (id) => {
     try { const B = await connect(id, false); if (B) await B.send('Browser.close', {}, null, 5000).catch(() => {}) } catch (e) {}
-    for (let i = 0; i < 20 && await cdpPort(id); i++) await sleep(250)
+    for (let i = 0; i < 40 && await bridge(id); i++) await sleep(250)
   }
   ctx.ipc.on('browser-stop', async ({ id }) => { await stop(id); pushStatus() })
 
-  // ── signing in by hand ──
-  // Google and some other sites refuse a sign-in in a browser under control. So a profile can also open as a plain Chrome:
-  // no DevTools port, nothing attached. The user signs in there, and the logins are in the profile when agents use it next.
-  const mains = (ps, id) => ps.filter((x) => runsIn(x.cmd, id) && !/\s--type=/.test(x.cmd))
-  const plainPid = (ps, id) => (mains(ps, id).find((x) => !x.cmd.includes('--remote-debugging-port')) || {}).pid
-  ctx.ipc.on('browser-signin', async ({ id, google }) => {
-    if (signing[id] || launching[id] || !(await getProfiles()).list.some((p) => p.id === id)) return
-    signing[id] = true
-    try {
-      const c = findChrome()
-      if (!c) throw new Error('No Chrome found on this Mac')
-      if (plainPid(await psList(), id)) return
-      await stop(id)
-      // a Chrome that is still quitting would take over the new one and keep its port
-      for (let i = 0; i < 40 && mains(await psList(), id).length; i++) await sleep(250)
-      if (mains(await psList(), id).length) throw new Error('This browser is still closing; try again in a moment')
-      fs.mkdirSync(profDir(id), { recursive: true, mode: 0o700 })
-      try { fs.unlinkSync(path.join(profDir(id), 'DevToolsActivePort')) } catch (e) {}
-      const p = ctx.childProcess.spawn(c.bin, ['--user-data-dir=' + profDir(id), '--no-first-run', '--no-default-browser-check', ...(google ? ['https://accounts.google.com/'] : [])], { detached: true, stdio: 'ignore' })
-      p.on('error', () => {})
-      p.unref()
-      await sleep(1000)
-    } catch (e) { ctx.ipc.send('error', e.message) } finally { delete signing[id]; pushStatus() }
-  })
-  ctx.ipc.on('browser-done', async ({ id }) => {
-    const pid = plainPid(await psList(), id)
-    // SIGINT: Chrome saves its cookies before quitting (on SIGTERM a sign-in made seconds ago can be lost)
-    if (pid) { try { process.kill(pid, 'SIGINT') } catch (e) {} }
-    for (let i = 0; i < 40 && plainPid(await psList(), id); i++) await sleep(250)
-    pushStatus()
-  })
   ctx.ipc.on('browser-idle', async ({ min }) => { const o = await getProfiles(); o.idleMin = [0, 1, 5, 10, 15, 30, 60].includes(Number(min)) ? Number(min) : 15; await saveProfiles(o); for (const k of Object.keys(lastUse)) lastUse[k] = Date.now(); pushStatus() })
   // the pid of the app in front, 0 when nobody has touched the Mac for 5 minutes
   const output = (bin, args) => new Promise((resolve) => ctx.childProcess.execFile(bin, args, { timeout: 4000, maxBuffer: 1024 * 1024 }, (e, out) => resolve(e ? '' : String(out))))
@@ -3670,10 +3905,10 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
     const idle = o.idleMin === undefined ? 15 : o.idleMin
     let front = null, procs = null
     for (const p of o.list) {
-      const port = await cdpPort(p.id)
-      if (!port) { delete tabSig[p.id]; delete lastUse[p.id]; continue }
+      const b = await bridge(p.id)
+      if (!b) { delete tabSig[p.id]; delete lastUse[p.id]; continue }
       let sig = null
-      try { sig = JSON.stringify((await (await fetch('http://127.0.0.1:' + port + '/json/list', { signal: AbortSignal.timeout(1500) })).json()).filter((t) => t.type === 'page').map((t) => [t.id, t.url, t.title])) } catch (e) {}
+      try { sig = JSON.stringify((await (await fetch(bridgeUrl(b, 'list'), { signal: AbortSignal.timeout(1500) })).json()).filter((t) => t.type === 'page').map((t) => [t.id, t.url, t.title])) } catch (e) {}
       if (!lastUse[p.id] || (sig !== null && sig !== tabSig[p.id])) lastUse[p.id] = Date.now()
       tabSig[p.id] = sig
       if (!idle) continue

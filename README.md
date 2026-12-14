@@ -132,14 +132,14 @@ Your agent learns how mini apps work from `nonladesk guide`, then checks and rel
 2. Click **Add agent** and pick a project folder, or **Add SSH agent** to use a folder on a server.
 3. Type a message. Claude Code works in that folder; switch agents any time, the others keep going.
 4. Open the side panel (top right) for **Info**, **Files**, **Anatomy** and **Git changes**.
-5. To let agents use a browser, open **Browsers** in the sidebar and click **+ New**. To log in to the sites they need, click **Sign in**, log in yourself in the Chrome window that opens, then click **Done** (Google refuses a sign-in in a window that is under control). New chat messages get the browser tools; an agent can pick another profile, or none, from its right-click menu.
+5. To let agents use a browser, open **Browsers** in the sidebar and click **+ New**. To log in to the sites they need, click **Open browser** and log in yourself in that Chrome window. New chat messages get the browser tools; an agent can pick another profile, or none, from its right-click menu.
 
 ## 🧰 Requirements
 
 - Nonla Desk 0.7.0 or later.
 - [Claude Code](https://claude.com/claude-code) (`claude`) installed and logged in on this Mac (looked up on `PATH` and in `~/.local/bin`).
 - `python3` on this Mac, for the embedded terminal (it provides the PTY).
-- Optional, for **Browsers**: Google Chrome (or Chromium, Edge, Brave) on this Mac.
+- Optional, for **Browsers**: a recent Google Chrome on this Mac. Chromium, Edge and Brave are picked up when Chrome is missing, but are not tested.
 - For SSH agents: `ssh` access with keys or your SSH agent (no password prompts; `BatchMode`), and `claude` installed on the host. SSH agents log in to Claude with a token made by `claude setup-token`, which you paste once in **Add SSH agent → Claude login**; it is kept in the app's local storage and sent to the host only through ssh stdin.
 
 ## 🔒 What it touches
@@ -153,7 +153,8 @@ Your agent learns how mini apps work from `nonladesk guide`, then checks and rel
 
 An agent with a browser can act with every account you log in to in that profile. Log in only to what you want it to use.
 
-- Starts Chrome with a separate profile folder under `~/.nonla-desk/agent-desk/browsers/` and a DevTools port on `127.0.0.1`. **That port has no password**: any program running on this Mac can control an open profile. **Sign in** starts the same profile without that port.
+- Starts Chrome with a separate profile folder under `~/.nonla-desk/agent-desk/browsers/`, with no DevTools port. A small helper process loads Agent Desk's own extension into it over a private pipe; the extension drives the tabs. The helper listens on `127.0.0.1` and needs a random token kept in the profile folder, so a program that can read your files can control an open profile.
+- That Chrome is started with `navigator.webdriver` off, without the "started debugging this browser" bar, and with `--test-type`, which also hides Chrome's warnings about command-line flags. A site can still notice automation by other means.
 - Serves the MCP server on `127.0.0.1` only. It needs a random token the app makes, and it refuses requests from web pages. The token is written to a file only your user can read (`~/.nonla-desk/agent-desk/mcp/`, and `~/.nonla-agent-desk/mcp/` on an SSH host), never on a command line.
 - For SSH agents, opens `ssh -N -R` so the same port on the host reaches this Mac. While it is open, the agent on that host drives a browser on your Mac. Each host has its own token; root on the host can read it.
 - Uploads: an agent can attach any file on this Mac that your user can read, to a page, except keys, tokens, `.env` files, keychains and the app's own data. This does not go through Claude Code's file permissions.
