@@ -1,5 +1,9 @@
 # Changelog
 
+## [1.15.1] - 2026-12-14
+
+- Fixed: a browser could open with an extra blank window when an agent's first step was to open a page in a new tab.
+
 ## [1.15.0] - 2026-12-14
 
 - Browsers: agents now drive Chrome through Agent Desk's own extension, loaded automatically into each profile. There is no DevTools port any more, and pages see `navigator.webdriver` as `false`.

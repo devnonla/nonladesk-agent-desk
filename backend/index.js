@@ -3345,7 +3345,11 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
       const url = String(a.url || '').trim()
       if (a.newTab) {
         if (inBatch) throw new Error('newTab is not supported inside browser_batch')
-        const n = await newTab(B, st, null, !(await groupTabs(B, st)).length)
+        // the session's first tab goes where tabs_context_mcp would put it: the blank window Chrome starts with, not a second one
+        let n
+        const empty = !(await groupTabs(B, st)).length
+        if (empty && !st.creating) { await createGroup(B, st); n = (await groupTabs(B, st))[0].n }
+        else { await st.creating; n = await newTab(B, st, null, false) }
         const { s, tid } = await resolveTab(B, st, n)
         const final = await go(B, s, tid, url, a.force)
         await recordFrame(B, s, st, tid, { label: 'Navigate to ' + final })
