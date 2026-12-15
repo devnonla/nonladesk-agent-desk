@@ -445,9 +445,9 @@ module.exports = async function setup(ctx) {
   const IDLE_MS = 5 * 60 * 1000 // a process with no turn and no background task is closed after this (the next message starts a new one)
   let ctlSeq = 0
   // control request on the process's stdin; onReply(response, error) gets the matching control_response
-  const ctl = (L, request, onReply) => {
+  const ctl = (L, request, onReply, ms = 10000) => {
     const rid = 'ad-' + (++ctlSeq)
-    if (onReply) { L.replies[rid] = onReply; setTimeout(() => { if (L.replies[rid]) { delete L.replies[rid]; onReply(null, 'No answer from Claude') } }, 10000) }
+    if (onReply) { L.replies[rid] = onReply; setTimeout(() => { if (L.replies[rid]) { delete L.replies[rid]; onReply(null, 'No answer from Claude') } }, ms) }
     try { L.p.stdin.write(JSON.stringify({ type: 'control_request', request_id: rid, request }) + '\n') } catch (e) {}
   }
   // what a background task runs, from its tool call: the Bash command, or an agent's description
@@ -456,7 +456,7 @@ module.exports = async function setup(ctx) {
   const pushTasks = (L) => ctx.ipc.send('bg-tasks', { cwd: L.cwd, tasks: L.ended ? [] : L.tasks })
   const armIdle = (id, L) => {
     clearTimeout(L.idle)
-    if (busy.has(id) || L.tasks.length || L.closed) return
+    if (busy.has(id) || L.tasks.length || L.closed || L.rc) return // Remote Control on: the phone may send a message any time, keep the process
     L.idle = setTimeout(() => closeLive(id), IDLE_MS)
   }
   const closeLive = (id) => {
@@ -550,7 +550,11 @@ module.exports = async function setup(ctx) {
         try { d = JSON.parse(line) } catch (e) { continue }
         if (d.type === 'system') {
           if (d.subtype === 'init') { turnStart(id, L); lastPhase = 'claude'; phase('claude', 'reading message') }
-          else if (d.subtype === 'background_tasks_changed') {
+          else if (d.subtype === 'bridge_state' && d.state === 'failed' && L.rc) {
+            L.rc = null
+            ctx.ipc.send('remote-control', { cwd, on: false, error: 'Remote Control disconnected' + (d.detail ? ': ' + String(d.detail).slice(0, 200) : '') })
+            armIdle(id, L)
+          } else if (d.subtype === 'background_tasks_changed') {
             const prev = {}
             for (const t of L.tasks) prev[t.id] = t
             L.tasks = (Array.isArray(d.tasks) ? d.tasks : []).map((t) => {
@@ -596,6 +600,7 @@ module.exports = async function setup(ctx) {
       if (L.ended) return
       L.ended = true; L.closed = true
       clearTimeout(L.idle)
+      if (L.rc) { L.rc = null; ctx.ipc.send('remote-control', { cwd, on: false }) }
       L.tasks = []
       turnEnd(id, L, error)
       clearInterval(L.poll)
@@ -637,7 +642,7 @@ module.exports = async function setup(ctx) {
     let L = live[id]
     if (L && !L.closed && L.sig !== sig) {
       // effort / team / tool switches are start flags: restart an idle process to apply them, keep a working one as it is
-      if (!busy.has(id) && !L.tasks.length) { closeLive(id); await waitExit(id, L); L = null; o = { ...o, create: false } }
+      if (!busy.has(id) && !L.tasks.length && !L.rc) { closeLive(id); await waitExit(id, L); L = null; o = { ...o, create: false } }
     }
     if (L && L.closed) { await waitExit(id, L); L = null; o = { ...o, create: false } }
     if (L) {
@@ -1157,6 +1162,43 @@ module.exports = async function setup(ctx) {
     await run({ id: b.sessionId, cwd, text, create: create && !live[b.sessionId], name: b.name, mode, model, effort, extra: [...(await teamArgs(cwd)), ...offArgs(store[cwd]), ...(await browsers.mcpArgs(cwd, store))] })
   }
   ctx.ipc.on('chat-send', (d) => chatSend(d, false))
+  // Remote Control (control the session from the Claude app on a phone, or claude.ai/code): a control request on the session's live process, like Claude Desktop's toggle
+  ctx.ipc.on('remote-control', async ({ cwd, enabled, mode, model, effort }) => {
+    const done = (o) => ctx.ipc.send('remote-control', { cwd, ...o })
+    try {
+      const store = await getPeople()
+      const b = store[cwd]
+      if (!b || !b.sessionId) return done({ on: false, error: 'Send the first message first: Remote Control needs a started session.' })
+      const id = b.sessionId
+      let L = live[id]
+      if (L && L.closed) { await waitExit(id, L); L = null }
+      if (!enabled) {
+        if (L && L.rc) { await new Promise((res) => ctl(L, { subtype: 'remote_control', enabled: false }, () => res(), 15000)); L.rc = null; armIdle(id, L) }
+        return done({ on: false })
+      }
+      if (L && L.rc) return done({ on: true, url: L.rc.url })
+      let started = false
+      if (!L) {
+        if (running.has(id)) return done({ on: false, error: 'This session is running in Terminal or from before a reload. Try again when it has finished.' })
+        const r = remoteOf(cwd)
+        if (!r && !fs.existsSync(path.join(proj, enc(cwd), id + '.jsonl'))) return done({ on: false, error: 'Send the first message first: Remote Control needs a started session.' })
+        const extra = [...(await teamArgs(cwd)), ...offArgs(store[cwd]), ...(await browsers.mcpArgs(cwd, store))]
+        L = startLive({ id, cwd, create: false, mode, model, effort, extra }, JSON.stringify([effort || '', extra]))
+        started = true
+      }
+      const P = L
+      ctl(P, { subtype: 'remote_control', enabled: true, name: b.name }, (resp, err) => {
+        if (err || !resp || !resp.session_url) {
+          if (started) closeLive(id)
+          return done({ on: false, error: String(err || 'Remote Control did not start (it needs a full Claude login; SSH agents signed in with a setup-token cannot use it).').slice(0, 300) })
+        }
+        if (P.closed) return done({ on: false })
+        P.rc = { url: resp.session_url }
+        clearTimeout(P.idle)
+        done({ on: true, url: resp.session_url })
+      }, 40000)
+    } catch (e) { done({ on: false, error: 'Remote Control failed: ' + (e && e.message || e) }) }
+  })
   const flushQueue = (id) => { const q = queued[id]; if (q) { delete queued[id]; chatSend(q, true).then(() => ctx.ipc.send('running-list', busyList())) } }
   // /clear: `claude -p` cannot clear a conversation, so the app starts a fresh session for this agent
   // (the old session file stays on disk, like Claude Code's own /clear). Like Claude Desktop it always clears at once: a reply in
@@ -1836,6 +1878,7 @@ module.exports = async function setup(ctx) {
       Object.assign(info, { models: Object.keys(models), userMsgs, assistantMsgs, toolCalls, inTok, outTok, cacheRead, cacheWrite, lastCtx })
     } catch (e) {}
     info.running = busy.has(b.sessionId)
+    info.rc = live[b.sessionId] && live[b.sessionId].rc ? live[b.sessionId].rc.url : null
     ctx.ipc.send('session-info', info)
   })
 

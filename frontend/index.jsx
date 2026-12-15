@@ -872,6 +872,9 @@ const Composer = memo(function Composer({ draftKey, commands, busy, disabled, pl
     el.style.height = h
     if (row) row.style.height = ''
   }
+  // Uncontrolled on purpose: React would write the value (and defaultValue) back into the textarea after every keystroke, which can cancel the
+  // marked text of macOS Telex mid-word. The DOM is written only when the text was set from code (clear, pick, restore, other agent).
+  useLayoutEffectR(() => { const el = ta.current; if (el && el.value !== text) el.value = text }, [text])
   useLayoutEffectR(fit, [text])
   useEffectR(() => { const el = ta.current; if (!el || typeof ResizeObserver === 'undefined') return; let w = el.clientWidth; const ro = new ResizeObserver(() => { if (el.clientWidth !== w) { w = el.clientWidth; fit() } }); ro.observe(el); return () => ro.disconnect() }, [])
   // "/name" right before the caret (start of text or after whitespace)
@@ -910,7 +913,7 @@ const Composer = memo(function Composer({ draftKey, commands, busy, disabled, pl
     setText(''); drafts[draftKey] = ''; setMenuOff(false)
   }
   const onKeyDown = (e) => {
-    if (e.nativeEvent && e.nativeEvent.isComposing) return
+    if ((e.nativeEvent && e.nativeEvent.isComposing) || e.keyCode === 229) return
     if (matches.length) {
       if (e.key === 'ArrowDown') { e.preventDefault(); setSel((x) => (x + 1) % matches.length); return }
       if (e.key === 'ArrowUp') { e.preventDefault(); setSel((x) => (x - 1 + matches.length) % matches.length); return }
@@ -956,7 +959,7 @@ const Composer = memo(function Composer({ draftKey, commands, busy, disabled, pl
               </button>
             </Dropdown>
             <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple style={{ display: 'none' }} onChange={(e) => { if (e.target.files && e.target.files.length) onPickFiles(e.target.files); e.target.value = '' }} />
-            <textarea ref={ta} value={text} rows={1} disabled={disabled} placeholder={placeholder}
+            <textarea ref={ta} rows={1} disabled={disabled} placeholder={placeholder}
               spellCheck={false} autoCorrect="off" autoCapitalize="off" autoComplete="off"
               onChange={(e) => { change(e.target.value); setCaret(e.target.selectionStart) }}
               onSelect={(e) => { const c = e.target.selectionStart; if (c !== caret) setCaret(c) }}
@@ -2279,6 +2282,7 @@ function Inner({ ctx }) {
   useEffect(() => { ctx.storage.get('rightTab').then((v) => { if (v === 'git' || v === 'files' || v === 'info' || v === 'anatomy') setRightTab(v) }).catch(() => {}) }, [])
   const pickTab = (k) => { setRightTab(k); ctx.storage.set('rightTab', k) }
   const [info, setInfo] = useState(null)
+  const [rcMap, setRcMap] = useState({}) // cwd -> { on, url, busy, error }: Remote Control (phone) per agent
   useEffect(() => { ctx.storage.get('infoOpen').then((v) => { if (v === '1') setInfoOpen(true) }).catch(() => {}) }, [])
   const toggleInfo = () => setInfoOpen((o) => { ctx.storage.set('infoOpen', o ? '0' : '1'); return !o })
   // Model and effort are per agent (cwd -> { model, effort }, in 'agentModels'). An agent with no choice of its own uses the default:
@@ -2468,7 +2472,8 @@ function Inner({ ctx }) {
         const c = curRef.current; if (c && c.cwd === d.cwd) ctx.ipc.send('git-changes', { cwd: c.cwd })
       }),
       ctx.ipc.on('git-changes', (d) => { const c = curRef.current; if (c && c.cwd === d.cwd) setGit((g) => (g && g.cwd === d.cwd && JSON.stringify(g.repos) === JSON.stringify(d.repos) && g.error === d.error ? g : d)) }),
-      ctx.ipc.on('session-info', (d) => { const c = curRef.current; if (c && c.cwd === d.cwd) setInfo(d) }),
+      ctx.ipc.on('session-info', (d) => { const c = curRef.current; if (c && c.cwd === d.cwd) setInfo(d); if (!d.none) setRcMap((m) => (m[d.cwd] && m[d.cwd].busy) ? m : { ...m, [d.cwd]: { on: !!d.rc, url: d.rc || '' } }) }),
+      ctx.ipc.on('remote-control', (d) => setRcMap((m) => ({ ...m, [d.cwd]: { on: !!d.on, url: d.url || '', error: d.error || '' } }))),
       ctx.ipc.on('turn-start', (d) => setBusyMap((b) => (b[d.cwd] ? b : { ...b, [d.cwd]: true }))), // also a turn Claude starts by itself (a background task finished)
       ctx.ipc.on('bg-output', (d) => setBgOut((m) => { const o = m[d.taskId]; return o && o.output === d.output && o.error === d.error ? m : { ...m, [d.taskId]: d } })),
       ctx.ipc.on('bg-tasks', (d) => setBgTasks((m) => ((m[d.cwd] || []).length === 0 && !(d.tasks || []).length ? m : { ...m, [d.cwd]: d.tasks || [] }))),
@@ -2592,6 +2597,7 @@ function Inner({ ctx }) {
     setAttach([])
   }
   const copy = (text, note) => { ctx.ipc.send('copy', { text }); message.success(note) }
+  const rcSet = (cwd, on) => { setRcMap((m) => ({ ...m, [cwd]: { ...(m[cwd] || {}), busy: true, error: '' } })); ctx.ipc.send('remote-control', { cwd, enabled: on, mode, ...modelOf(cwd) }) }
   const removeFolder = (p) => {
     if (cur && cur.cwd === p.cwd) { curRef.current = null; setCur(null); setChat([]) }
     ctx.ipc.send('remove-folder', { cwd: p.cwd })
@@ -3504,6 +3510,20 @@ function Inner({ ctx }) {
             <Row k="Started" v={fmtT(info && info.startedAt)} />
             <Row k="Last active" v={fmtT(info && info.lastAt)} />
           </Section>
+          {(() => {
+            const rcs = rcMap[cur.cwd] || {}
+            return (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 12, borderTop: '1px solid ' + T.border }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, minHeight: 24 }} title={rcs.on ? 'On: control this session from the Claude app on your phone' : 'Control this session from the Claude app on your phone'}>
+                  <svg {...svgProps(18)} style={{ color: T.mute, flexShrink: 0 }}><rect x="3" y="4" width="18" height="12" rx="2" /><path d="M8 20h8M12 16v4" /></svg>
+                  <span style={{ flex: 1, minWidth: 0, fontSize: 14 }}>Remote Control</span>
+                  {rcs.busy ? <span style={{ fontSize: 12, color: T.mute }}>Connecting…</span> : null}
+                  <span style={{ opacity: rcs.busy ? 0.5 : 1, pointerEvents: rcs.busy ? 'none' : 'auto', display: 'flex' }}><Switch on={!!rcs.on} title={rcs.on ? 'Turn off Remote Control' : 'Turn on Remote Control'} onChange={(v) => rcSet(cur.cwd, v)} /></span>
+                </div>
+                {rcs.error ? <div style={{ fontSize: 12, color: '#b42318' }}>{rcs.error}</div> : null}
+              </div>
+            )
+          })()}
           <Section title="Conversation">
             <Row k="Your messages" v={info ? info.userMsgs : '—'} />
             <Row k="Claude messages" v={info ? info.assistantMsgs : '—'} />
@@ -3536,8 +3556,8 @@ function Inner({ ctx }) {
   )
   const sidebarEl = (
     <div style={{ height: '100%', display: 'flex', flexDirection: 'column', minHeight: 0, background: 'color-mix(in srgb, var(--muted) 45%, var(--background))' }}>
-      <style>{`.ca-tree,.ca-tree *,.ca-row,.ca-row *{user-select:none;-webkit-user-select:none}.ca-row{transition:background .12s}.ca-row:hover{background:var(--muted)}.ca-row.on:hover{filter:brightness(.98)}.ca-tree .ps-4{padding-inline-start:8px!important;padding-inline-end:8px!important;padding-block:8px!important}.ca-tree>div>.flex-col{gap:28px!important}.ca-tree>div>.flex-col>.relative{padding:0 0 8px 0;border:1.5px solid var(--border);border-radius:12px;overflow:hidden}.ca-tree .ps-4>.flex-col{gap:6px!important}.ca-tree>div>.flex-col>.relative>div>[data-tree-face]{padding:0!important}.ca-tree .min-h-8{padding:0!important}@keyframes ca-blink{50%{opacity:.25}}.ca-busy{animation:ca-blink 1.2s ease-in-out infinite}.ca-grp .ca-grp-edit{opacity:0}.ca-grp:hover .ca-grp-edit{opacity:.7}.ca-grp-edit:hover{background:var(--muted)}`}</style>
-      <div style={{ padding: '12px 10px 4px', display: 'flex', flexDirection: 'column', gap: 2 }}>
+      <style>{`.ca-tree,.ca-tree *,.ca-row,.ca-row *{user-select:none;-webkit-user-select:none}.ca-row{transition:background .12s}.ca-row:hover{background:var(--muted)}.ca-row.on:hover{filter:brightness(.98)}.ca-tree .ps-4{padding-inline-start:8px!important;padding-inline-end:8px!important;padding-block:8px!important}.ca-tree>div>.flex-col{gap:28px!important}.ca-tree>div>.flex-col>.relative{padding:0 0 8px 0;border:1.5px solid var(--border);border-radius:12px;overflow:hidden}.ca-tree .ps-4>.flex-col{gap:6px!important}.ca-tree>div>.flex-col>.relative>div>[data-tree-face]{padding:0!important}.ca-tree .min-h-8{padding:0!important}@keyframes ca-blink{50%{opacity:.25}}.ca-busy{animation:ca-blink 1.2s ease-in-out infinite}.ca-grp .ca-grp-edit{opacity:0}.ca-grp:hover .ca-grp-edit{opacity:.7}.ca-grp-edit:hover{background:var(--muted)}.ca-side-scroll{scrollbar-width:thin;scrollbar-color:transparent transparent}.ca-side-scroll:hover{scrollbar-color:color-mix(in srgb, var(--muted-foreground) 45%, transparent) transparent}`}</style>
+      <div style={{ flexShrink: 0, padding: '12px 10px 8px', display: 'flex', flexDirection: 'column', gap: 2, background: 'var(--background)', borderBottom: '1px solid var(--border)' }}>
         <div className="ca-row" onClick={() => ctx.ipc.send('add-folder', {})} style={navRow}>
           <Icon name="add" size={18} /><span>Add agent</span>
         </div>
@@ -3550,7 +3570,7 @@ function Inner({ ctx }) {
         </div>
       </div>
 
-      <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '4px 10px 10px' }}>
+      <div className="ca-side-scroll" style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '10px 2px 10px 10px' }}>
         {people.length === 0 && !Object.keys(teams).length ? (
           <div style={{ padding: '14px 12px', fontSize: 13, color: T.mute }}>No agents yet. Click "Add agent".</div>
         ) : (() => {

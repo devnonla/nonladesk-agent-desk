@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.16.0] - 2026-12-15
+
+- **Remote Control** switch in the **Info** tab: turn it on to control the agent's session from the Claude app on your phone (or claude.ai/code). It stays on until you turn it off or the session stops; a changed effort applies after you turn it off.
+- The agent list scrolls without a permanent scrollbar: it only shows while the pointer is over the list.
+- The menu above the agent list (Add agent, Add SSH agent, Browsers) has its own background and a divider, so it stands apart from the list.
+- Fixed: typing Vietnamese (macOS Telex) in the message box could lose letters after switching from English. The box is no longer rewritten by React while you type, and Enter that confirms a word no longer sends the message.
+
 ## [1.15.2] - 2026-12-14
 
 - Browsers: a profile now has one window. Agents sharing it open tabs next to each other instead of a window each, and take turns for clicks, typing and screenshots.

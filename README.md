@@ -96,7 +96,7 @@ Want to read the code first? `nonladesk show devnonla/nonladesk-agent-desk` down
 | 🖥️ **Terminal** | Interactive `claude` in an embedded terminal (local agents), and a dock of shell tabs below the chat (`` Ctrl+` ``) for local and SSH agents. |
 | 📝 **Files** | Browse, open in Monaco, edit and save (`⌘S`), with a diff against `HEAD` for changed files. Select a row and press Enter to rename it, or Delete to move it to the Trash (after a confirm). A Search tab finds text in every file (match case, whole word, regex) and opens a result at its line. |
 | 🌿 **Git changes** | Modified, added and untracked files of every repo in the folder. |
-| 📊 **Info** | Session stats: tokens, models and tool calls. |
+| 📊 **Info** | Session stats: tokens, models and tool calls, and a **Remote Control** switch to drive the session from the Claude app on your phone. |
 | ▶️ **Dev servers** | Reads `.claude/launch.json` in the agent's folder: run and stop each server from the ▶ button in the header, its output in a dock tab, its `localhost` link one click away. Servers already running on their port are recognized. For an SSH agent, **Auto forward ports** tunnels each listening port to `localhost` on this Mac. |
 | 🌐 **Browsers** | Make Chrome profiles, each with its own logins, kept apart from your everyday Chrome. Agents drive them with 17 browser tools shaped like Claude in Chrome's (open pages, click, type, read, screenshot, upload, record a GIF), from local and SSH agents. See each profile's tabs, memory and uptime; idle ones close on their own. |
 | 📈 **Plan usage** | A ring next to the model picker shows your plan's 5-hour and weekly limits, from the latest chat turn. |
@@ -147,7 +147,7 @@ Your agent learns how mini apps work from `nonladesk guide`, then checks and rel
 - Runs `claude`, `git`, `ssh` and `python3` on this Mac, and `claude`, `git` and shell commands on your SSH hosts.
 - Reads and writes files inside the folders you add, reads `~/.claude` (sessions, agents, skills, settings).
 - Keeps SSH connection sockets and pasted images in `~/.nonla-desk/agent-desk/`, and pasted images for remote agents in `~/.nonla-agent-desk/pastes` on the host.
-- Network: loads Monaco, xterm and UI libraries from `cdn.jsdelivr.net`, and the Browsers page loads tab favicons from the sites those tabs are on. The browser goes wherever an agent or you take it. Everything else stays between this Mac, your SSH hosts and Claude Code itself.
+- Network: loads Monaco, xterm and UI libraries from `cdn.jsdelivr.net`, and the Browsers page loads tab favicons from the sites those tabs are on. The browser goes wherever an agent or you take it. With **Remote Control** on, Claude Code connects the session to Anthropic so your phone can reach it. Everything else stays between this Mac, your SSH hosts and Claude Code itself.
 
 ### Browsers
 
