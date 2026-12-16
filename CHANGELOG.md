@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.17.0] - 2026-12-16
+
+- **Browsers are now added per agent**: open an agent's **Info** tab and use **Add browser** to give it one or more profiles. It sees only those (`list_browsers`) and names one with `browser_id` in every browser call.
+- There is no default browser profile any more, and the **Browser** right-click menu is gone. After updating, agents have no browser until you add one.
+- A banner at the top of the app says when Claude Code is missing or not signed in on this Mac, with **Install** and **Sign in** buttons. A message is no longer lost when Claude Code is not installed.
+- Claude Code is also found in npm, Volta, nvm and other custom install places.
+- The Browsers section of the Info tab has the Chrome logo and more room.
+
 ## [1.16.0] - 2026-12-15
 
 - **Remote Control** switch in the **Info** tab: turn it on to control the agent's session from the Claude app on your phone (or claude.ai/code). It stays on until you turn it off or the session stops; a changed effort applies after you turn it off.

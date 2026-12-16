@@ -98,7 +98,7 @@ Want to read the code first? `nonladesk show devnonla/nonladesk-agent-desk` down
 | 🌿 **Git changes** | Modified, added and untracked files of every repo in the folder. |
 | 📊 **Info** | Session stats: tokens, models and tool calls, and a **Remote Control** switch to drive the session from the Claude app on your phone. |
 | ▶️ **Dev servers** | Reads `.claude/launch.json` in the agent's folder: run and stop each server from the ▶ button in the header, its output in a dock tab, its `localhost` link one click away. Servers already running on their port are recognized. For an SSH agent, **Auto forward ports** tunnels each listening port to `localhost` on this Mac. |
-| 🌐 **Browsers** | Make Chrome profiles, each with its own logins, kept apart from your everyday Chrome. Agents drive them with 17 browser tools shaped like Claude in Chrome's (open pages, click, type, read, screenshot, upload, record a GIF), from local and SSH agents. See each profile's tabs, memory and uptime; idle ones close on their own. |
+| 🌐 **Browsers** | Make Chrome profiles, each with its own logins, kept apart from your everyday Chrome. Add one or more to an agent in its **Info** tab; it drives them with 18 browser tools shaped like Claude in Chrome's (list its profiles, open pages, click, type, read, screenshot, upload, record a GIF), from local and SSH agents. See each profile's tabs, memory and uptime; idle ones close on their own. |
 | 📈 **Plan usage** | A ring next to the model picker shows your plan's 5-hour and weekly limits, from the latest chat turn. |
 | 🔍 **Anatomy** | Skills, MCP servers, memory, subagents, tools and the system prompt, plus a flow map. Tools can be turned off per agent. |
 | 👥 **Teams** | Group agents and give a team a shared brief, like a `CLAUDE.md` for all of them. |
@@ -132,13 +132,13 @@ Your agent learns how mini apps work from `nonladesk guide`, then checks and rel
 2. Click **Add agent** and pick a project folder, or **Add SSH agent** to use a folder on a server.
 3. Type a message. Claude Code works in that folder; switch agents any time, the others keep going.
 4. Open the side panel (top right) for **Info**, **Files**, **Anatomy** and **Git changes**.
-5. To let agents use a browser, open **Browsers** in the sidebar and click **+ New**. To log in to the sites they need, click **Open browser** and log in yourself in that Chrome window. New chat messages get the browser tools; an agent can pick another profile, or none, from its right-click menu.
+5. To let agents use a browser, open **Browsers** in the sidebar and click **+ New**. To log in to the sites they need, click **Open browser** and log in yourself in that Chrome window. Then open an agent's **Info** tab and **Add browser** for each profile it may use. Its next messages get the browser tools, and it names the profile in every call; an agent with no profile has no browser.
 
 ## 🧰 Requirements
 
 - Nonla Desk 0.7.0 or later.
-- [Claude Code](https://claude.com/claude-code) (`claude`) installed and logged in on this Mac (looked up on `PATH` and in `~/.local/bin`).
-- `python3` on this Mac, for the embedded terminal (it provides the PTY).
+- [Claude Code](https://claude.com/claude-code) (`claude`) installed and logged in on this Mac (looked up in the usual install places and on your login shell's `PATH`). If it is missing or not signed in, a banner at the top of the app says so and offers **Install** (Anthropic's own installer, `curl -fsSL https://claude.ai/install.sh | bash`) or **Sign in** (`claude auth login`).
+- `python3` on this Mac, for the embedded terminal and the **Sign in** button (it provides the PTY).
 - Optional, for **Browsers**: a recent Google Chrome on this Mac. Chromium, Edge and Brave are picked up when Chrome is missing, but are not tested.
 - For SSH agents: `ssh` access with keys or your SSH agent (no password prompts; `BatchMode`), and `claude` installed on the host. SSH agents log in to Claude with a token made by `claude setup-token`, which you paste once in **Add SSH agent → Claude login**; it is kept in the app's local storage and sent to the host only through ssh stdin.
 
@@ -147,11 +147,11 @@ Your agent learns how mini apps work from `nonladesk guide`, then checks and rel
 - Runs `claude`, `git`, `ssh` and `python3` on this Mac, and `claude`, `git` and shell commands on your SSH hosts.
 - Reads and writes files inside the folders you add, reads `~/.claude` (sessions, agents, skills, settings).
 - Keeps SSH connection sockets and pasted images in `~/.nonla-desk/agent-desk/`, and pasted images for remote agents in `~/.nonla-agent-desk/pastes` on the host.
-- Network: loads Monaco, xterm and UI libraries from `cdn.jsdelivr.net`, and the Browsers page loads tab favicons from the sites those tabs are on. The browser goes wherever an agent or you take it. With **Remote Control** on, Claude Code connects the session to Anthropic so your phone can reach it. Everything else stays between this Mac, your SSH hosts and Claude Code itself.
+- Network: loads Monaco, xterm and UI libraries from `cdn.jsdelivr.net`, and the Browsers page loads tab favicons from the sites those tabs are on. The **Install** button of the missing-Claude-Code banner downloads and runs Anthropic's installer from `claude.ai`, only when you click it. The browser goes wherever an agent or you take it. With **Remote Control** on, Claude Code connects the session to Anthropic so your phone can reach it. Everything else stays between this Mac, your SSH hosts and Claude Code itself.
 
 ### Browsers
 
-An agent with a browser can act with every account you log in to in that profile. Log in only to what you want it to use.
+An agent can act with every account you log in to in the profiles you add to it. Log in only to what you want it to use.
 
 - Starts Chrome with a separate profile folder under `~/.nonla-desk/agent-desk/browsers/`, with no DevTools port. A small helper process loads Agent Desk's own extension into it over a private pipe; the extension drives the tabs. The helper listens on `127.0.0.1` and needs a random token kept in the profile folder, so a program that can read your files can control an open profile.
 - That Chrome is started with `navigator.webdriver` off, without the "started debugging this browser" bar, and with `--test-type`, which also hides Chrome's warnings about command-line flags. A site can still notice automation by other means.

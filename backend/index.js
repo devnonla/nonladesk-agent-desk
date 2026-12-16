@@ -51,8 +51,30 @@ module.exports = async function setup(ctx) {
       env[k] = v
     }
     env.PATH = (process.env.PATH || '') + ':' + path.join(ctx.homePath, '.local', 'bin') + ':' + path.join(ctx.homePath, '.bun', 'bin') + ':/opt/homebrew/bin:/usr/local/bin'
+    const found = findClaude()
+    if (found) env.PATH += ':' + path.dirname(found) // an npm install under nvm & co also needs the `node` next to it
     return { ...env, ...(extra || {}) }
   }
+  // The claude CLI on this Mac. The app's PATH is the bare one of a GUI app, so look in the usual install places;
+  // shellClaude is what the user's login shell finds (nvm, a custom npm prefix…), asked only when nothing else has it.
+  let shellClaude = ''
+  const findClaude = () => {
+    const h = (...p) => path.join(ctx.homePath, ...p)
+    const list = [h('.local', 'bin', 'claude'), ...String(process.env.PATH || '').split(':').filter(Boolean).map((d) => path.join(d, 'claude')),
+      '/opt/homebrew/bin/claude', '/usr/local/bin/claude', h('.bun', 'bin', 'claude'), h('.npm-global', 'bin', 'claude'), h('.volta', 'bin', 'claude'), h('.claude', 'local', 'claude'), shellClaude]
+    return list.find((f) => f && fs.existsSync(f)) || ''
+  }
+  const claudeBin = () => findClaude() || 'claude'
+  const INSTALL_CMD = 'curl -fsSL https://claude.ai/install.sh | bash'
+  const NOT_INSTALLED = 'Claude Code is not installed on this Mac. Use the Install button at the top of Agent Desk.'
+  const NOT_SIGNED_IN = 'Claude Code is not signed in on this Mac. Use the Sign in button at the top of Agent Desk.'
+  const askShell = () => new Promise((resolve) => {
+    ctx.childProcess.execFile(process.env.SHELL || '/bin/zsh', ['-l', '-i', '-c', 'command -v claude'], { cwd: ctx.homePath, env: process.env, timeout: 15000 }, (e, out) => {
+      // rc files may print their own lines: take the last one that is an absolute path to claude
+      shellClaude = String(out || '').split('\n').map((l) => l.trim()).filter((l) => /^\/.*\/claude$/.test(l)).pop() || ''
+      resolve()
+    })
+  })
   const dir = path.join(ctx.homePath, '.claude', 'agents')
 
   // ── SSH agents: an agent may live on another machine. Its key is "ssh://<dest><absolute path>" (dest = ssh config alias or
@@ -75,7 +97,7 @@ module.exports = async function setup(ctx) {
   ctx.storage.get('claudeToken').then((v) => { claudeToken = v || '' }).catch(() => {})
   const RTOKEN = 'IFS= read -r T; if [ -n "$T" ]; then export CLAUDE_CODE_OAUTH_TOKEN="$T"; fi; unset T; '
   const pushToken = (p) => { try { p.stdin.on('error', () => {}); p.stdin.end(claudeToken + '\n') } catch (e) {} }
-  const RCLAUDE_RUN = RCLAUDE + '[ -n "$C" ] || { echo "Claude Code is not installed on this host" >&2; exit 127; }; exec "$C" '
+  const RCLAUDE_RUN = RCLAUDE + '[ -n "$C" ] || { echo "Claude Code is not installed on this host. Install it there: curl -fsSL https://claude.ai/install.sh | bash" >&2; exit 127; }; exec "$C" '
   // only short sshExec calls may start the shared master (ControlMaster=auto); long runs and the PTY reuse it when it exists (=no)
   const sshArgs = (dest, tty, master) => {
     const m = /^(.*):(\d+)$/.exec(dest)
@@ -428,7 +450,7 @@ module.exports = async function setup(ctx) {
   const PLAN_NAMES = { max: 'Max', pro: 'Pro', team: 'Team', enterprise: 'Enterprise', free: 'Free' }
   const loadPlanName = () => new Promise((resolve) => {
     if (planName !== null) return resolve()
-    const bin = fs.existsSync(path.join(ctx.homePath, '.local', 'bin', 'claude')) ? path.join(ctx.homePath, '.local', 'bin', 'claude') : 'claude'
+    const bin = claudeBin()
     ctx.childProcess.execFile(bin, ['auth', 'status', '--json'], { cwd: ctx.homePath, env: claudeEnv(), timeout: 20000 }, (e, out) => {
       let t = ''
       try { t = String(JSON.parse(String(out || '{}')).subscriptionType || '').toLowerCase() } catch (er) {}
@@ -467,7 +489,8 @@ module.exports = async function setup(ctx) {
   }
   const loginErr = (r, text) => {
     // claude on the host was never signed in (Claude Desktop passes its login per session, it does not sign the CLI in)
-    if (!r || !/not logged in|please run \/login|invalid api key|oauth token|invalid bearer|401/i.test(text)) return null
+    if (!r) { if (!/not logged in|please run \/login/i.test(text)) return null; sendClaudeStatus(); return NOT_SIGNED_IN }
+    if (!/not logged in|please run \/login|invalid api key|oauth token|invalid bearer|401/i.test(text)) return null
     return claudeToken ? 'The Claude login token was refused on ' + r.dest + ' (expired or revoked). Make a new one with `claude setup-token` and paste it in Add SSH agent → Claude login.' : 'No Claude login for SSH agents yet. Open Add SSH agent → Claude login and paste a token from `claude setup-token`.'
   }
   const turnStart = (id, L) => {
@@ -508,7 +531,7 @@ module.exports = async function setup(ctx) {
     armIdle(id, L)
   }
   const startLive = ({ id, cwd, create, name, mode, model, effort, extra }, sig) => {
-    const bin = fs.existsSync(path.join(ctx.homePath, '.local', 'bin', 'claude')) ? path.join(ctx.homePath, '.local', 'bin', 'claude') : 'claude'
+    const bin = claudeBin()
     const args = ['-p', create ? '--session-id' : '--resume', id, '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-hook-events']
     if (create && name) args.push('--name', name)
     if (MODES.includes(mode)) args.push('--permission-mode', mode)
@@ -613,7 +636,11 @@ module.exports = async function setup(ctx) {
       L.done()
       flushQueue(id)
     }
-    p.on('error', (e) => finish(e.message))
+    p.on('error', (e) => {
+      if (r || e.code !== 'ENOENT') return finish(e.message)
+      sendClaudeStatus()
+      finish(NOT_INSTALLED)
+    })
     const onEnd = (code) => {
       if (L.ended) return
       const e = code === 0 || L.closed ? null : (loginErr(r, err + ' ' + resultErr) || err.trim().slice(-400) || resultErr || 'exit ' + code)
@@ -883,7 +910,7 @@ module.exports = async function setup(ctx) {
       const s = store[cwd] || {}
       const bound = s.sessionId ? s : null
       const r = remoteOf(cwd), ri = remoteInfo[cwd] || {}
-      return { cwd, name: r ? (path.basename(r.path) || r.dest) : path.basename(cwd), remote: r ? r.dest : null, rpath: r ? r.path : null, offline: !!ri.offline, disabledTools: Array.isArray(s.disabledTools) ? s.disabledTools : [], browser: s.browser || null, profile: s.profile || null, missing: r ? !!ri.missing : !fs.existsSync(cwd), team: s.team || null, order: typeof s.order === 'number' ? s.order : null, last: 0, bound, preview: bound ? (r ? ri.preview || null : preview(cwd, s.sessionId)) : null }
+      return { cwd, name: r ? (path.basename(r.path) || r.dest) : path.basename(cwd), remote: r ? r.dest : null, rpath: r ? r.path : null, offline: !!ri.offline, disabledTools: Array.isArray(s.disabledTools) ? s.disabledTools : [], browsers: Array.isArray(s.browsers) ? s.browsers : [], profile: s.profile || null, missing: r ? !!ri.missing : !fs.existsSync(cwd), team: s.team || null, order: typeof s.order === 'number' ? s.order : null, last: 0, bound, preview: bound ? (r ? ri.preview || null : preview(cwd, s.sessionId)) : null }
     })
     ctx.ipc.send('people', list)
     if (noProbe !== true) refreshRemote(store)
@@ -1009,7 +1036,7 @@ module.exports = async function setup(ctx) {
   const TOKEN_RE = /sk-ant-oat\d*-[A-Za-z0-9_-]{20,}/
   ctx.ipc.on('token-setup', () => {
     if (setupProc) return
-    const bin = fs.existsSync(path.join(ctx.homePath, '.local', 'bin', 'claude')) ? path.join(ctx.homePath, '.local', 'bin', 'claude') : 'claude'
+    const bin = claudeBin()
     const p = ctx.childProcess.spawn('python3', [ptyFile, ctx.homePath, bin, 'setup-token'], {
       env: claudeEnv({ TERM: 'xterm-256color', PTY_COLS: '400', PTY_ROWS: '40' }), // wide, so the token is printed on one line
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -1040,6 +1067,49 @@ module.exports = async function setup(ctx) {
   })
   ctx.ipc.on('token-setup-input', ({ data }) => { if (setupProc && typeof data === 'string') setupProc.stdin.write(frame('d', Buffer.from(data, 'utf8'))) })
   ctx.ipc.on('token-setup-cancel', () => { if (setupProc) { try { setupProc.stdin.end() } catch (e) {} ; const p = setupProc; ctx.setTimeout(() => { try { p.kill() } catch (e) {} }, 800) } })
+  // ── Claude Code on this Mac: not installed / not signed in → the UI says so and offers to fix it (nothing runs without it) ──
+  const claudeStatus = async () => {
+    if (!findClaude()) await askShell()
+    const bin = findClaude()
+    if (!bin) return { installed: false }
+    return new Promise((resolve) => {
+      ctx.childProcess.execFile(bin, ['auth', 'status', '--json'], { cwd: ctx.homePath, env: claudeEnv(), timeout: 20000 }, (e, out) => {
+        let loggedIn = null // unknown (an old CLI, a timeout): say nothing
+        try { const v = JSON.parse(String(out || '')).loggedIn; if (typeof v === 'boolean') loggedIn = v } catch (er) {}
+        resolve({ installed: true, loggedIn })
+      })
+    })
+  }
+  const sendClaudeStatus = () => claudeStatus().then((st) => ctx.ipc.send('claude-status', { ...st, cmd: INSTALL_CMD }))
+  ctx.ipc.on('claude-check', sendClaudeStatus)
+  let fixProc = null // { p, pty, kind }
+  const fixOut = (raw) => raw.replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, '').replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, '').replace(/\x1b[()][A-Z0-9]/g, '').replace(/\r+\n/g, '\n').replace(/[^\n]*\r/g, '').slice(-4000)
+  ctx.ipc.on('claude-fix', ({ kind }) => {
+    if (fixProc || (kind !== 'install' && kind !== 'login')) return
+    // install: Anthropic's own installer, plain pipes (a Mac without the command line tools has no python3 yet)
+    // sign in: `claude auth login` in a PTY, it opens the browser and may ask for the code
+    const pty = kind === 'login'
+    const p = pty
+      ? ctx.childProcess.spawn('python3', [ptyFile, ctx.homePath, claudeBin(), 'auth', 'login'], { env: claudeEnv({ TERM: 'xterm-256color', PTY_COLS: '400', PTY_ROWS: '40' }), stdio: ['pipe', 'pipe', 'pipe'] })
+      : ctx.childProcess.spawn('/bin/bash', ['-c', 'set -o pipefail; ' + INSTALL_CMD], { cwd: ctx.homePath, env: claudeEnv(), stdio: ['ignore', 'pipe', 'pipe'] })
+    const rec = { p, pty, kind }
+    fixProc = rec
+    let raw = ''
+    const onOut = (chunk) => { raw = (raw + chunk.toString('utf8')).slice(-20000); ctx.ipc.send('claude-fix-out', { kind, text: fixOut(raw) }) }
+    p.stdout.on('data', onOut)
+    p.stderr.on('data', onOut)
+    const end = (error) => { if (fixProc !== rec) return; fixProc = null; ctx.ipc.send('claude-fix-done', { kind, error }); planName = null; sendClaudeStatus() }
+    p.on('close', (code) => end(code && !rec.cancelled ? (kind === 'install' ? 'The installer' : 'Sign in') + ' stopped (exit ' + code + ')' : null))
+    p.on('error', (e) => end(e.message))
+    ctx.ipc.send('claude-fix-out', { kind, text: '' })
+  })
+  ctx.ipc.on('claude-fix-input', ({ data }) => { if (fixProc && fixProc.pty && typeof data === 'string') fixProc.p.stdin.write(frame('d', Buffer.from(data, 'utf8'))) })
+  ctx.ipc.on('claude-fix-cancel', () => {
+    if (!fixProc) return
+    fixProc.cancelled = true
+    const p = fixProc.p
+    if (fixProc.pty) { try { p.stdin.end() } catch (e) {} ; ctx.setTimeout(() => { try { p.kill() } catch (e) {} }, 800) } else killHard(p)
+  })
   ctx.ipc.on('token-clear', async () => { claudeToken = ''; await ctx.storage.delete('claudeToken'); tokenState() })
   ctx.ipc.on('ssh-browse', async ({ dest, dir }) => {
     const d = destOk(dest)
@@ -1278,7 +1348,7 @@ module.exports = async function setup(ctx) {
   // usable there (built-ins, custom commands, skills, plugins). Kill it right after init.
   const cmdCache = {}
   const claudeInitRaw = (cwd, extra) => new Promise((resolve) => {
-    const bin = fs.existsSync(path.join(ctx.homePath, '.local', 'bin', 'claude')) ? path.join(ctx.homePath, '.local', 'bin', 'claude') : 'claude'
+    const bin = claudeBin()
     let done = false, buf = ''
     const finish = (v) => { if (done) return; done = true; killHard(p); resolve(v) }
     const r = remoteOf(cwd)
@@ -1968,7 +2038,7 @@ module.exports = async function setup(ctx) {
     }
     if (live[b.sessionId] && !busy.has(b.sessionId) && !live[b.sessionId].tasks.length) await closeLive(b.sessionId)
     if (running.has(b.sessionId)) return ctx.ipc.send('term-exit', { cwd, error: live[b.sessionId] && !busy.has(b.sessionId) ? 'A background task of this session is still running in chat mode: stop it first, then open Terminal' : 'The session is running in chat mode, wait for the reply to finish, then open Terminal' })
-    const bin = fs.existsSync(path.join(ctx.homePath, '.local', 'bin', 'claude')) ? path.join(ctx.homePath, '.local', 'bin', 'claude') : 'claude'
+    const bin = claudeBin()
     args.push(...(await teamArgs(cwd)), ...offArgs(store[cwd]), ...(await browsers.mcpArgs(cwd, store)))
     const p = ctx.childProcess.spawn('python3', [ptyFile, fs.existsSync(cwd) ? cwd : ctx.homePath, bin, ...args], {
       env: claudeEnv({ TERM: 'xterm-256color', COLORTERM: 'truecolor', COLORFGBG: light ? '0;15' : '15;0', PTY_COLS: String(cols || 100), PTY_ROWS: String(rows || 30) }),
@@ -2704,18 +2774,22 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
 
   // ── profiles ──
   const getProfiles = async () => {
-    try { const o = JSON.parse((await ctx.storage.get('browsers')) || '{}'); return { list: Array.isArray(o.list) ? o.list : [], def: o.def || null, idleMin: o.idleMin === undefined ? 15 : o.idleMin } } catch (e) { return { list: [], def: null, idleMin: 15 } }
+    try { const o = JSON.parse((await ctx.storage.get('browsers')) || '{}'); return { list: Array.isArray(o.list) ? o.list : [], idleMin: o.idleMin === undefined ? 15 : o.idleMin } } catch (e) { return { list: [], idleMin: 15 } }
   }
   const saveProfiles = (o) => ctx.storage.set('browsers', JSON.stringify(o))
   const profDir = (id) => path.join(baseDir, id)
   // whether a process was started on this profile's folder
   const runsIn = (cmd, id) => { const a = '--user-data-dir=' + profDir(id); return cmd.includes(a + ' --') || cmd.endsWith(a) }
-  // the profile an agent uses: its own pick, else the default; 'none' turns browsers off for it
-  const profileFor = async (cwd, store) => {
-    const { list, def } = await getProfiles()
-    const pick = store && store[cwd] ? store[cwd].browser : null
-    if (pick === 'none') return null
-    return list.find((x) => x.id === pick) || list.find((x) => x.id === def) || null
+  // an agent uses only the profiles added to it (Info tab), and its MCP URL says which agent it is
+  const agentKey = (cwd) => ctx.crypto.createHash('sha256').update(String(cwd)).digest('hex').slice(0, 16)
+  const profilesOf = async (entry) => {
+    const ids = entry && Array.isArray(entry.browsers) ? entry.browsers : []
+    return (await getProfiles()).list.filter((x) => ids.includes(x.id))
+  }
+  const profilesByKey = async (key) => {
+    const store = await getPeople()
+    const cwd = Object.keys(store).find((k) => agentKey(k) === key)
+    return cwd ? profilesOf(store[cwd]) : []
   }
 
   // ── Chrome processes ──
@@ -3358,6 +3432,11 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
   TOOLS.push({ name: 'browser_batch', description: 'Execute a sequence of browser tool calls in ONE round trip. Each item is {name, input} where input is exactly what you\'d pass to that tool standalone. Actions execute SEQUENTIALLY (not in parallel) and stop on the first error. Use this tool extensively to quickly execute work whenever you can predict two or more steps ahead — e.g. navigate, click a field, type, press Return, screenshot. Screenshots and other images are returned interleaved with outputs; coordinates you write in THIS batch refer to the screenshot taken BEFORE this call. browser_batch cannot be nested.',
     inputSchema: { type: 'object', properties: { actions: { type: 'array', description: 'List of tool calls to execute sequentially. Example: [{"name":"computer","input":{"action":"left_click","coordinate":[100,200],"tabId":123}},{"name":"computer","input":{"action":"type","text":"hello","tabId":123}},{"name":"navigate","input":{"url":"https://example.com","tabId":123}}]',
       items: { type: 'object', properties: { name: { type: 'string', description: 'Tool name (e.g. computer, navigate, find, tabs_create_mcp). browser_batch cannot be nested.' }, input: { type: 'object', additionalProperties: {}, properties: {}, description: 'That tool\'s input — same shape you\'d pass when calling it directly.' } }, required: ['name', 'input'] } } }, required: ['actions'] } })
+  // there is no default profile: every call names the one it means, out of those added to the agent
+  const BROWSER_ID = { type: 'string', description: 'The id of the browser profile to act on, from list_browsers. Tab ids belong to the profile they came from.' }
+  for (const t of TOOLS) { t.inputSchema.properties.browser_id = BROWSER_ID; t.inputSchema.required = [...(t.inputSchema.required || []), 'browser_id'] }
+  TOOLS[TOOLS.length - 1].description += ' Pass browser_id once, on the batch itself: all its actions run on that profile.'
+  TOOLS.unshift({ name: 'list_browsers', description: 'List the browser profiles the user added to this agent: browser_id, name, whether it is running and how many tabs are open. Call it first, because every other browser tool needs a browser_id. Each profile has its own logins and cookies: pick the one whose name fits the task, and ask the user when that is not clear.', inputSchema: { type: 'object', properties: {} } })
 
   const T = (t) => ({ type: 'text', text: String(t) })
   const IMG = (data, mimeType) => ({ type: 'image', data, mimeType })
@@ -3664,6 +3743,7 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
         const it = acts[i] || {}, nm = it.name, inp = it.input || {}
         try {
           if (nm === 'browser_batch') throw new Error('browser_batch cannot be nested')
+          if (inp.browser_id && inp.browser_id !== prof.id) throw new Error('A batch runs on one profile: its browser_id is ' + prof.id)
           if (PAGE_TOOLS.has(nm) && (inp.tabId === undefined || inp.tabId === null)) throw new Error('tabId is required inside browser_batch')
           const r = await runTool(prof, st, nm, inp, true)
           if (r.tab) lastTab = r.tab
@@ -3693,19 +3773,33 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
   let token = null, port = null, server = null
   const mcpSessions = new Map() // Mcp-Session-Id → the session's tab group and state
   const newSession = () => ({ group: new Set(), frames: new Map(), everGroup: false, groupId: null, rec: { on: false, frames: [] } })
-  const rpc = async (prof, sid, msg) => {
+  const listBrowsers = async (agent) => Promise.all((await profilesByKey(agent)).map(async (p) => {
+    const b = await bridge(p.id)
+    let tabs = 0
+    if (b) { try { tabs = (await (await fetch(bridgeUrl(b, 'list'), { signal: AbortSignal.timeout(1500) })).json()).filter((t) => t.type === 'page').length } catch (e) {} }
+    return { browser_id: p.id, name: p.name, running: !!b, tabs }
+  }))
+  const rpc = async (agent, sid, msg) => {
     const { id, method, params } = msg || {}
     if (!method || id === undefined || id === null) return null // a response or a notification: nothing to answer
     const ok = (result) => ({ jsonrpc: '2.0', id, result })
     if (method === 'initialize') return ok({ protocolVersion: (params && params.protocolVersion) || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: SERVER, version: '1.0.0' },
-      instructions: 'Browser tools for the Chrome profile "' + prof.name + '": a Chrome window on the user\'s Mac that Agent Desk opens on the first call, with this profile\'s own logins and cookies. Call tabs_context_mcp (createIfEmpty: true) first, or navigate with newTab: true. Use read_page / find for element refs, computer screenshot for coordinates, and browser_batch to run several steps in one call.' })
+      instructions: 'Browser tools for Chrome windows on the user\'s Mac, one per browser profile, each with its own logins and cookies. Agent Desk opens a window on the first call. Call list_browsers first and pass a browser_id to every other tool. Then call tabs_context_mcp (createIfEmpty: true), or navigate with newTab: true. Use read_page / find for element refs, computer screenshot for coordinates, and browser_batch to run several steps in one call.' })
     if (method === 'ping') return ok({})
     if (method === 'tools/list') return ok({ tools: TOOLS })
     if (method === 'tools/call') {
-      const st = mcpSessions.get(sid) || mcpSessions.set(sid, newSession()).get(sid)
       if (!params || typeof params.name !== 'string') return { jsonrpc: '2.0', id, error: { code: -32602, message: 'tools/call needs params.name' } }
+      const args = params.arguments || {}
+      const fail = (text) => ok({ content: [{ type: 'text', text }], isError: true })
+      if (params.name === 'list_browsers') return ok({ content: [{ type: 'text', text: JSON.stringify(await listBrowsers(agent)) }] })
+      const prof = (await profilesByKey(agent)).find((x) => x.id === args.browser_id)
+      if (!prof) return fail((args.browser_id ? 'This agent has no browser profile with id "' + String(args.browser_id).slice(0, 80) + '".' : 'browser_id is required.') + ' Call list_browsers for the ids.')
+      // a client keeps a separate tab group on each profile it uses
+      const key = sid + '|' + prof.id
+      const st = mcpSessions.get(key) || mcpSessions.set(key, newSession()).get(key)
+      st.seen = Date.now()
       busy[prof.id] = (busy[prof.id] || 0) + 1
-      try { return ok(await callTool(prof, st, params.name, params.arguments || {})) } catch (e) { return ok({ content: [{ type: 'text', text: e.message }], isError: true }) }
+      try { return ok(await callTool(prof, st, params.name, args)) } catch (e) { return fail(e.message) }
       finally { busy[prof.id]--; lastUse[prof.id] = Date.now() }
     }
     return { jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found: ' + method } }
@@ -3726,14 +3820,18 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
     try { hostTokens = JSON.parse((await ctx.storage.get('browserMcpHostSecrets')) || '{}') || {} } catch (e) { hostTokens = {} }
     const want = Number(await ctx.storage.get('browserMcpPort')) || 0
     const srv = http.createServer((req, res) => {
-      const m = /^\/mcp\/([a-z0-9-]+)\/?$/.exec((req.url || '').split('?')[0])
+      const m = /^\/mcp\/([a-f0-9]{16})\/?$/.exec((req.url || '').split('?')[0])
       if (!m) { res.writeHead(404); return res.end() }
       // no web pages: a browser sends Origin on what a page posts, and a DNS name rebound to 127.0.0.1 shows up in Host
       if (req.headers.origin !== undefined || !/^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(req.headers.host || '')) { res.writeHead(403); return res.end() }
       const auth = String(req.headers.authorization || '').replace(/^Bearer /, '')
       const host = auth && auth !== token ? hostOfToken(auth) : null
       if (!auth || (auth !== token && !host)) { res.writeHead(401); return res.end() }
-      if (req.method === 'DELETE') { mcpSessions.delete(req.headers['mcp-session-id']); res.writeHead(200); return res.end() }
+      if (req.method === 'DELETE') {
+        const gone = req.headers['mcp-session-id'], own = mcpSessions.get(gone)
+        if (own && own.owner === auth) for (const k of mcpSessions.keys()) if (k === gone || k.startsWith(gone + '|')) mcpSessions.delete(k)
+        res.writeHead(200); return res.end()
+      }
       if (req.method !== 'POST') { res.writeHead(405, { Allow: 'POST, DELETE' }); return res.end() }
       let body = '', big = false
       req.on('data', (c) => { if (big) return; body += c; if (body.length > 64e6) { big = true; body = '' } })
@@ -3743,25 +3841,22 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
       }))
       const handle = async () => {
         if (big) { res.writeHead(413, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Request over 64 MB: pass file paths instead of base64 files' } })) }
-        const { list } = await getProfiles()
-        const prof = list.find((x) => x.id === m[1])
         let msg
         try { msg = JSON.parse(body) } catch (e) { res.writeHead(400); return res.end() }
         if (!msg || typeof msg !== 'object') { res.writeHead(400); return res.end() }
         const send = (code, obj, hdr) => { res.writeHead(code, { 'Content-Type': 'application/json', ...(hdr || {}) }); res.end(obj === null ? '' : JSON.stringify(obj)) }
-        if (!prof) return send(200, { jsonrpc: '2.0', id: Array.isArray(msg) ? null : msg.id, error: { code: -32000, message: 'This browser profile was deleted in Agent Desk' } })
         let sid = req.headers['mcp-session-id']
         const isInit = (Array.isArray(msg) ? msg : [msg]).some((x) => x && x.method === 'initialize')
         if (isInit) { sid = ctx.crypto.randomUUID(); mcpSessions.set(sid, newSession()) }
-        if (!sid) sid = 'anon:' + (host || 'local') + ':' + prof.id // a client without sessions shares one per host
+        if (!sid) sid = 'anon:' + (host || 'local') + ':' + m[1] // a client without sessions shares one per agent
         if (!mcpSessions.has(sid)) mcpSessions.set(sid, newSession())
         const sess = mcpSessions.get(sid)
         if (!sess.owner) sess.owner = auth
         else if (sess.owner !== auth) return send(404, { jsonrpc: '2.0', id: null, error: { code: -32001, message: 'Session not found' } }) // another token's session
-        sess.host = host; sess.seen = Date.now()
+        sess.seen = Date.now()
         const hdr = sid.startsWith('anon:') ? {} : { 'Mcp-Session-Id': sid }
-        if (Array.isArray(msg)) { const out = (await Promise.all(msg.map((x) => rpc(prof, sid, x)))).filter(Boolean); return out.length ? send(200, out, hdr) : send(202, null, hdr) }
-        const out = await rpc(prof, sid, msg)
+        if (Array.isArray(msg)) { const out = (await Promise.all(msg.map((x) => rpc(m[1], sid, x)))).filter(Boolean); return out.length ? send(200, out, hdr) : send(202, null, hdr) }
+        const out = await rpc(m[1], sid, msg)
         return out ? send(200, out, hdr) : send(202, null, hdr)
       }
     })
@@ -3808,10 +3903,9 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
     return file
   }
 
-  // --mcp-config for an agent: nothing when it has no browser profile
+  // --mcp-config for an agent: nothing until a browser profile is added to it
   const mcpArgs = async (cwd, store) => {
-    const prof = await profileFor(cwd, store || await getPeople())
-    if (!prof) return []
+    if (!(await profilesOf((store || await getPeople())[cwd])).length) return []
     await start()
     const r = remoteOf(cwd)
     if (r) {
@@ -3819,8 +3913,8 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
       // the forward failed (the port is taken on the host, or ssh could not connect): no browser, so the token never goes to another listener
       if (!rtun[r.dest] || !rtun[r.dest].p) { ctx.log('no browser for ' + cwd + ': tunnel to ' + r.dest + ' is not up', rtun[r.dest] && rtun[r.dest].err.trim().split('\n').pop()); return [] }
     }
-    const cfg = { mcpServers: { [SERVER]: { type: 'http', url: 'http://127.0.0.1:' + port + '/mcp/' + prof.id, headers: { Authorization: 'Bearer ' + (await tokenFor(r && r.dest)) } } } }
-    const file = await writeConfig(r && r.dest, prof.id + '-' + port + '.json', JSON.stringify(cfg))
+    const cfg = { mcpServers: { [SERVER]: { type: 'http', url: 'http://127.0.0.1:' + port + '/mcp/' + agentKey(cwd), headers: { Authorization: 'Bearer ' + (await tokenFor(r && r.dest)) } } } }
+    const file = await writeConfig(r && r.dest, agentKey(cwd) + '-' + port + '.json', JSON.stringify(cfg))
     if (!file) { ctx.log('no browser for ' + cwd + ': could not write its config on ' + r.dest); return [] }
     return ['--mcp-config', file]
   }
@@ -3921,7 +4015,6 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
     name = String(name || '').trim().slice(0, 60) || 'Browser ' + (o.list.length + 1)
     const id = 'b' + Date.now().toString(36) + ctx.crypto.randomBytes(2).toString('hex')
     o.list.push({ id, name, created: Date.now() })
-    if (!o.def) o.def = id
     await saveProfiles(o)
     pushStatus(); pushPeople(true)
   })
@@ -3937,7 +4030,6 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
     if (tint !== undefined) x.tint = /^#[0-9a-f]{6}$/i.test(tint) ? tint : null
     await saveProfiles(o); pushStatus()
   })
-  ctx.ipc.on('browser-default', async ({ id }) => { const o = await getProfiles(); o.def = o.list.some((p) => p.id === id) ? id : null; await saveProfiles(o); pushStatus(); pushPeople(true) })
   ctx.ipc.on('browser-open', async ({ id }) => {
     lastUse[id] = Date.now()
     try {
@@ -4003,15 +4095,16 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
     }
     if ((await psList()).some((x) => runsIn(x.cmd, id))) { ctx.ipc.send('error', 'Chrome for this profile is still running; quit it and delete again'); return }
     o.list = o.list.filter((p) => p.id !== id)
-    if (o.def === id) o.def = o.list[0] ? o.list[0].id : null
     await saveProfiles(o)
     try { fs.rmSync(profDir(id), { recursive: true, force: true }) } catch (e) { ctx.log('could not remove browser profile', e.message) }
     pushStatus(); pushPeople(true)
   })
-  ctx.ipc.on('set-browser', async ({ cwd, browser }) => {
+
+  ctx.ipc.on('agent-browsers', async ({ cwd, ids }) => {
     const store = await getPeople()
-    if (!store[cwd]) return
-    if (browser) store[cwd].browser = browser; else delete store[cwd].browser
+    const have = (await getProfiles()).list.map((x) => x.id)
+    store[cwd] = { ...(store[cwd] || { sessionId: null, name: null }), browsers: (Array.isArray(ids) ? ids : []).filter((x) => have.includes(x)) }
+    delete store[cwd].browser // the single pick of 1.16 and before
     await ctx.storage.set('people', JSON.stringify(store))
     pushPeople(true); pushStatus()
   })

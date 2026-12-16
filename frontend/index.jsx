@@ -270,6 +270,16 @@ const AgentAvatar = memo(function AgentAvatar({ p, size, onClick }) {
 
 // Icons devnonla-ui has no glyph for
 const svgProps = (size) => ({ width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.75, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true })
+// The Chrome logo in its own colors, for the browser profiles
+const ChromeLogo = ({ size = 18 }) => (
+  <svg width={size} height={size} viewBox="2 2 44 44" style={{ flexShrink: 0 }} aria-hidden="true">
+    <path fill="#EA4335" d="M4.95 13A22 22 0 0 1 43.05 13H24A11 11 0 0 0 14.47 29.5Z" />
+    <path fill="#FBBC05" d="M43.05 13A22 22 0 0 1 24 46L33.53 29.5A11 11 0 0 0 24 13Z" />
+    <path fill="#34A853" d="M24 46A22 22 0 0 1 4.95 13L14.47 29.5A11 11 0 0 0 33.53 29.5Z" />
+    <circle cx="24" cy="24" r="11" fill="#fff" />
+    <circle cx="24" cy="24" r="8.8" fill="#4285F4" />
+  </svg>
+)
 // ── Monaco (VS Code's editor), loaded from CDN on first use ──
 const MONACO_BASE = 'https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs'
 function loadMonaco() {
@@ -909,7 +919,7 @@ const Composer = memo(function Composer({ draftKey, commands, busy, disabled, pl
   const submit = (now) => {
     const t = text.trim()
     if (!t || disabled) return
-    onSend(t, now === true)
+    if (onSend(t, now === true) === false) return // not sent: keep what was typed
     setText(''); drafts[draftKey] = ''; setMenuOff(false)
   }
   const onKeyDown = (e) => {
@@ -2166,6 +2176,44 @@ const Item = memo(function Item({ m, generating }) {
   )
 })
 
+// Claude Code missing or not signed in on this Mac: without it no agent here can answer, so say it on top of everything and offer the fix
+function ClaudeSetup({ ctx, status, run, onStart, onCopy }) {
+  const [code, setCode] = useStateR('')
+  const out = useRefR(null)
+  useEffectR(() => { const el = out.current; if (el) el.scrollTop = el.scrollHeight }, [run && run.text])
+  if (!status || (status.installed && status.loggedIn !== false)) return null
+  const install = !status.installed
+  const kind = install ? 'install' : 'login'
+  const cmd = install ? status.cmd : 'claude auth login'
+  const mine = run && run.kind === kind ? run : null
+  const busy = !!(mine && mine.running)
+  const sendCode = () => { ctx.ipc.send('claude-fix-input', { data: code + '\r' }); setCode('') }
+  return (
+    <div role="alert" style={{ flexShrink: 0, maxHeight: '60%', overflowY: 'auto', padding: '14px 18px', borderBottom: '1px solid #f0b43c', background: 'color-mix(in srgb, #f0b43c 16%, var(--background))', display: 'flex', flexDirection: 'column', gap: 8 }}>
+      <div style={{ fontWeight: 700, fontSize: 15 }}>{install ? 'Claude Code is not installed on this Mac' : 'Claude Code is not signed in'}</div>
+      <div style={{ fontSize: 13.5, maxWidth: 760 }}>{install
+        ? 'Agent Desk runs your agents with the Claude Code command line tool, so agents on this Mac cannot answer until it is installed. Having the Claude desktop app is not enough.'
+        : 'Agents on this Mac cannot answer until you sign in with your Claude account. A browser window opens to approve it.'}</div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        <code style={{ fontFamily: MONO, fontSize: 13, padding: '5px 10px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--background)', userSelect: 'all' }}>{cmd}</code>
+        <Tooltip title="Copy"><Button type="icon" aria-label="Copy command" icon={<Icon name="copy" size={16} />} onClick={() => onCopy(cmd)} /></Tooltip>
+        <Button type="primary" disabled={busy} onClick={() => { onStart(kind); ctx.ipc.send('claude-fix', { kind }) }}>{busy ? (install ? 'Installing…' : 'Signing in…') : (install ? 'Install' : 'Sign in')}</Button>
+        {busy ? <Button onClick={() => ctx.ipc.send('claude-fix-cancel', {})}>Cancel</Button> : <Button onClick={() => ctx.ipc.send('claude-check', {})}>Check again</Button>}
+      </div>
+      {mine && (mine.text || busy || mine.error) ? (
+        <pre ref={out} style={{ margin: 0, flexShrink: 0, maxHeight: 150, overflow: 'auto', padding: 10, borderRadius: 8, background: '#111827', color: '#e5e7eb', fontFamily: MONO, fontSize: 11.5, whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>{(mine.text || '').trim() || (busy ? 'Starting…' : '')}</pre>
+      ) : null}
+      {mine && mine.error ? <div style={{ fontSize: 13, color: '#dc2626' }}>{mine.error}. You can also run the command above in Terminal, then click Check again.</div> : null}
+      {busy && !install ? (
+        <div style={{ display: 'flex', gap: 8, maxWidth: 520 }}>
+          <div style={{ flex: 1, minWidth: 0 }}><Input size="small" value={code} onChange={(e) => setCode(e.target.value)} placeholder="If it asks for a code, paste it here" onPressEnter={sendCode} /></div>
+          <Button size="small" onClick={sendCode}>Send ⏎</Button>
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
 function Inner({ ctx }) {
   const { useState, useEffect, useMemo, useRef, useCallback } = ctx
   const [people, setPeople] = useState([])
@@ -2335,10 +2383,22 @@ function Inner({ ctx }) {
   const [tok, setTok] = useState(null) // { set, hint }: the Claude login pushed to SSH hosts with every run
   const [setup, setSetup] = useState(null) // `claude setup-token` run: { running, text, error }
   const [setupIn, setSetupIn] = useState('')
+  const [claude, setClaude] = useState(null) // { installed, loggedIn, cmd }: Claude Code on this Mac
+  const [claudeRun, setClaudeRun] = useState(null) // install / sign in from the banner: { kind, running, text, error }
+  const claudeOk = !claude || (claude.installed && claude.loggedIn !== false)
+  useEffect(() => { // fixed outside the app (in Terminal): look again when the window comes back
+    if (claudeOk) return
+    const again = () => ctx.ipc.send('claude-check', {})
+    window.addEventListener('focus', again)
+    return () => window.removeEventListener('focus', again)
+  }, [claudeOk])
   useEffect(() => {
     const offs = [
       ctx.ipc.on('ssh-hosts', (l) => setSshHosts(l || [])),
       ctx.ipc.on('token-state', (d) => setTok(d)),
+      ctx.ipc.on('claude-status', (d) => setClaude(d)),
+      ctx.ipc.on('claude-fix-out', (d) => setClaudeRun({ kind: d.kind, running: true, text: d.text, error: '' })),
+      ctx.ipc.on('claude-fix-done', (d) => setClaudeRun((x) => (d.error ? { kind: d.kind, running: false, text: (x && x.text) || '', error: d.error } : null))),
       ctx.ipc.on('token-setup-out', (d) => setSetup((x) => ({ ...(x || {}), running: true, text: d.text }))),
       ctx.ipc.on('token-setup-done', (d) => setSetup((x) => (d.ok ? null : { ...(x || {}), running: false, error: d.error }))),
       ctx.ipc.on('ssh-browse', (d) => { setSshBusy(false); setSshQ(''); setSshBrowse((b) => (d.error && b && !b.error ? b : d)); if (d.dir && !d.error) setSshDir(d.dir); if (d.error) message.error(d.error) }),
@@ -2491,6 +2551,7 @@ function Inner({ ctx }) {
     ctx.ipc.send('browsers-load', {})
     ctx.ipc.send('running-list', {})
     ctx.ipc.send('plan-usage', {})
+    ctx.ipc.send('claude-check', {})
     return () => offs.forEach((o) => o())
   }, [])
 
@@ -2582,6 +2643,7 @@ function Inner({ ctx }) {
     // /clear empties the chat at once (no waiting, no notice), also while Claude is replying: the backend stops that reply
     if (/^\/(clear|new|reset)\s*$/i.test(t)) { delete pendingRef.current[cur.cwd]; srvRef.current = { id: null, seq: 0, msgs: [] }; setChat([]); setQueues((m) => ({ ...m, [cur.cwd]: [] })); ctx.ipc.send('chat-clear', { cwd: cur.cwd }); return }
     if (!t) return
+    if (!cur.remote && claude && !claude.installed) { message.warning('Install Claude Code first: use the Install button at the top'); return false }
     // while Claude is busy, a message waits; typing another one adds it to the waiting one (a blank line between), so one message goes out
     if (busy && !now) {
       stickRef.current = true
@@ -2623,7 +2685,6 @@ function Inner({ ctx }) {
     const t = setInterval(() => ctx.ipc.send('browsers-load', {}), 3000)
     return () => clearInterval(t)
   }, [brOpen])
-  const brDef = browsers.list.find((b) => b.id === browsers.def)
   const rowMenu = (p) => ({
     items: [
       { key: 'edit', label: 'Edit name, description & avatar', icon: <Icon name="pen" size={14} /> },
@@ -2634,13 +2695,6 @@ function Inner({ ctx }) {
         ...(p.team ? [{ key: 'team:none', label: 'Remove from team' }] : []),
         { type: 'divider' },
         { key: 'team:new', label: 'New team…' },
-      ] },
-      { key: 'browser', label: 'Browser', icon: <Icon name="globe" size={14} />, children: [
-        { key: 'browser:default', label: (!p.browser ? '✓ ' : '') + 'Default' + (brDef ? ' (' + brDef.name + ')' : ' (none)') },
-        ...browsers.list.map((b) => ({ key: 'browser:' + b.id, label: (p.browser === b.id ? '✓ ' : '') + b.name })),
-        { key: 'browser:none', label: (p.browser === 'none' ? '✓ ' : '') + 'No browser' },
-        { type: 'divider' },
-        { key: 'browser:manage', label: 'Manage browsers…' },
       ] },
       { type: 'divider' },
       { key: 'remove', label: 'Remove from list', icon: <Icon name="close" size={14} />, danger: true },
@@ -2653,8 +2707,6 @@ function Inner({ ctx }) {
       else if (key === 'team:none') ctx.ipc.send('set-team', { cwd: p.cwd, team: null })
       else if (key === 'team:new') { pendingAssign.current = p.cwd; setTeamDlg({ name: '', brief: '', color: TEAM_COLORS[Object.keys(teams).length % TEAM_COLORS.length] }) }
       else if (key.startsWith('team:')) ctx.ipc.send('set-team', { cwd: p.cwd, team: key.slice(5) })
-      else if (key === 'browser:manage') setBrOpen(true)
-      else if (key.startsWith('browser:')) ctx.ipc.send('set-browser', { cwd: p.cwd, browser: key === 'browser:default' ? null : key.slice(8) })
     },
   })
 
@@ -3499,6 +3551,36 @@ function Inner({ ctx }) {
         {cur.remote ? <Row k="Host" v={cur.remote + (cur.offline ? ' (cannot connect)' : '')} mono /> : <div><Button size="small" icon={<FolderIcon size={14} />} onClick={() => ctx.ipc.send('open-folder', { cwd: cur.cwd })}>Open folder</Button></div>}
       </Section>
 
+      {(() => {
+        // the browser profiles added to this agent: it can use these and no others
+        const me = people.find((p) => p.cwd === cur.cwd) || cur
+        const mine = browsers.list.filter((b) => (me.browsers || []).includes(b.id))
+        const others = browsers.list.filter((b) => !(me.browsers || []).includes(b.id))
+        const set = (ids) => ctx.ipc.send('agent-browsers', { cwd: cur.cwd, ids })
+        return (
+          <Section title="Browsers">
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12, paddingTop: 8, paddingBottom: 6 }}>
+            {mine.map((b) => (
+              <div key={b.id} style={{ display: 'flex', alignItems: 'center', gap: 12, minHeight: 28 }}>
+                <ChromeLogo size={20} />
+                <span style={{ flex: 1, minWidth: 0, fontSize: 14, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{b.name}</span>
+                <Tooltip title="Remove from this agent"><Button type="icon" size="small" aria-label={'Remove ' + b.name} icon={<Icon name="close" size={12} />} onClick={() => set(mine.filter((x) => x.id !== b.id).map((x) => x.id))} /></Tooltip>
+              </div>
+            ))}
+            {mine.length ? null : <div style={{ fontSize: 13, color: T.mute }}>None: this agent has no browser tools.</div>}
+            <div style={{ marginTop: 2 }}>
+              <Dropdown trigger={['click']} menu={{
+                items: [...others.map((b) => ({ key: b.id, label: <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}><ChromeLogo size={15} />{b.name}</span> })), ...(others.length ? [{ type: 'divider' }] : []), { key: 'manage', label: 'Manage browsers…' }],
+                onClick: ({ key }) => { if (key === 'manage') setBrOpen(true); else set([...mine.map((x) => x.id), key]) },
+              }}>
+                <Button size="small" icon={<Icon name="add" size={14} />}>Add browser</Button>
+              </Dropdown>
+            </div>
+            </div>
+          </Section>
+        )
+      })()}
+
       {!cur.bound ? (
         <Section title="Session"><div style={{ fontSize: 13, color: T.mute }}>No session yet. Send the first message to create one.</div></Section>
       ) : (
@@ -3774,9 +3856,8 @@ function Inner({ ctx }) {
   const brTotal = brRunning.reduce((n, b) => n + (b.ramMB || 0), 0)
   const brCancel = () => { setBrName(''); setBrAdding(false) }
   const brAdd = () => { ctx.ipc.send('browser-add', { name: brName }); brCancel() }
-  const brStar = (size, filled) => <svg {...svgProps(size)} fill={filled ? 'currentColor' : 'none'}><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z" /></svg>
   const brRow = (b) => {
-    const isDef = browsers.def === b.id, on = !!b.running, tint = b.tint || BR_TINTS[0][0], c = on ? tint : BR_OFF
+    const on = !!b.running, tint = b.tint || BR_TINTS[0][0], c = on ? tint : BR_OFF
     // tabs come in Chrome's strip order; show up to 8 of them, always including the one in front
     const tabs = on ? b.tabs || [] : []
     const front = tabs.find((t) => t.active)
@@ -3804,7 +3885,7 @@ function Inner({ ctx }) {
         <div style={{ minHeight: 17, fontSize: 11.5, color: T.mute, display: 'flex', alignItems: 'center' }}>{under}</div>
       </div>
     )
-    // the input is exactly as wide as the name, so the default mark sits right after it
+    // the input is exactly as wide as the name
     const nameRow = (
       <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
         <button type="button" title="Profile color" aria-label="Profile color" aria-expanded={brPaint === b.id} onClick={() => setBrPaint(brPaint === b.id ? null : b.id)}
@@ -3815,9 +3896,6 @@ function Inner({ ctx }) {
             onBlur={(e) => { const v = e.target.value.trim(); if (v && v !== b.name) ctx.ipc.send('browser-rename', { id: b.id, name: v }) }}
             onKeyDown={(e) => { if (e.key === 'Enter') e.target.blur() }} />
         </span>
-        {isDef
-          ? <span title="Agents use this profile" style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0, padding: '2px 10px 2px 8px', borderRadius: 999, fontSize: 11.5, fontWeight: 600, background: brMix(c, 14), color: brMix(c, 85, 'var(--foreground)') }}>{brStar(11, true)}Default</span>
-          : <Tooltip title="Make default for agents"><button type="button" aria-label="Make default" onClick={() => ctx.ipc.send('browser-default', { id: b.id })} style={{ display: 'flex', flexShrink: 0, padding: 3, border: 0, background: 'none', cursor: 'pointer', color: T.mute }}>{brStar(15, false)}</button></Tooltip>}
         {brPaint === b.id
           ? <span style={{ display: 'inline-flex', gap: 8, flexShrink: 0, marginLeft: 6, padding: '4px 8px', borderRadius: 999, background: T.muted }}>
               {BR_TINTS.map(([hex, label]) => (
@@ -3932,9 +4010,10 @@ function Inner({ ctx }) {
   )
 
   return (
-    <div style={{ height: '100%', display: 'flex', background: T.bg, color: T.fg }}>
+    <div style={{ height: '100%', display: 'flex', flexDirection: 'column', background: T.bg, color: T.fg }}>
+      <ClaudeSetup ctx={ctx} status={claude} run={claudeRun} onStart={(kind) => setClaudeRun({ kind, running: true, text: '', error: '' })} onCopy={(c) => copy(c, 'Command copied')} />
       {sideW === null ? null : (
-        <Splitter style={{ flex: 1, minWidth: 0, height: '100%' }}
+        <Splitter style={{ flex: 1, minWidth: 0, minHeight: 0 }}
           onResize={(sizes) => { if (!modalOpen && sizes && sizes[0]) setSideW(Math.round(sizes[0])) }}
           onResizeEnd={(sizes) => { if (!modalOpen && sizes && sizes[0]) ctx.storage.set('sidebarWidth', String(Math.round(sizes[0]))) }}>
           <Splitter.Panel size={sideEff} min={200} max={360}>{sidebarEl}</Splitter.Panel>
