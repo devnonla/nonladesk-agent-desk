@@ -2176,34 +2176,222 @@ const Item = memo(function Item({ m, generating }) {
   )
 })
 
+// ── Claude accounts page: the Default login and the profiles, one of them active for every local agent
+const ACC_COLORS = ['#2563eb', '#7c3aed', '#db2777', '#d97706', '#0d9488', '#4f46e5', '#65a30d']
+// stable per profile, so an account looks the same in the sidebar and on its card
+const accColor = (id) => { let h = 0; for (const c of id) h = (h * 31 + c.charCodeAt(0)) >>> 0; return ACC_COLORS[h % ACC_COLORS.length] }
+// Google's "G", in colour when the profile is signed in to Google and grey when it is not
+const GoogleG = ({ on }) => (
+  <svg width="13" height="13" viewBox="0 0 24 24" aria-hidden style={{ flexShrink: 0, filter: on ? 'none' : 'grayscale(1)', opacity: on ? 1 : 0.55 }}>
+    <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92a5.06 5.06 0 0 1-2.2 3.32v2.77h3.57c2.08-1.92 3.27-4.74 3.27-8.1z" />
+    <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84A11 11 0 0 0 12 23z" />
+    <path fill="#FBBC05" d="M5.84 14.1a6.6 6.6 0 0 1 0-4.2V7.06H2.18a11 11 0 0 0 0 9.88l3.66-2.84z" />
+    <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1A11 11 0 0 0 2.18 7.06l3.66 2.84C6.71 7.31 9.14 5.38 12 5.38z" />
+  </svg>
+)
+function AccAvatar({ x, size = 40 }) {
+  return (
+    <span aria-hidden style={{ width: size, height: size, flexShrink: 0, borderRadius: size / 2, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', color: '#fff', background: accColor(x.id), fontSize: Math.max(11, size * 0.42), fontWeight: 600 }}>
+      {(x.name || '?').trim().charAt(0).toUpperCase()}
+    </span>
+  )
+}
+// the 5-hour and weekly limits of one account, as reported by its latest reply
+function AccUsage({ usage }) {
+  const now = Date.now() / 1000
+  const ks = usage && usage.windows ? ['five_hour', 'seven_day'].filter((k) => usage.windows[k]) : []
+  if (!ks.length) return <div style={{ fontSize: 12.5, color: T.mute }}>No usage yet.</div>
+  return (
+    <div>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: '12px 28px' }}>
+        {ks.map((k) => {
+          const w = usage.windows[k], old = w.resetsAt && w.resetsAt < now, u = old ? 0 : w.utilization || 0
+          return (
+            <div key={k}>
+              <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, fontSize: 12.5, marginBottom: 6 }}>
+                <span style={{ flex: 1 }}>{windowLabel(k)}</span>
+                <span style={{ color: T.mute, fontVariantNumeric: 'tabular-nums' }}>{Math.round(u * 100)}%</span>
+              </div>
+              <div role="progressbar" aria-label={windowLabel(k)} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(u * 100)} style={{ height: 4, borderRadius: 2, background: T.muted, overflow: 'hidden' }}>
+                <div style={{ width: Math.min(100, u * 100) + '%', height: '100%', borderRadius: 2, background: usageColor(u) }} />
+              </div>
+              {!old && w.resetsAt ? <div style={{ fontSize: 11.5, color: T.mute, marginTop: 5 }}>{fmtReset(w.resetsAt)}</div> : null}
+            </div>
+          )
+        })}
+      </div>
+      {usage.at ? <div style={{ fontSize: 11.5, color: T.mute, marginTop: 10 }}>Updated {ago(usage.at) === 'just now' ? 'just now' : ago(usage.at) + ' ago'}</div> : null}
+    </div>
+  )
+}
+// A sign-in that is running (`claude auth login` in a PTY): a browser window approves it, a code may be pasted here
+function AccLogin({ ctx, run, onRetry }) {
+  const [code, setCode] = useStateR('')
+  const [more, setMore] = useStateR(false)
+  const url = ((run.text || '').match(/https:\/\/\S+/) || [])[0]
+  const send = () => { if (!code.trim()) return; ctx.ipc.send('claude-fix-input', { data: code.trim() + '\r' }); setCode('') }
+  return (
+    <div role="status" aria-live="polite" style={{ borderTop: '1px solid ' + T.border, paddingTop: 14, display: 'flex', flexDirection: 'column', gap: 12 }}>
+      {run.running ? (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <span className="ca-spin" aria-hidden />
+          <span style={{ flex: 1, minWidth: 180, fontSize: 13.5 }}>Approve in the browser window…</span>
+          {url ? <Button size="small" onClick={() => ctx.ipc.send('open-url', { url })}>Open sign-in page</Button> : null}
+          <Button size="small" onClick={() => ctx.ipc.send('claude-fix-cancel', {})}>Cancel</Button>
+        </div>
+      ) : (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <span style={{ flex: 1, minWidth: 180, fontSize: 13.5, color: '#b42318' }}>{run.error || 'Sign in did not finish.'}</span>
+          <Button size="small" onClick={onRetry}>Try again</Button>
+        </div>
+      )}
+      {run.running ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <div style={{ flex: 1, minWidth: 0 }}><Input size="small" aria-label="Code from the sign-in page" value={code} onChange={(e) => setCode(e.target.value)} placeholder="Paste the code, if the page shows one" onPressEnter={send} /></div>
+            <Button size="small" disabled={!code.trim()} onClick={send}>Submit</Button>
+          </div>
+          <div style={{ fontSize: 12, color: T.mute }}>A 6-digit verification code goes on the claude.ai page, not here.</div>
+        </div>
+      ) : null}
+      {run.text ? (
+        <div>
+          <button type="button" className="ca-link" aria-expanded={more} onClick={() => setMore(!more)} style={{ padding: 0, border: 0, background: 'none', cursor: 'pointer', color: T.mute, fontSize: 12 }}>{more ? 'Hide details' : 'Show details'}</button>
+          {more ? <pre style={{ margin: '8px 0 0', maxHeight: 140, overflow: 'auto', padding: 10, borderRadius: 8, background: T.muted, color: T.fg, fontFamily: MONO, fontSize: 11.5, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{run.text}</pre> : null}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+function ClaudeAccountsPage({ ctx, cprof, usage, run, onSignIn }) {
+  const [adding, setAdding] = useStateR(false)
+  const [name, setName] = useStateR('')
+  const [ren, setRen] = useStateR(null) // id of the profile being renamed
+  const active = cprof.active || 'default'
+  const signing = !!(run && run.kind === 'login' && run.running)
+  const accounts = [{ id: 'default', ...(cprof.dflt || { loggedIn: null }), name: (cprof.dflt && cprof.dflt.email) || 'Claude account' }, ...cprof.list]
+  // who is signed in changes outside the app too (a Terminal, another window): look again on open and on focus
+  useEffectR(() => {
+    const look = () => ctx.ipc.send('claude-profiles', { fresh: true })
+    look(); window.addEventListener('focus', look)
+    return () => window.removeEventListener('focus', look)
+  }, [])
+  const add = () => { ctx.ipc.send('claude-profile-add', { name: name.trim() }); setName(''); setAdding(false) }
+  const confirmDelete = (x) => Modal.confirm({
+    title: 'Delete "' + x.name + '"?',
+    content: 'Its login and folder are removed from this Mac. Your sessions are kept.',
+    okText: 'Delete', cancelText: 'Cancel', okButtonProps: { danger: true }, onOk: () => ctx.ipc.send('claude-profile-delete', { id: x.id }),
+  })
+  const card = (x) => {
+    const on = x.id === active, own = x.id === 'default'
+    const mine = run && run.kind === 'login' && (run.profile || 'default') === x.id ? run : null
+    const out = x.loggedIn === false
+    return (
+      <div key={x.id} className="ca-acc" aria-current={on ? 'true' : undefined} style={{ borderRadius: 14, background: T.card, border: '1px solid ' + (on ? '#16a34a' : T.border), boxShadow: on ? '0 0 0 3px rgba(22,163,74,.10)' : 'none', padding: '16px 18px', display: 'flex', flexDirection: 'column', gap: 14 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
+          <AccAvatar x={x} />
+          <div style={{ flex: 1, minWidth: 200, display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+              {ren === x.id ? (
+                <input autoFocus defaultValue={x.name} aria-label="Account name" maxLength={40}
+                  style={{ minWidth: 0, width: 240, padding: '2px 8px', margin: '-3px 0 -3px -9px', border: '1px solid ' + T.border, borderRadius: 6, background: T.bg, color: T.fg, font: 'inherit', fontSize: 15, fontWeight: 600, outline: 'none' }}
+                  onFocus={(e) => e.target.select()}
+                  onBlur={(e) => { const v = e.target.value.trim(); if (v && v !== x.name) ctx.ipc.send('claude-profile-rename', { id: x.id, name: v }); setRen(null) }}
+                  onKeyDown={(e) => { if (e.key === 'Enter') e.target.blur(); else if (e.key === 'Escape') { e.target.value = x.name; e.target.blur() } }} />
+              ) : <span style={{ fontSize: 15, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{x.name}</span>}
+              {on ? <span style={{ flexShrink: 0, display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11.5, fontWeight: 600, padding: '2px 9px', borderRadius: 999, background: 'rgba(34,197,94,.14)', color: '#15803d' }}><span aria-hidden style={{ width: 6, height: 6, borderRadius: 3, background: '#16a34a' }} />Active</span> : null}
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: T.mute, minWidth: 0 }}>
+              {x.loggedIn === null ? <span>Checking…</span>
+                : out ? <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: '#b42318' }}><span aria-hidden style={{ width: 6, height: 6, borderRadius: 3, background: '#dc2626' }} />Signed out</span>
+                : x.email && x.email !== x.name ? <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{x.email}</span> : !x.plan ? <span>Signed in</span> : null}
+              {x.loggedIn && x.plan ? <span style={{ flexShrink: 0, fontSize: 11.5, fontWeight: 600, padding: '1px 8px', borderRadius: 6, background: T.muted, color: T.fg }}>{x.plan}</span> : null}
+            </div>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+            {mine && mine.running ? null
+              : out ? <Button size="small" type="primary" disabled={signing} onClick={() => onSignIn(x.id)}>Sign in</Button>
+              : !on && x.loggedIn ? <Button size="small" onClick={() => { ctx.ipc.send('claude-profile-use', { id: x.id }); message.success('Now using ' + x.name) }}>Use this account</Button>
+              : null}
+            {own ? null : (
+              <Dropdown trigger={['click']} placement="bottomRight" menu={{
+                items: [
+                  { key: 'rename', label: 'Rename', icon: <Icon name="pen" size={14} /> },
+                  ...(x.loggedIn ? [{ key: 'signin', label: 'Sign in again', icon: <Icon name="refresh" size={14} />, disabled: signing }] : []),
+                  { type: 'divider' },
+                  { key: 'delete', label: 'Delete account', icon: <Icon name="trash" size={14} />, danger: true },
+                ],
+                onClick: ({ key }) => { if (key === 'rename') setRen(x.id); else if (key === 'signin') onSignIn(x.id); else if (key === 'delete') confirmDelete(x) },
+              }}>
+                <button type="button" className="ca-iconbtn" aria-label={'More actions for ' + x.name} style={{ width: 30, height: 30, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: 0, border: 0, borderRadius: 8, background: 'transparent', color: T.mute, cursor: 'pointer' }}>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden><circle cx="5" cy="12" r="1.8" /><circle cx="12" cy="12" r="1.8" /><circle cx="19" cy="12" r="1.8" /></svg>
+                </button>
+              </Dropdown>
+            )}
+          </div>
+        </div>
+        {mine ? <AccLogin ctx={ctx} run={mine} onRetry={() => onSignIn(x.id)} />
+          : !out && x.loggedIn ? <div style={{ borderTop: '1px solid ' + T.border, paddingTop: 14 }}><AccUsage usage={usage[x.id]} /></div> : null}
+      </div>
+    )
+  }
+  return (
+    <div style={{ height: '100%', overflowY: 'auto', background: T.bg }}>
+      <style>{'.ca-spin{width:14px;height:14px;flex-shrink:0;border-radius:50%;border:2px solid var(--border);border-top-color:#d97706;animation:ca-rot .8s linear infinite}@keyframes ca-rot{to{transform:rotate(360deg)}}@media (prefers-reduced-motion:reduce){.ca-spin{animation:none}}.ca-iconbtn:hover{background:var(--muted)!important;color:var(--foreground)!important}.ca-iconbtn:focus-visible,.ca-link:focus-visible{outline:2px solid #2563eb;outline-offset:2px;border-radius:6px}.ca-link:hover{color:var(--foreground)!important}'}</style>
+      <div style={{ maxWidth: 760, margin: '0 auto', padding: '36px 32px 48px', display: 'flex', flexDirection: 'column', gap: 18 }}>
+        <div style={{ display: 'flex', alignItems: 'flex-start', gap: 16, flexWrap: 'wrap' }}>
+          <div style={{ flex: 1, minWidth: 260 }}>
+            <h1 style={{ margin: 0, fontSize: 22, fontWeight: 700, letterSpacing: '-.01em' }}>Claude accounts</h1>
+            <p style={{ margin: '4px 0 0', fontSize: 13.5, color: T.mute }}>Agents on this Mac use the active account.</p>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <Tooltip title="Refresh"><Button type="icon" aria-label="Refresh accounts" icon={<Icon name="refresh" size={15} />} onClick={() => ctx.ipc.send('claude-profiles', { fresh: true })} /></Tooltip>
+            <Button type="primary" disabled={adding} icon={<Icon name="add" size={14} />} onClick={() => setAdding(true)}>Add account</Button>
+          </div>
+        </div>
+        {adding ? (
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <div style={{ flex: 1, minWidth: 0 }}><Input autoFocus aria-label="Account name" maxLength={40} value={name} onChange={(e) => setName(e.target.value)} placeholder="Account name, such as Work" onPressEnter={add} /></div>
+            <Button onClick={() => { setAdding(false); setName('') }}>Cancel</Button>
+            <Button type="primary" disabled={signing} onClick={add}>Continue</Button>
+          </div>
+        ) : null}
+        {accounts.map(card)}
+      </div>
+    </div>
+  )
+}
+
 // Claude Code missing or not signed in on this Mac: without it no agent here can answer, so say it on top of everything and offer the fix
-function ClaudeSetup({ ctx, status, run, onStart, onCopy }) {
+function ClaudeSetup({ ctx, status, run, onStart, onCopy, profile = 'default', profileName = '' }) {
   const [code, setCode] = useStateR('')
   const out = useRefR(null)
   useEffectR(() => { const el = out.current; if (el) el.scrollTop = el.scrollHeight }, [run && run.text])
   if (!status || (status.installed && status.loggedIn !== false)) return null
   const install = !status.installed
   const kind = install ? 'install' : 'login'
-  const cmd = install ? status.cmd : 'claude auth login'
-  const mine = run && run.kind === kind ? run : null
+  const own = profile !== 'default' // a Claude profile of its own: its folder is not in the command line, so there is no command to copy
+  const cmd = install ? status.cmd : own ? '' : 'claude auth login'
+  const mine = run && run.kind === kind && (install || (run.profile || 'default') === profile) ? run : null
   const busy = !!(mine && mine.running)
   const sendCode = () => { ctx.ipc.send('claude-fix-input', { data: code + '\r' }); setCode('') }
   return (
     <div role="alert" style={{ flexShrink: 0, maxHeight: '60%', overflowY: 'auto', padding: '14px 18px', borderBottom: '1px solid #f0b43c', background: 'color-mix(in srgb, #f0b43c 16%, var(--background))', display: 'flex', flexDirection: 'column', gap: 8 }}>
-      <div style={{ fontWeight: 700, fontSize: 15 }}>{install ? 'Claude Code is not installed on this Mac' : 'Claude Code is not signed in'}</div>
+      <div style={{ fontWeight: 700, fontSize: 15 }}>{install ? 'Claude Code is not installed on this Mac' : own ? 'The Claude profile "' + profileName + '" is not signed in' : 'Claude Code is not signed in'}</div>
       <div style={{ fontSize: 13.5, maxWidth: 760 }}>{install
         ? 'Agent Desk runs your agents with the Claude Code command line tool, so agents on this Mac cannot answer until it is installed. Having the Claude desktop app is not enough.'
+        : own ? 'Agents that use this profile cannot answer until you sign in with its Claude account. A browser window opens to approve it.'
         : 'Agents on this Mac cannot answer until you sign in with your Claude account. A browser window opens to approve it.'}</div>
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-        <code style={{ fontFamily: MONO, fontSize: 13, padding: '5px 10px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--background)', userSelect: 'all' }}>{cmd}</code>
-        <Tooltip title="Copy"><Button type="icon" aria-label="Copy command" icon={<Icon name="copy" size={16} />} onClick={() => onCopy(cmd)} /></Tooltip>
-        <Button type="primary" disabled={busy} onClick={() => { onStart(kind); ctx.ipc.send('claude-fix', { kind }) }}>{busy ? (install ? 'Installing…' : 'Signing in…') : (install ? 'Install' : 'Sign in')}</Button>
-        {busy ? <Button onClick={() => ctx.ipc.send('claude-fix-cancel', {})}>Cancel</Button> : <Button onClick={() => ctx.ipc.send('claude-check', {})}>Check again</Button>}
+        {cmd ? <code style={{ fontFamily: MONO, fontSize: 13, padding: '5px 10px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--background)', userSelect: 'all' }}>{cmd}</code> : null}
+        {cmd ? <Tooltip title="Copy"><Button type="icon" aria-label="Copy command" icon={<Icon name="copy" size={16} />} onClick={() => onCopy(cmd)} /></Tooltip> : null}
+        <Button type="primary" disabled={busy} onClick={() => { onStart(kind); ctx.ipc.send('claude-fix', { kind, profile }) }}>{busy ? (install ? 'Installing…' : 'Signing in…') : (install ? 'Install' : 'Sign in')}</Button>
+        {busy ? <Button onClick={() => ctx.ipc.send('claude-fix-cancel', {})}>Cancel</Button> : <Button onClick={() => ctx.ipc.send('claude-check', { profile })}>Check again</Button>}
       </div>
       {mine && (mine.text || busy || mine.error) ? (
         <pre ref={out} style={{ margin: 0, flexShrink: 0, maxHeight: 150, overflow: 'auto', padding: 10, borderRadius: 8, background: '#111827', color: '#e5e7eb', fontFamily: MONO, fontSize: 11.5, whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>{(mine.text || '').trim() || (busy ? 'Starting…' : '')}</pre>
       ) : null}
-      {mine && mine.error ? <div style={{ fontSize: 13, color: '#dc2626' }}>{mine.error}. You can also run the command above in Terminal, then click Check again.</div> : null}
+      {mine && mine.error ? <div style={{ fontSize: 13, color: '#dc2626' }}>{mine.error}.{cmd ? ' You can also run the command above in Terminal, then click Check again.' : ''}</div> : null}
       {busy && !install ? (
         <div style={{ display: 'flex', gap: 8, maxWidth: 520 }}>
           <div style={{ flex: 1, minWidth: 0 }}><Input size="small" value={code} onChange={(e) => setCode(e.target.value)} placeholder="If it asks for a code, paste it here" onPressEnter={sendCode} /></div>
@@ -2383,22 +2571,29 @@ function Inner({ ctx }) {
   const [tok, setTok] = useState(null) // { set, hint }: the Claude login pushed to SSH hosts with every run
   const [setup, setSetup] = useState(null) // `claude setup-token` run: { running, text, error }
   const [setupIn, setSetupIn] = useState('')
-  const [claude, setClaude] = useState(null) // { installed, loggedIn, cmd }: Claude Code on this Mac
+  const [claudeBy, setClaudeBy] = useState({}) // Claude profile id → { installed, loggedIn, cmd }: Claude Code on this Mac and whether that profile is signed in
+  const [cprof, setCprof] = useState({ active: 'default', dflt: null, list: [] }) // the Claude profiles, who is signed in on each and which one is active
+  const [accOpen, setAccOpen] = useState(false) // the Claude accounts page
+  const curProf = cprof.active || 'default' // the active Claude profile: every local agent runs under it
+  const claude = claudeBy[curProf] || (claudeBy.default ? { installed: claudeBy.default.installed, loggedIn: null, cmd: claudeBy.default.cmd } : null)
   const [claudeRun, setClaudeRun] = useState(null) // install / sign in from the banner: { kind, running, text, error }
   const claudeOk = !claude || (claude.installed && claude.loggedIn !== false)
   useEffect(() => { // fixed outside the app (in Terminal): look again when the window comes back
     if (claudeOk) return
-    const again = () => ctx.ipc.send('claude-check', {})
+    const again = () => ctx.ipc.send('claude-check', { profile: curProf })
     window.addEventListener('focus', again)
     return () => window.removeEventListener('focus', again)
-  }, [claudeOk])
+  }, [claudeOk, curProf])
+  useEffect(() => { ctx.ipc.send('claude-check', { profile: curProf }); ctx.ipc.send('plan-usage', {}) }, [curProf])
   useEffect(() => {
     const offs = [
       ctx.ipc.on('ssh-hosts', (l) => setSshHosts(l || [])),
       ctx.ipc.on('token-state', (d) => setTok(d)),
-      ctx.ipc.on('claude-status', (d) => setClaude(d)),
-      ctx.ipc.on('claude-fix-out', (d) => setClaudeRun({ kind: d.kind, running: true, text: d.text, error: '' })),
-      ctx.ipc.on('claude-fix-done', (d) => setClaudeRun((x) => (d.error ? { kind: d.kind, running: false, text: (x && x.text) || '', error: d.error } : null))),
+      ctx.ipc.on('claude-status', (d) => setClaudeBy((m) => ({ ...m, [d.profile || 'default']: d }))),
+      ctx.ipc.on('claude-profiles', (d) => setCprof(d || { active: 'default', dflt: null, list: [] })),
+      ctx.ipc.on('claude-profile-added', (d) => { setClaudeRun({ kind: 'login', profile: d.id, running: true, text: '', error: '' }); ctx.ipc.send('claude-fix', { kind: 'login', profile: d.id }) }),
+      ctx.ipc.on('claude-fix-out', (d) => setClaudeRun({ kind: d.kind, profile: d.profile, running: true, text: d.text, error: '' })),
+      ctx.ipc.on('claude-fix-done', (d) => { if (d.kind === 'login' && !d.error && !d.cancelled) message.success('Signed in'); setClaudeRun((x) => (d.error ? { kind: d.kind, profile: d.profile, running: false, text: (x && x.text) || '', error: d.error } : null)) }),
       ctx.ipc.on('token-setup-out', (d) => setSetup((x) => ({ ...(x || {}), running: true, text: d.text }))),
       ctx.ipc.on('token-setup-done', (d) => setSetup((x) => (d.ok ? null : { ...(x || {}), running: false, error: d.error }))),
       ctx.ipc.on('ssh-browse', (d) => { setSshBusy(false); setSshQ(''); setSshBrowse((b) => (d.error && b && !b.error ? b : d)); if (d.dir && !d.error) setSshDir(d.dir); if (d.error) message.error(d.error) }),
@@ -2552,6 +2747,7 @@ function Inner({ ctx }) {
     ctx.ipc.send('running-list', {})
     ctx.ipc.send('plan-usage', {})
     ctx.ipc.send('claude-check', {})
+    ctx.ipc.send('claude-profiles', {})
     return () => offs.forEach((o) => o())
   }, [])
 
@@ -2591,6 +2787,7 @@ function Inner({ ctx }) {
 
   const pick = (p) => {
     setBrOpen(false)
+    setAccOpen(false)
     if (cur && cur.cwd === p.cwd) return // already the open agent: clicking it again must not reload anything
     ctx.storage.set('lastAgent', p.cwd)
     ctx.ipc.send('check-folder', { cwd: p.cwd })
@@ -2748,9 +2945,9 @@ function Inner({ ctx }) {
       }}>
         <Button size="small" type="text">{labelOf(MODELS, model)} <span style={{ color: 'var(--muted-foreground)', marginLeft: 6 }}>{labelOf(EFFORTS, effort)}</span></Button>
       </Dropdown>
-      <PlanUsage ctx={ctx} usage={planUsage} />
+      <PlanUsage ctx={ctx} usage={planUsage && planUsage.by ? planUsage.by[curProf] || null : null} />
     </div>
-  ), [model, effort, planUsage])
+  ), [model, effort, planUsage, curProf])
 
   useEffect(() => { setInfo(null); if (cur && !cur.missing) ctx.ipc.send('session-info', { cwd: cur.cwd }) }, [cur && cur.cwd, cur && cur.bound && cur.bound.sessionId])
 
@@ -3571,7 +3768,7 @@ function Inner({ ctx }) {
             <div style={{ marginTop: 2 }}>
               <Dropdown trigger={['click']} menu={{
                 items: [...others.map((b) => ({ key: b.id, label: <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}><ChromeLogo size={15} />{b.name}</span> })), ...(others.length ? [{ type: 'divider' }] : []), { key: 'manage', label: 'Manage browsers…' }],
-                onClick: ({ key }) => { if (key === 'manage') setBrOpen(true); else set([...mine.map((x) => x.id), key]) },
+                onClick: ({ key }) => { if (key === 'manage') { setAccOpen(false); setBrOpen(true) } else set([...mine.map((x) => x.id), key]) },
               }}>
                 <Button size="small" icon={<Icon name="add" size={14} />}>Add browser</Button>
               </Dropdown>
@@ -3646,9 +3843,18 @@ function Inner({ ctx }) {
         <div className="ca-row" onClick={openSsh} style={navRow}>
           <Icon name="globe" size={18} /><span>Add SSH agent</span>
         </div>
-        <div className={'ca-row' + (brOpen ? ' on' : '')} onClick={() => setBrOpen(true)} style={{ ...navRow, background: brOpen ? 'var(--muted)' : undefined, fontWeight: brOpen ? 600 : undefined }}>
+        <div className={'ca-row' + (brOpen ? ' on' : '')} onClick={() => { setAccOpen(false); setBrOpen(true) }} style={{ ...navRow, background: brOpen ? 'var(--muted)' : undefined, fontWeight: brOpen ? 600 : undefined }}>
           <svg {...svgProps(18)}><circle cx="12" cy="12" r="10" /><circle cx="12" cy="12" r="4" /><path d="M10.88 21.94 15.46 14" /><path d="M21.17 8H12" /><path d="M3.95 6.06 8.54 14" /></svg><span>Browsers</span>
-          {browsers.list.length ? <span style={{ marginLeft: 'auto', fontSize: 12, color: T.mute }}>{browsers.list.length}</span> : null}
+          {browsers.list.length ? <span style={{ marginLeft: 'auto', minWidth: 22, height: 22, padding: '0 7px', boxSizing: 'border-box', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', borderRadius: 11, fontSize: 12, fontWeight: 500, color: T.mute, background: 'color-mix(in srgb, var(--foreground) 7%, transparent)', fontVariantNumeric: 'tabular-nums' }}>{browsers.list.length}</span> : null}
+        </div>
+        <div className={'ca-row' + (accOpen ? ' on' : '')} onClick={() => { setBrOpen(false); setAccOpen(true); ctx.ipc.send('claude-check', { profile: curProf }) }} style={{ ...navRow, background: accOpen ? 'var(--muted)' : undefined, fontWeight: accOpen ? 600 : undefined }}>
+          <svg {...svgProps(18)}><circle cx="12" cy="8" r="4" /><path d="M4 21a8 8 0 0 1 16 0" /></svg><span>Accounts</span>
+          {(() => {
+            // the account agents run under, as a small avatar: shown once there is more than one account to tell apart
+            if (!cprof.list.length) return null
+            const nm = curProf === 'default' ? (cprof.dflt && cprof.dflt.email) || 'Account' : (cprof.list.find((x) => x.id === curProf) || {}).name || 'Account'
+            return <Tooltip title={'Active: ' + nm}><span style={{ marginLeft: 'auto', display: 'inline-flex' }}><AccAvatar x={{ id: curProf, name: nm }} size={22} /></span></Tooltip>
+          })()}
         </div>
       </div>
 
@@ -3692,7 +3898,7 @@ function Inner({ ctx }) {
             )
           }
           const renderAgent = (p, g) => {
-            const active = cur && cur.cwd === p.cwd && !brOpen
+            const active = cur && cur.cwd === p.cwd && !brOpen && !accOpen
             const color = (g.team && g.team.color) || '#d97757'
             return (
               <ContextMenu menu={rowMenu(p)}>
@@ -3857,7 +4063,7 @@ function Inner({ ctx }) {
   const brCancel = () => { setBrName(''); setBrAdding(false) }
   const brAdd = () => { ctx.ipc.send('browser-add', { name: brName }); brCancel() }
   const brRow = (b) => {
-    const on = !!b.running, tint = b.tint || BR_TINTS[0][0], c = on ? tint : BR_OFF
+    const on = !!b.running, tint = b.tint || BR_TINTS[0][0]
     // tabs come in Chrome's strip order; show up to 8 of them, always including the one in front
     const tabs = on ? b.tabs || [] : []
     const front = tabs.find((t) => t.active)
@@ -3870,154 +4076,128 @@ function Inner({ ctx }) {
       </span>
     )
     const tabName = (t) => (brBlank(t.url) ? 'New tab' : t.title)
-    const linkStyle = { flexShrink: 0, padding: 0, border: 0, background: 'none', font: 'inherit', fontWeight: 600, color: T.fg, cursor: 'pointer' }
-    const folderRow = (
-      <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, fontSize: 12, color: T.mute }}>
-        <span style={{ flexShrink: 0 }}>Profile folder</span>
-        <span title={b.folder} style={{ minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', color: T.fg, userSelect: 'text' }}>{b.folder}</span>
-        <button type="button" title="Show in Finder" onClick={() => ctx.ipc.send('browser-reveal', { id: b.id })} style={linkStyle}>Show</button>
-      </div>
-    )
-    const stat = (label, value, under) => (
-      <div style={{ minWidth: 0, padding: '2px 16px', borderLeft: '2px solid ' + brMix(c, on ? 40 : 22) }}>
-        <div style={{ fontSize: 12, color: T.mute }}>{label}</div>
-        <div style={{ fontSize: 22, fontWeight: 700, lineHeight: 1.35, color: on ? brMix(c, 80, 'var(--foreground)') : T.mute, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{value}</div>
-        <div style={{ minHeight: 17, fontSize: 11.5, color: T.mute, display: 'flex', alignItems: 'center' }}>{under}</div>
-      </div>
-    )
-    // the input is exactly as wide as the name
-    const nameRow = (
-      <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-        <button type="button" title="Profile color" aria-label="Profile color" aria-expanded={brPaint === b.id} onClick={() => setBrPaint(brPaint === b.id ? null : b.id)}
-          style={{ width: 16, height: 16, flexShrink: 0, padding: 0, border: 0, borderRadius: 8, background: tint, cursor: 'pointer', boxShadow: '0 0 0 3px ' + brMix(tint, 22, 'transparent') }} />
-        <span style={{ display: 'inline-grid', minWidth: 0, maxWidth: 360, fontSize: 18, fontWeight: 700 }}>
-          <span aria-hidden style={{ gridArea: '1 / 1', visibility: 'hidden', whiteSpace: 'pre', overflow: 'hidden', height: 26 }}>{b.name + ' '}</span>
-          <input key={b.id + ':' + b.name} defaultValue={b.name} title="Click to rename" size={1} style={{ gridArea: '1 / 1', width: '100%', minWidth: 0, border: 0, padding: 0, background: 'transparent', color: T.fg, font: 'inherit' }}
-            onBlur={(e) => { const v = e.target.value.trim(); if (v && v !== b.name) ctx.ipc.send('browser-rename', { id: b.id, name: v }) }}
-            onKeyDown={(e) => { if (e.key === 'Enter') e.target.blur() }} />
-        </span>
-        {brPaint === b.id
-          ? <span style={{ display: 'inline-flex', gap: 8, flexShrink: 0, marginLeft: 6, padding: '4px 8px', borderRadius: 999, background: T.muted }}>
-              {BR_TINTS.map(([hex, label]) => (
-                <button key={hex} type="button" title={label} aria-label={label} aria-pressed={hex === tint} onClick={() => { setBrPaint(null); ctx.ipc.send('browser-rename', { id: b.id, tint: hex }) }}
-                  style={{ width: 16, height: 16, padding: 0, borderRadius: 8, background: hex, cursor: 'pointer', border: '2px solid ' + (hex === tint ? T.fg : 'transparent') }} />
-              ))}
-            </span>
-          : null}
-      </div>
-    )
-    const trash = (
-      <button type="button" title="Delete" aria-label="Delete profile" onClick={() => Modal.confirm({ title: 'Delete browser "' + b.name + '"?', content: 'Its logins, cookies and history are deleted from this Mac.', okText: 'Delete', cancelText: 'Cancel', okButtonProps: { danger: true }, onOk: () => ctx.ipc.send('browser-delete', { id: b.id }) })}
-        style={{ display: 'flex', flexShrink: 0, padding: 4, border: 0, borderRadius: 6, background: 'none', cursor: 'pointer', color: T.mute }}><Icon name="trash" size={14} /></button>
-    )
+    const meta = on ? [b.tabCount != null ? b.tabCount + (b.tabCount === 1 ? ' tab' : ' tabs') : null, b.ramMB != null ? brRam(b.ramMB) : null, b.upSec ? 'up ' + brDur(b.upSec) : null].filter(Boolean).join(' · ') : ''
     return (
-      <div key={b.id} style={{ borderRadius: 12, overflow: 'hidden', background: T.card, border: '1px solid ' + brMix(c, on ? 55 : 28, 'var(--border)') }}>
-        {/* tab strip */}
-        <div style={{ display: 'flex', alignItems: 'flex-end', height: 40, padding: '0 10px 0 12px', background: brMix(c, on ? 26 : 16) }}>
-          <span style={{ display: 'flex', gap: 6, alignSelf: 'center', marginRight: 12, flexShrink: 0 }}>
-            {[0, 1, 2].map((k) => <span key={k} style={{ width: 10, height: 10, borderRadius: 5, background: brMix(c, on ? 80 : 50) }} />)}
-          </span>
-          {shown.map((t, k) => {
-            const next = shown[k + 1]
-            return (
-              <span key={from + k} style={{ display: 'contents' }}>
-                <span title={tabName(t) + '\n' + t.url} style={{ position: 'relative', flex: '0 1 180px', minWidth: 32, height: 32, display: 'flex', alignItems: 'center', gap: 7, padding: '0 9px', borderRadius: '10px 10px 0 0', fontSize: 12, fontWeight: t.active ? 600 : 400, background: t.active ? T.card : 'transparent', color: T.fg, overflow: 'hidden' }}>
-                  {favicon(t)}
-                  <span style={{ minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{tabName(t)}</span>
-                  {!t.active && next && !next.active && next.win === t.win ? <span style={{ position: 'absolute', right: 0, top: 9, bottom: 9, width: 1, background: brMix(c, 55) }} /> : null}
+      <div key={b.id} className="adb-card" style={{ borderRadius: 14, background: T.card, border: '1px solid ' + (on ? brMix(tint, 45, 'var(--border)') : T.border), boxShadow: on ? '0 0 0 3px ' + brMix(tint, 9, 'transparent') : 'none', padding: '16px 18px', display: 'flex', flexDirection: 'column', gap: 14 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
+          <button type="button" title="Change color" aria-label="Change color" aria-expanded={brPaint === b.id} onClick={() => setBrPaint(brPaint === b.id ? null : b.id)}
+            style={{ position: 'relative', width: 42, height: 42, flexShrink: 0, padding: 0, border: 0, borderRadius: 21, background: 'none', cursor: 'pointer' }}>
+            <span className={on ? 'adb-live' : undefined} aria-hidden style={{ width: 42, height: 42, borderRadius: 21, display: 'flex', alignItems: 'center', justifyContent: 'center', background: tint, color: '#fff', fontSize: 18, fontWeight: 600, opacity: on ? 1 : 0.5, transition: 'opacity .2s', animation: on ? 'adb-pulse 2s ease-out infinite' : 'none' }}>
+              {(b.name || '?').trim().charAt(0).toUpperCase()}
+            </span>
+            <span aria-hidden style={{ position: 'absolute', right: -4, bottom: -4, width: 20, height: 20, borderRadius: 10, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--card)', boxShadow: '0 0 0 1px ' + T.border }}><ChromeLogo size={14} /></span>
+          </button>
+          <div style={{ flex: 1, minWidth: 200, display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <span style={{ display: 'inline-grid', minWidth: 0, maxWidth: 360, fontSize: 15, fontWeight: 600 }}>
+              <span aria-hidden style={{ gridArea: '1 / 1', visibility: 'hidden', whiteSpace: 'pre', overflow: 'hidden', height: 22 }}>{b.name + ' '}</span>
+              <input key={b.id + ':' + b.name} defaultValue={b.name} aria-label="Browser name" title="Click to rename" size={1} maxLength={40} style={{ gridArea: '1 / 1', width: '100%', minWidth: 0, border: 0, padding: 0, background: 'transparent', color: T.fg, font: 'inherit', outline: 'none' }}
+                onBlur={(e) => { const v = e.target.value.trim(); if (v && v !== b.name) ctx.ipc.send('browser-rename', { id: b.id, name: v }); else e.target.value = b.name }}
+                onKeyDown={(e) => { if (e.key === 'Enter') e.target.blur(); else if (e.key === 'Escape') { e.target.value = b.name; e.target.blur() } }} />
+            </span>
+            <span style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', columnGap: 8, rowGap: 2, fontSize: 13, color: T.mute }}>
+              <span>{on ? <><span style={{ color: '#15803d', fontWeight: 500 }}>Running</span>{meta ? ' · ' + meta : ''}</> : 'Stopped'}</span>
+              {b.google && b.google.in !== null && b.google.in !== undefined ? (
+                <span title={b.google.in ? 'Signed in to Google in this browser' : 'Not signed in to Google in this browser'} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0, color: b.google.in ? T.fg : T.mute }}>
+                  <span aria-hidden>·</span><GoogleG on={b.google.in} />
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{b.google.in ? b.google.email || 'Signed in' : 'Not signed in'}</span>
                 </span>
-                {next && next.win !== t.win ? <span title="Another window" style={{ alignSelf: 'center', width: 2, height: 18, margin: '0 7px', borderRadius: 1, flexShrink: 0, background: brMix(c, 70) }} /> : null}
+              ) : null}
+            </span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+            {on
+              ? <Button size="small" onClick={() => ctx.ipc.send('browser-stop', { id: b.id })}>Stop</Button>
+              : <Button size="small" disabled={!browsers.chrome} onClick={() => ctx.ipc.send('browser-open', { id: b.id })}>Open browser</Button>}
+            <Dropdown trigger={['click']} placement="bottomRight" menu={{
+              items: [
+                { key: 'color', label: 'Change color', icon: <Icon name="pen" size={14} /> },
+                { key: 'reveal', label: 'Show in Finder', icon: <FolderIcon size={14} /> },
+                { key: 'path', label: 'Copy folder path', icon: <Icon name="copy" size={14} /> },
+                { type: 'divider' },
+                { key: 'delete', label: 'Delete browser', icon: <Icon name="trash" size={14} />, danger: true },
+              ],
+              onClick: ({ key }) => {
+                if (key === 'color') setBrPaint(brPaint === b.id ? null : b.id)
+                else if (key === 'reveal') ctx.ipc.send('browser-reveal', { id: b.id })
+                else if (key === 'path') copy(b.folder, 'Path copied')
+                else if (key === 'delete') Modal.confirm({ title: 'Delete "' + b.name + '"?', content: 'Its logins, cookies and history are removed from this Mac.', okText: 'Delete', cancelText: 'Cancel', okButtonProps: { danger: true }, onOk: () => ctx.ipc.send('browser-delete', { id: b.id }) })
+              },
+            }}>
+              <button type="button" className="adb-iconbtn" aria-label={'More actions for ' + b.name} style={{ width: 30, height: 30, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: 0, border: 0, borderRadius: 8, background: 'transparent', color: T.mute, cursor: 'pointer' }}>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden><circle cx="5" cy="12" r="1.8" /><circle cx="12" cy="12" r="1.8" /><circle cx="19" cy="12" r="1.8" /></svg>
+              </button>
+            </Dropdown>
+          </div>
+        </div>
+        {brPaint === b.id ? (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, paddingLeft: 54 }}>
+            {BR_TINTS.map(([hex, label]) => (
+              <button key={hex} type="button" title={label} aria-label={label} aria-pressed={hex === tint} onClick={() => { setBrPaint(null); ctx.ipc.send('browser-rename', { id: b.id, tint: hex }) }}
+                style={{ width: 20, height: 20, padding: 0, borderRadius: 10, background: hex, cursor: 'pointer', border: '2px solid var(--card)', boxShadow: hex === tint ? '0 0 0 2px ' + hex : 'none' }} />
+            ))}
+          </div>
+        ) : null}
+        {shown.length ? (
+          <div style={{ borderTop: '1px solid ' + T.border, paddingTop: 12, display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            {shown.map((t, k) => (
+              <span key={from + k} title={tabName(t) + '\n' + t.url} style={{ maxWidth: 210, display: 'inline-flex', alignItems: 'center', gap: 7, padding: '4px 10px', borderRadius: 8, fontSize: 12, fontWeight: t.active ? 600 : 400, background: t.active ? brMix(tint, 10) : T.muted, color: T.fg }}>
+                {favicon(t)}
+                <span style={{ minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{tabName(t)}</span>
               </span>
-            )
-          })}
-          {extra ? <span title={tabs.filter((t) => !shown.includes(t)).map(tabName).join('\n')} style={{ alignSelf: 'center', marginLeft: 8, fontSize: 12, fontWeight: 600, color: T.mute, flexShrink: 0 }}>+{extra}</span> : null}
-        </div>
-        {on ? (<>
-        {/* toolbar: address of the active tab */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '7px 10px', borderBottom: '1px solid ' + T.border }}>
-          <div style={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: 8, padding: '4px 12px', borderRadius: 999, background: T.muted, fontSize: 12.5, color: T.mute }}>
-            <span className="adb-live" style={{ width: 7, height: 7, borderRadius: 4, flexShrink: 0, background: '#22c55e', animation: 'adb-pulse 2s ease-out infinite' }} />
-            <span style={{ minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{brAddress(front)}</span>
+            ))}
+            {extra ? <span title={tabs.filter((t) => !shown.includes(t)).map(tabName).join('\n')} style={{ padding: '4px 8px', fontSize: 12, fontWeight: 600, color: T.mute }}>+{extra}</span> : null}
           </div>
-          <Button size="small" onClick={() => ctx.ipc.send('browser-stop', { id: b.id })}>Stop</Button>
-          {trash}
-        </div>
-        {/* the window's page: the profile and its numbers */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 18, padding: '16px 18px 18px', background: brMix(c, 5) }}>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 5, minWidth: 0 }}>{nameRow}{folderRow}</div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', rowGap: 14 }}>
-            {stat('Memory', b.ramMB != null ? brRam(b.ramMB) : '–', 'Chrome and its processes')}
-            {stat('Tabs', b.tabCount != null ? b.tabCount : '–', front ? brAddress(front) : null)}
-            {stat('Uptime', b.upSec ? brDur(b.upSec) : '–', b.version ? b.version.replace('/', ' ') : null)}
-          </div>
-        </div>
-        </>) : (
-          // stopped: an empty window whose whole page is the way to open it
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 14, padding: '16px 18px 18px' }}>
-            <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 5, flex: 1, minWidth: 0 }}>{nameRow}{folderRow}</div>
-              {trash}
-            </div>
-            <button type="button" className="adb-open" disabled={!browsers.chrome} onClick={() => ctx.ipc.send('browser-open', { id: b.id })}
-              style={{ '--tint': tint, display: 'flex', alignItems: 'center', justifyContent: 'center', height: 104, width: '100%', borderRadius: 10, border: '1.5px dashed ' + brMix(tint, 45, 'var(--border)'), cursor: browsers.chrome ? 'pointer' : 'default', opacity: browsers.chrome ? 1 : .5 }}>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 9, padding: '10px 22px', borderRadius: 999, background: tint, color: '#fff', fontSize: 14, fontWeight: 600 }}>
-                <svg {...svgProps(17)}><circle cx="12" cy="12" r="10" /><circle cx="12" cy="12" r="4" /><path d="M10.88 21.94 15.46 14" /><path d="M21.17 8H12" /><path d="M3.95 6.06 8.54 14" /></svg>
-                Open browser
-              </span>
-            </button>
-          </div>
-        )}
+        ) : null}
       </div>
     )
   }
+  const accountsPage = <ClaudeAccountsPage ctx={ctx} cprof={cprof} usage={(planUsage && planUsage.by) || {}} run={claudeRun} onSignIn={(id) => { setClaudeRun({ kind: 'login', profile: id, running: true, text: '', error: '' }); ctx.ipc.send('claude-fix', { kind: 'login', profile: id }) }} />
   const browsersPage = (
-    <div style={{ height: '100%', overflowY: 'auto', padding: '24px 28px', background: T.bg }}>
-      <style>{'@keyframes adb-pulse{0%{box-shadow:0 0 0 0 rgba(34,197,94,.55)}70%,100%{box-shadow:0 0 0 6px rgba(34,197,94,0)}}@media (prefers-reduced-motion:reduce){.adb-live{animation:none!important}}.adb-open{background:color-mix(in srgb,var(--tint) 4%,transparent)}.adb-open:hover:not(:disabled){background:color-mix(in srgb,var(--tint) 11%,transparent)}'}</style>
-      <div style={{ maxWidth: 980, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 16 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-          <span style={{ fontSize: 20, fontWeight: 700, letterSpacing: '-.01em' }}>Browsers</span>
-          {brRunning.length ? <span style={{ fontSize: 12, fontWeight: 600, padding: '2px 10px', borderRadius: 999, background: 'rgba(34,197,94,.14)', color: '#16a34a' }}>{brRunning.length} running{brTotal ? ', ' + brRam(brTotal) : ''}</span> : null}
+    <div style={{ height: '100%', overflowY: 'auto', background: T.bg }}>
+      <style>{'@keyframes adb-pulse{0%{box-shadow:0 0 0 0 rgba(34,197,94,.55)}70%,100%{box-shadow:0 0 0 6px rgba(34,197,94,0)}}@media (prefers-reduced-motion:reduce){.adb-live{animation:none!important}}.adb-iconbtn:hover{background:var(--muted)!important;color:var(--foreground)!important}.adb-iconbtn:focus-visible{outline:2px solid #2563eb;outline-offset:2px}'}</style>
+      <div style={{ maxWidth: 760, margin: '0 auto', padding: '36px 32px 48px', display: 'flex', flexDirection: 'column', gap: 18 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+          <h1 style={{ margin: 0, fontSize: 22, fontWeight: 700, letterSpacing: '-.01em' }}>Browsers</h1>
+          {brRunning.length ? <span style={{ fontSize: 12, fontWeight: 600, padding: '2px 10px', borderRadius: 999, background: 'rgba(34,197,94,.14)', color: '#15803d' }}>{brRunning.length} running{brTotal ? ' · ' + brRam(brTotal) : ''}</span> : null}
           <span style={{ flex: 1 }} />
           <Tooltip title="Close a window after this long without activity; logins stay">
-            <span style={{ fontSize: 12.5, color: T.mute, whiteSpace: 'nowrap' }}>Auto-close</span>
+            <span style={{ fontSize: 13, color: T.mute, whiteSpace: 'nowrap' }}>Auto-close</span>
           </Tooltip>
           <div style={{ width: 96 }}>
-            <Select size="small" value={brIdle} onChange={(v) => ctx.ipc.send('browser-idle', { min: v })}
+            <Select size="small" aria-label="Auto-close" value={brIdle} onChange={(v) => ctx.ipc.send('browser-idle', { min: v })}
               options={[{ value: 1, label: '1 min' }, { value: 5, label: '5 min' }, { value: 10, label: '10 min' }, { value: 15, label: '15 min' }, { value: 30, label: '30 min' }, { value: 60, label: '1 hour' }, { value: 0, label: 'Never' }]} />
           </div>
-          <Button size="small" type="primary" onClick={() => setBrAdding(true)}>+ New</Button>
+          <Button type="primary" disabled={brAdding} icon={<Icon name="add" size={14} />} onClick={() => setBrAdding(true)}>Add browser</Button>
         </div>
 
-        {!browsers.chrome ? <div style={{ fontSize: 12.5, color: '#a16207' }}>No Chrome found on this Mac.</div> : null}
+        {!browsers.chrome ? <div style={{ fontSize: 13, color: '#a16207' }}>Google Chrome was not found on this Mac.</div> : null}
 
         {brAdding ? (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '7px 10px 7px 14px', borderRadius: 12, background: T.card, border: '1px solid ' + T.border }}>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
             <div style={{ flex: 1, minWidth: 0 }}>
-              <Input autoFocus size="small" value={brName} variant="borderless" placeholder="Profile name" onChange={(e) => setBrName(e.target.value)}
+              <Input autoFocus aria-label="Browser name" maxLength={40} value={brName} placeholder="Browser name, such as Work" onChange={(e) => setBrName(e.target.value)}
                 onKeyDown={(e) => { if (e.key === 'Enter') brAdd(); else if (e.key === 'Escape') brCancel() }} />
             </div>
-            <Button size="small" type="text" onClick={brCancel}>Cancel</Button>
-            <Button size="small" type="primary" onClick={brAdd}>Add</Button>
+            <Button onClick={brCancel}>Cancel</Button>
+            <Button type="primary" onClick={brAdd}>Add</Button>
           </div>
         ) : null}
 
-        {!browsers.list.length && !brAdding ? <div style={{ fontSize: 12.5, color: T.mute }}>No profiles.</div> : null}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          {browsers.list.map((b) => brRow(b))}
-        </div>
+        {browsers.list.map((b) => brRow(b))}
+        {!browsers.list.length && !brAdding ? <div style={{ fontSize: 13.5, color: T.mute }}>No browsers yet.</div> : null}
       </div>
     </div>
   )
 
   return (
     <div style={{ height: '100%', display: 'flex', flexDirection: 'column', background: T.bg, color: T.fg }}>
-      <ClaudeSetup ctx={ctx} status={claude} run={claudeRun} onStart={(kind) => setClaudeRun({ kind, running: true, text: '', error: '' })} onCopy={(c) => copy(c, 'Command copied')} />
+      <ClaudeSetup ctx={ctx} status={claude} run={claudeRun} profile={curProf} profileName={(cprof.list.find((x) => x.id === curProf) || {}).name || ''} onStart={(kind) => setClaudeRun({ kind, profile: curProf, running: true, text: '', error: '' })} onCopy={(c) => copy(c, 'Command copied')} />
       {sideW === null ? null : (
         <Splitter style={{ flex: 1, minWidth: 0, minHeight: 0 }}
           onResize={(sizes) => { if (!modalOpen && sizes && sizes[0]) setSideW(Math.round(sizes[0])) }}
           onResizeEnd={(sizes) => { if (!modalOpen && sizes && sizes[0]) ctx.storage.set('sidebarWidth', String(Math.round(sizes[0]))) }}>
           <Splitter.Panel size={sideEff} min={200} max={360}>{sidebarEl}</Splitter.Panel>
-          <Splitter.Panel min={320}>{brOpen ? browsersPage : chatEl}</Splitter.Panel>
+          <Splitter.Panel min={320}>{brOpen ? browsersPage : accOpen ? accountsPage : chatEl}</Splitter.Panel>
         </Splitter>
       )}
 

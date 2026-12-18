@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.18.0] - 2026-12-18
+
+- **Claude accounts**: sign in to more than one Claude account. Open **Accounts** in the sidebar, **+ Add and sign in**, then **Use this account**. Each profile keeps its own login in a folder of its own; your own login (Default) is not touched. Sessions, skills and settings are shared with it, so a session carries on under the active account.
+- Agents on this Mac run under the active account from their next message (an idle process is replaced, a working one finishes its turn first). SSH agents keep their token.
+- Each account card shows who is signed in, the plan, and its 5-hour and weekly usage limits; rename, sign in again and delete are in the card's menu. Sign in shows its steps in the card, with a button to reopen the sign-in page.
+- The sign-in banner and the plan usage ring follow the active account.
+- **Browsers**: a browser with no tab left is closed after about 30 seconds (its logins stay).
+- **Browsers**: a new card layout, and each card says whether that browser is signed in to Google, and as whom, even while it is stopped.
+- Fixed: the browser window flickered every time an agent took a screenshot or zoomed. Stop and reopen a browser that was already open to get this.
+- Fixed: the page jumped on every click or form fill by an agent; it now scrolls only when the element is out of view.
+- Fixed: a browser profile could keep running an older version of Agent Desk's extension after an update.
+
 ## [1.17.0] - 2026-12-16
 
 - **Browsers are now added per agent**: open an agent's **Info** tab and use **Add browser** to give it one or more profiles. It sees only those (`list_browsers`) and names one with `browser_id` in every browser call.

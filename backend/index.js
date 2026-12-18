@@ -65,6 +65,58 @@ module.exports = async function setup(ctx) {
     return list.find((f) => f && fs.existsSync(f)) || ''
   }
   const claudeBin = () => findClaude() || 'claude'
+
+  // ── Claude profiles: each one is a folder of its own, given to Claude Code as CLAUDE_CONFIG_DIR, so each has its own login
+  // (Claude Code keeps it in the Keychain under a name made from that folder). The default profile is the user's own ~/.claude:
+  // it is never changed, copied over or moved. What is not a login (sessions, skills, settings…) is shared with it through
+  // symlinks, so everything that reads ~/.claude keeps working and a session can be continued under another account.
+  const cfgRoot = path.join(ctx.homePath, '.nonla-desk', 'agent-desk', 'claude-profiles')
+  const CFG_SHARED = ['projects', 'tasks', 'agents', 'skills', 'commands', 'plugins', 'hooks', 'settings.json', 'CLAUDE.md', 'file-history', 'todos', 'plans', 'history.jsonl']
+  const CFG_ID = /^cp[0-9a-f]{8}$/
+  let cfgProfiles = [] // [{ id, name }]
+  ctx.storage.get('claudeProfiles').then((v) => { try { const o = JSON.parse(v || '{}'); if (Array.isArray(o.list)) cfgProfiles = o.list.filter((x) => x && CFG_ID.test(x.id)).map((x) => ({ id: x.id, name: String(x.name || x.id) })) } catch (e) {} }).catch(() => {})
+  const saveCfgProfiles = () => ctx.storage.set('claudeProfiles', JSON.stringify({ list: cfgProfiles }))
+  const cfgOk = (id) => cfgProfiles.some((p) => p.id === id)
+  const cfgDirOf = (id) => path.join(cfgRoot, id)
+  // The profile every local agent runs under (SSH agents have their own token). The user picks it on the Claude accounts page.
+  let cfgActive = 'default'
+  ctx.storage.get('claudeActive').then((v) => { if (v) cfgActive = String(v) }).catch(() => {})
+  // the folder of a profile, made if it is not there; the links are checked every time, so something added to ~/.claude later joins
+  const ensureCfg = (id) => {
+    const dir = cfgDirOf(id), home = path.join(ctx.homePath, '.claude')
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+    for (const n of ['projects', 'tasks']) fs.mkdirSync(path.join(home, n), { recursive: true })
+    for (const n of CFG_SHARED) {
+      const from = path.join(home, n), to = path.join(dir, n)
+      let there = false
+      try { fs.lstatSync(to); there = true } catch (e) {}
+      if (there || !fs.existsSync(from)) continue
+      try { fs.symlinkSync(from, to) } catch (e) {}
+    }
+    // the first start: what makes the folder feel the same (theme, trusted folders, the user's MCP servers) but not the account
+    const cj = path.join(dir, '.claude.json')
+    if (!fs.existsSync(cj)) {
+      try {
+        const src = JSON.parse(fs.readFileSync(path.join(ctx.homePath, '.claude.json'), 'utf8'))
+        const keep = {}
+        for (const k of ['theme', 'hasCompletedOnboarding', 'lastOnboardingVersion', 'mcpServers', 'autoUpdates', 'editorMode', 'verbose']) if (src[k] !== undefined) keep[k] = src[k]
+        if (src.projects && typeof src.projects === 'object') {
+          keep.projects = {}
+          for (const [p, v] of Object.entries(src.projects)) {
+            const o = {}
+            for (const k of ['hasTrustDialogAccepted', 'hasCompletedProjectOnboarding', 'allowedTools', 'mcpServers', 'enabledMcpjsonServers', 'disabledMcpjsonServers', 'ignorePatterns']) if (v && v[k] !== undefined) o[k] = v[k]
+            keep.projects[p] = o
+          }
+        }
+        fs.writeFileSync(cj, JSON.stringify(keep), { mode: 0o600 })
+      } catch (e) {}
+    }
+    return dir
+  }
+  const cfgActiveId = () => (cfgOk(cfgActive) ? cfgActive : 'default')
+  const cfgIdOf = (cwd) => (cwd && remoteOf(cwd) ? 'default' : cfgActiveId())
+  const cfgEnvById = (id) => (id && id !== 'default' && cfgOk(id) ? { CLAUDE_CONFIG_DIR: ensureCfg(id) } : {})
+  const cfgEnv = (cwd) => cfgEnvById(cfgIdOf(cwd))
   const INSTALL_CMD = 'curl -fsSL https://claude.ai/install.sh | bash'
   const NOT_INSTALLED = 'Claude Code is not installed on this Mac. Use the Install button at the top of Agent Desk.'
   const NOT_SIGNED_IN = 'Claude Code is not signed in on this Mac. Use the Sign in button at the top of Agent Desk.'
@@ -431,9 +483,13 @@ module.exports = async function setup(ctx) {
   const stopped = new Set() // sessions the user stopped: not an error
   // ── Plan usage limits: every chat turn's stream carries a rate_limit_event with the account's windows (5-hour, weekly…).
   // The latest one is kept (and saved, so it shows right after a restart) and sent to the UI. Nothing is fetched for it.
-  let planUsage = null
-  ctx.storage.get('planUsage').then((v) => { if (!planUsage && v) { try { planUsage = JSON.parse(v) } catch (e) {} } }).catch(() => {})
-  const notePlanUsage = (info) => {
+  // One entry per Claude profile (an account has its own limits): { default: { at, windows }, <profile id>: … }
+  let planUsage = {}
+  ctx.storage.get('planUsage').then((v) => {
+    if (!v || Object.keys(planUsage).length) return
+    try { const o = JSON.parse(v); planUsage = o && o.windows ? { default: o } : (o && typeof o === 'object' ? o : {}) } catch (e) {} // before profiles it was the default's entry alone
+  }).catch(() => {})
+  const notePlanUsage = (info, pid) => {
     if (!info || typeof info !== 'object') return
     const win = {}
     const add = (k, w) => { if (w && typeof w.utilization === 'number') win[k] = { utilization: w.utilization, resetsAt: Number(w.resetsAt) || null, status: w.status || '' } }
@@ -441,25 +497,31 @@ module.exports = async function setup(ctx) {
     else if (info.rateLimitType) add(info.rateLimitType, info)
     if (!Object.keys(win).length) return
     // a window missing from this event keeps its last value (an event may carry only the window that changed)
-    planUsage = { at: Date.now(), windows: { ...((planUsage && planUsage.windows) || {}), ...win } }
+    const k = pid || 'default'
+    planUsage[k] = { at: Date.now(), windows: { ...((planUsage[k] && planUsage[k].windows) || {}), ...win } }
     ctx.storage.set('planUsage', JSON.stringify(planUsage)).catch(() => {})
     sendPlanUsage()
   }
-  // the plan name ("Max", "Pro"…) for the card's title: `claude auth status --json` once per backend start
-  let planName = null
+  // the plan name ("Max", "Pro"…) for the card's title: `claude auth status --json` once per backend start, for each profile
+  const planNames = {}
   const PLAN_NAMES = { max: 'Max', pro: 'Pro', team: 'Team', enterprise: 'Enterprise', free: 'Free' }
-  const loadPlanName = () => new Promise((resolve) => {
-    if (planName !== null) return resolve()
+  const planOf = (t) => { t = String(t || '').toLowerCase(); return PLAN_NAMES[t] || (t ? t.charAt(0).toUpperCase() + t.slice(1) : '') }
+  const loadPlanName = (pid) => new Promise((resolve) => {
+    if (planNames[pid] !== undefined) return resolve()
     const bin = claudeBin()
-    ctx.childProcess.execFile(bin, ['auth', 'status', '--json'], { cwd: ctx.homePath, env: claudeEnv(), timeout: 20000 }, (e, out) => {
+    ctx.childProcess.execFile(bin, ['auth', 'status', '--json'], { cwd: ctx.homePath, env: claudeEnv(cfgEnvById(pid)), timeout: 20000 }, (e, out) => {
       let t = ''
-      try { t = String(JSON.parse(String(out || '{}')).subscriptionType || '').toLowerCase() } catch (er) {}
-      planName = PLAN_NAMES[t] || (t ? t.charAt(0).toUpperCase() + t.slice(1) : '')
+      try { t = JSON.parse(String(out || '{}')).subscriptionType } catch (er) {}
+      planNames[pid] = planOf(t)
       resolve()
     })
   })
-  const sendPlanUsage = () => ctx.ipc.send('plan-usage', planUsage ? { ...planUsage, plan: planName || '' } : (planName ? { plan: planName } : null))
-  ctx.ipc.on('plan-usage', () => { sendPlanUsage(); loadPlanName().then(sendPlanUsage) })
+  const sendPlanUsage = () => {
+    const by = {}
+    for (const id of ['default', ...cfgProfiles.map((p) => p.id)]) if (planUsage[id] || planNames[id]) by[id] = { ...(planUsage[id] || {}), plan: planNames[id] || '' }
+    ctx.ipc.send('plan-usage', { by })
+  }
+  ctx.ipc.on('plan-usage', () => { sendPlanUsage(); Promise.all(['default', ...cfgProfiles.map((p) => p.id)].map(loadPlanName)).then(sendPlanUsage) })
   const enc = (cwd) => cwd.replace(/[^a-zA-Z0-9]/g, '-')
   const MODES = ['bypassPermissions', 'acceptEdits', 'auto', 'plan']
   const MODELS = ['opus', 'fable', 'sonnet', 'haiku']
@@ -547,7 +609,7 @@ module.exports = async function setup(ctx) {
       : ctx.childProcess.spawn(bin, args, {
         cwd: fs.existsSync(cwd) ? cwd : ctx.homePath,
         // print mode leaves out the task list tools (TaskCreate / TaskUpdate…) the interactive CLI has; the chat shows that list as a card
-        env: claudeEnv({ CLAUDE_CODE_ENABLE_TODO_TOOLS: '1' }),
+        env: claudeEnv({ CLAUDE_CODE_ENABLE_TODO_TOOLS: '1', ...cfgEnv(cwd) }),
         stdio: ['pipe', 'pipe', 'pipe'],
       })
     const L = { p, cwd, sig, mode, model, tasks: [], idle: null, poll: null, closed: false, ended: false, replies: {}, toolIn: {}, taskTool: {} }
@@ -608,7 +670,7 @@ module.exports = async function setup(ctx) {
         } else if (d.type === 'control_response' && d.response) {
           const cb = L.replies[d.response.request_id]
           if (cb) { delete L.replies[d.response.request_id]; cb(d.response.subtype === 'success' ? d.response.response || {} : null, d.response.subtype === 'success' ? null : (d.response.error || 'failed')) }
-        } else if (d.type === 'rate_limit_event') notePlanUsage(d.rate_limit_info)
+        } else if (d.type === 'rate_limit_event') notePlanUsage(d.rate_limit_info, cfgIdOf(cwd))
         else if (d.type === 'user') { lastPhase = 'claude'; phase('claude', 'reading tool result') }
         else if (d.type === 'result') {
           lastPhase = 'stop'
@@ -665,7 +727,8 @@ module.exports = async function setup(ctx) {
   // Send a message: written to the session's live process (started first if there is none). While a turn is running it is taken in mid-turn.
   const run = async (o) => {
     const { id, text } = o
-    const sig = JSON.stringify([o.effort || '', o.extra || []])
+    // the account is a start setting too: a process started under another profile is replaced once it is idle
+    const sig = JSON.stringify([o.effort || '', o.extra || [], cfgIdOf(o.cwd)])
     let L = live[id]
     if (L && !L.closed && L.sig !== sig) {
       // effort / team / tool switches are start flags: restart an idle process to apply them, keep a working one as it is
@@ -1068,40 +1131,96 @@ module.exports = async function setup(ctx) {
   ctx.ipc.on('token-setup-input', ({ data }) => { if (setupProc && typeof data === 'string') setupProc.stdin.write(frame('d', Buffer.from(data, 'utf8'))) })
   ctx.ipc.on('token-setup-cancel', () => { if (setupProc) { try { setupProc.stdin.end() } catch (e) {} ; const p = setupProc; ctx.setTimeout(() => { try { p.kill() } catch (e) {} }, 800) } })
   // ── Claude Code on this Mac: not installed / not signed in → the UI says so and offers to fix it (nothing runs without it) ──
-  const claudeStatus = async () => {
+  // Per profile ('default' is the user's own ~/.claude): signed in or not, and whose account it is
+  const acct = {} // profile id → the last answer of claudeStatus, for the list of profiles
+  const claudeStatus = async (pid = 'default') => {
     if (!findClaude()) await askShell()
     const bin = findClaude()
     if (!bin) return { installed: false }
     return new Promise((resolve) => {
-      ctx.childProcess.execFile(bin, ['auth', 'status', '--json'], { cwd: ctx.homePath, env: claudeEnv(), timeout: 20000 }, (e, out) => {
-        let loggedIn = null // unknown (an old CLI, a timeout): say nothing
-        try { const v = JSON.parse(String(out || '')).loggedIn; if (typeof v === 'boolean') loggedIn = v } catch (er) {}
-        resolve({ installed: true, loggedIn })
+      ctx.childProcess.execFile(bin, ['auth', 'status', '--json'], { cwd: ctx.homePath, env: claudeEnv(cfgEnvById(pid)), timeout: 20000 }, (e, out) => {
+        let loggedIn = null, email = '', plan = '' // unknown (an old CLI, a timeout): say nothing
+        try {
+          const o = JSON.parse(String(out || ''))
+          if (typeof o.loggedIn === 'boolean') loggedIn = o.loggedIn
+          email = typeof o.email === 'string' ? o.email : ''
+          plan = planOf(o.subscriptionType)
+        } catch (er) {}
+        resolve(acct[pid] = { installed: true, loggedIn, email, plan })
       })
     })
   }
-  const sendClaudeStatus = () => claudeStatus().then((st) => ctx.ipc.send('claude-status', { ...st, cmd: INSTALL_CMD }))
-  ctx.ipc.on('claude-check', sendClaudeStatus)
+  const profileId = (id) => (id && id !== 'default' && cfgOk(id) ? id : 'default')
+  const sendClaudeStatus = (pid) => { pid = profileId(pid); return claudeStatus(pid).then((st) => ctx.ipc.send('claude-status', { ...st, profile: pid, cmd: INSTALL_CMD })) }
+  ctx.ipc.on('claude-check', (d) => { sendClaudeStatus(d && d.profile); pushCfgProfiles(true) })
+  // the profiles and who is signed in on each, for the account menu and its manager
+  const pushCfgProfiles = async (fresh) => {
+    const ids = ['default', ...cfgProfiles.map((p) => p.id)]
+    await Promise.all(ids.map((id) => (fresh || !acct[id] ? claudeStatus(id) : null)))
+    const pick = (id) => { const s = acct[id] || {}; return { loggedIn: s.loggedIn === undefined ? null : s.loggedIn, email: s.email || '', plan: s.plan || '' } }
+    ctx.ipc.send('claude-profiles', { active: cfgActiveId(), dflt: pick('default'), list: cfgProfiles.map((p) => ({ id: p.id, name: p.name, ...pick(p.id) })) })
+  }
+  ctx.ipc.on('claude-profiles', (d) => pushCfgProfiles(!!(d && d.fresh)))
+  ctx.ipc.on('claude-profile-add', async ({ name }) => {
+    const id = 'cp' + ctx.crypto.randomBytes(4).toString('hex')
+    cfgProfiles.push({ id, name: String(name || '').trim().slice(0, 40) || 'Profile ' + (cfgProfiles.length + 1) })
+    ensureCfg(id)
+    await saveCfgProfiles()
+    ctx.ipc.send('claude-profile-added', { id })
+    pushCfgProfiles(false)
+  })
+  ctx.ipc.on('claude-profile-rename', async ({ id, name }) => {
+    const p = cfgProfiles.find((x) => x.id === id), n = String(name || '').trim().slice(0, 40)
+    if (!p || !n) return
+    p.name = n
+    await saveCfgProfiles()
+    pushCfgProfiles(false)
+  })
+  // the profile's login is removed from the Keychain, then its folder; agents that used it go back to the default profile
+  ctx.ipc.on('claude-profile-delete', async ({ id }) => {
+    if (!CFG_ID.test(String(id)) || !cfgOk(id)) return
+    if (id === cfgActiveId() && busy.size) return ctx.ipc.send('error', 'An agent is replying under this Claude profile: wait for it to finish, then delete it')
+    const dir = cfgDirOf(id)
+    await new Promise((resolve) => ctx.childProcess.execFile(claudeBin(), ['auth', 'logout'], { cwd: ctx.homePath, env: claudeEnv({ CLAUDE_CONFIG_DIR: dir }), timeout: 20000 }, () => resolve()))
+    // links first: what they point at belongs to the default profile and must stay
+    try { for (const n of fs.readdirSync(dir)) { const f = path.join(dir, n); try { if (fs.lstatSync(f).isSymbolicLink()) fs.unlinkSync(f) } catch (e) {} } } catch (e) {}
+    if (path.dirname(dir) === cfgRoot) { try { fs.rmSync(dir, { recursive: true, force: true }) } catch (e) { ctx.log('could not remove Claude profile folder', e.message) } }
+    cfgProfiles = cfgProfiles.filter((x) => x.id !== id)
+    delete acct[id]; delete planNames[id]; delete planUsage[id]
+    if (cfgActive === id) { cfgActive = 'default'; await ctx.storage.set('claudeActive', 'default') }
+    await saveCfgProfiles()
+    pushCfgProfiles(false); sendPlanUsage(); sendClaudeStatus('default')
+  })
+  // Makes a profile the active one: every local agent runs under it from its next message (an idle process is replaced, a working one
+  // finishes its turn first; an open Terminal keeps its login until it is reopened)
+  ctx.ipc.on('claude-profile-use', async ({ id }) => {
+    const pid = profileId(id)
+    cfgActive = pid
+    await ctx.storage.set('claudeActive', pid)
+    pushCfgProfiles(false); sendClaudeStatus(pid)
+    sendPlanUsage()
+  })
   let fixProc = null // { p, pty, kind }
   const fixOut = (raw) => raw.replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, '').replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, '').replace(/\x1b[()][A-Z0-9]/g, '').replace(/\r+\n/g, '\n').replace(/[^\n]*\r/g, '').slice(-4000)
-  ctx.ipc.on('claude-fix', ({ kind }) => {
+  ctx.ipc.on('claude-fix', ({ kind, profile }) => {
     if (fixProc || (kind !== 'install' && kind !== 'login')) return
+    const pid = kind === 'login' ? profileId(profile) : 'default'
     // install: Anthropic's own installer, plain pipes (a Mac without the command line tools has no python3 yet)
     // sign in: `claude auth login` in a PTY, it opens the browser and may ask for the code
     const pty = kind === 'login'
     const p = pty
-      ? ctx.childProcess.spawn('python3', [ptyFile, ctx.homePath, claudeBin(), 'auth', 'login'], { env: claudeEnv({ TERM: 'xterm-256color', PTY_COLS: '400', PTY_ROWS: '40' }), stdio: ['pipe', 'pipe', 'pipe'] })
+      ? ctx.childProcess.spawn('python3', [ptyFile, ctx.homePath, claudeBin(), 'auth', 'login'], { env: claudeEnv({ ...cfgEnvById(pid), TERM: 'xterm-256color', PTY_COLS: '400', PTY_ROWS: '40' }), stdio: ['pipe', 'pipe', 'pipe'] })
       : ctx.childProcess.spawn('/bin/bash', ['-c', 'set -o pipefail; ' + INSTALL_CMD], { cwd: ctx.homePath, env: claudeEnv(), stdio: ['ignore', 'pipe', 'pipe'] })
     const rec = { p, pty, kind }
     fixProc = rec
     let raw = ''
-    const onOut = (chunk) => { raw = (raw + chunk.toString('utf8')).slice(-20000); ctx.ipc.send('claude-fix-out', { kind, text: fixOut(raw) }) }
+    const onOut = (chunk) => { raw = (raw + chunk.toString('utf8')).slice(-20000); ctx.ipc.send('claude-fix-out', { kind, profile: pid, text: fixOut(raw) }) }
     p.stdout.on('data', onOut)
     p.stderr.on('data', onOut)
-    const end = (error) => { if (fixProc !== rec) return; fixProc = null; ctx.ipc.send('claude-fix-done', { kind, error }); planName = null; sendClaudeStatus() }
+    const end = (error) => { if (fixProc !== rec) return; fixProc = null; ctx.ipc.send('claude-fix-done', { kind, profile: pid, error, cancelled: !!rec.cancelled }); delete planNames[pid]; sendClaudeStatus(pid); pushCfgProfiles(true) }
     p.on('close', (code) => end(code && !rec.cancelled ? (kind === 'install' ? 'The installer' : 'Sign in') + ' stopped (exit ' + code + ')' : null))
     p.on('error', (e) => end(e.message))
-    ctx.ipc.send('claude-fix-out', { kind, text: '' })
+    ctx.ipc.send('claude-fix-out', { kind, profile: pid, text: '' })
   })
   ctx.ipc.on('claude-fix-input', ({ data }) => { if (fixProc && fixProc.pty && typeof data === 'string') fixProc.p.stdin.write(frame('d', Buffer.from(data, 'utf8'))) })
   ctx.ipc.on('claude-fix-cancel', () => {
@@ -1356,7 +1475,7 @@ module.exports = async function setup(ctx) {
     const iargs = ['-p', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--model', 'haiku', '--max-turns', '1', ...(extra || []), '--', '.']
     const p = own(r
       ? sshSpawn(r.dest, RTOKEN + 'cd ' + q(r.path) + ' || exit 3; ' + RCLAUDE_RUN + iargs.map(qa).join(' ') + ' </dev/null')
-      : ctx.childProcess.spawn(bin, iargs, { cwd, env: claudeEnv() }))
+      : ctx.childProcess.spawn(bin, iargs, { cwd, env: claudeEnv(cfgEnv(cwd)) }))
     if (r) pushToken(p)
     p.stdout.on('data', (chunk) => {
       buf += chunk.toString()
@@ -2041,7 +2160,7 @@ module.exports = async function setup(ctx) {
     const bin = claudeBin()
     args.push(...(await teamArgs(cwd)), ...offArgs(store[cwd]), ...(await browsers.mcpArgs(cwd, store)))
     const p = ctx.childProcess.spawn('python3', [ptyFile, fs.existsSync(cwd) ? cwd : ctx.homePath, bin, ...args], {
-      env: claudeEnv({ TERM: 'xterm-256color', COLORTERM: 'truecolor', COLORFGBG: light ? '0;15' : '15;0', PTY_COLS: String(cols || 100), PTY_ROWS: String(rows || 30) }),
+      env: claudeEnv({ ...cfgEnv(cwd), TERM: 'xterm-256color', COLORTERM: 'truecolor', COLORFGBG: light ? '0;15' : '15;0', PTY_COLS: String(cols || 100), PTY_ROWS: String(rows || 30) }),
       stdio: ['pipe', 'pipe', 'pipe'],
     })
     const rec = { p, buf: [], size: 0, sessionId: b.sessionId, rid: ++termSeq, closing: false }
@@ -2707,7 +2826,25 @@ function openTab(url, active) {
   return next
 }
 
+// A screenshot of part of the view at a given size. Page.captureScreenshot with a clip resizes the page on screen to
+// make it, which the user sees as flicker, so the view is captured as it is and cut and scaled here.
+async function capture(tabId, p) {
+  const shot = await chrome.debugger.sendCommand({ tabId }, 'Page.captureScreenshot', { format: 'png' })
+  const full = await createImageBitmap(new Blob([Uint8Array.from(atob(shot.data), (c) => c.charCodeAt(0))], { type: 'image/png' }))
+  const k = full.width / p.viewWidth // captured pixels per CSS pixel
+  const canvas = new OffscreenCanvas(p.width, p.height)
+  const g = canvas.getContext('2d')
+  g.imageSmoothingQuality = 'high'
+  g.drawImage(full, p.clip.x * k, p.clip.y * k, p.clip.width * k, p.clip.height * k, 0, 0, p.width, p.height)
+  full.close()
+  const bytes = new Uint8Array(await (await canvas.convertToBlob({ type: 'image/' + p.format, quality: 0.8 })).arrayBuffer())
+  let bin = ''
+  for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192))
+  return { data: btoa(bin) }
+}
+
 async function handle(method, params, sessionId) {
+  if (sessionId && method === 'AgentDesk.capture') return capture(await tabOf(sessionId), params)
   if (sessionId) return (await chrome.debugger.sendCommand({ tabId: await tabOf(sessionId) }, method, params)) || {}
   if (method === 'Target.getTargets') {
     const [list, tabs, win] = await Promise.all([targets(), chrome.tabs.query({}), chrome.windows.getLastFocused().catch(() => null)])
@@ -2807,8 +2944,14 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
   // the helper and the extension are written out again at every start, so an update of the app reaches them
   const writeBridge = () => {
     const extension = path.join(bridgeDir, 'extension')
+    fs.rmSync(extension, { recursive: true, force: true })
     fs.mkdirSync(extension, { recursive: true, mode: 0o700 })
-    for (const [name, text] of Object.entries(BRIDGE_EXTENSION)) fs.writeFileSync(path.join(extension, name), name.endsWith('.png') ? Buffer.from(text, 'base64') : text)
+    // Chrome keeps running its cached copy of the worker until the file has another name, so the name follows the code
+    const worker = 'background-' + ctx.crypto.createHash('sha256').update(BRIDGE_EXTENSION['background.js']).digest('hex').slice(0, 8) + '.js'
+    for (const [name, text] of Object.entries(BRIDGE_EXTENSION)) {
+      const data = name.endsWith('.png') ? Buffer.from(text, 'base64') : name === 'manifest.json' ? text.replace('background.js', worker) : text
+      fs.writeFileSync(path.join(extension, name === 'background.js' ? worker : name), data)
+    }
     fs.writeFileSync(path.join(bridgeDir, 'host.js'), BRIDGE_HOST)
     return extension
   }
@@ -2822,6 +2965,7 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
   const launching = {}
   const lastUse = {} // id → last activity: a tool call, Open, or a tab that changed (the user browsing by hand)
   const tabSig = {} // id → tabs' ids, urls and titles at the last idle check
+  const emptyAt = {} // id → since when the running browser has had no tab at all
   const busy = {} // id → tool calls running now
   const launch = (id) => launching[id] || (launching[id] = (async () => {
     try {
@@ -2950,7 +3094,7 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
   // ── code run in the page: refs, accessibility-style tree, find, form input, text ──
   // Refs are given out in the order elements are first listed and stay the same until the page reloads.
   const PAGE_LIB = String.raw`(() => {
-    if (window.__adb && window.__adb.v === 5) return window.__adb
+    if (window.__adb && window.__adb.v === 6) return window.__adb
     const refs = new Map(), ids = new WeakMap(); let next = 1
     const refOf = (el) => { let id = ids.get(el); if (!id) { id = 'ref_' + next++; ids.set(el, id); refs.set(id, new WeakRef(el)) } return id }
     const get = (id) => { const w = refs.get(id); const el = w && w.deref(); if (!el || !el.isConnected) throw new Error('No element found with reference: "' + id + '". The element may have been removed from the page.'); return el }
@@ -3056,14 +3200,20 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
       const fill = list.length < 20 ? ctl.slice(0, 20 - list.length).map(rowText) : []
       return { n: hit.length, list, fill, more: hit.length > 20 }
     }
+    // scroll only when the element is out of view or covered (a sticky header), so the page does not jump on every click
     const center = (id) => {
-      const el = get(id); el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' })
-      const b = el.getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }
+      const el = get(id)
+      const mid = () => { const b = el.getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 } }
+      el.scrollIntoViewIfNeeded(true)
+      const p = mid(), hit = el.getRootNode().elementFromPoint(p.x, p.y)
+      if (hit && el.contains(hit)) return p
+      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' })
+      return mid()
     }
     const fire = (el) => { el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })) }
     const setValue = (id, v) => {
       const el = get(id)
-      el.scrollIntoView({ block: 'center', behavior: 'instant' })
+      el.scrollIntoViewIfNeeded(true)
       if (el.tagName === 'SELECT') {
         const prev = el.selectedOptions[0] ? el.selectedOptions[0].text.trim() : ''
         const o = [...el.options].find((x) => x.value === String(v)) || [...el.options].find((x) => x.text.trim() === String(v).trim())
@@ -3096,7 +3246,7 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
       const el = c || document.body
       return { src: el.tagName.toLowerCase(), text: el.innerText.split('\n').map((l) => l.trim()).join('\n').replace(/\n{3,}/g, '\n\n').trim() }
     }
-    return (window.__adb = { v: 5, get, tree, find, center, setValue, text, scrollTo: (id) => { get(id).scrollIntoView({ block: 'center', behavior: 'instant' }); return true } })
+    return (window.__adb = { v: 6,get, tree, find, center, setValue, text, scrollTo: (id) => { get(id).scrollIntoView({ block: 'center', behavior: 'instant' }); return true } })
   })()`
   const evalPage = async (B, s, expr, byValue = true) => {
     const r = await B.send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: byValue, userGesture: true, ...(byValue ? {} : { objectGroup: 'adb' }) }, s)
@@ -3162,9 +3312,13 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
     for (const [k, v] of shots) if (Date.now() - v.at > 10 * 60000 || shots.size > 30) shots.delete(k)
     return sid
   }
-  const capture = async (B, s, clipCss, outW, format) => {
+  const capture = async (B, s, clipCss, outW, outH, format) => {
     const v = await viewport(B, s)
-    const r = await B.send('Page.captureScreenshot', { format, ...(format === 'jpeg' ? { quality: 80 } : {}), clip: { ...clipCss, scale: outW / clipCss.width / v.dpr }, captureBeyondViewport: false }, s, 20000)
+    const r = await B.send('AgentDesk.capture', { clip: clipCss, viewWidth: v.w, width: outW, height: outH, format }, s, 20000).catch((e) => {
+      // a browser opened before the app was updated runs the old extension until it is stopped
+      if (!/wasn't found/.test(e.message)) throw e
+      return B.send('Page.captureScreenshot', { format, ...(format === 'jpeg' ? { quality: 80 } : {}), clip: { ...clipCss, scale: outW / clipCss.width / v.dpr }, captureBeyondViewport: false }, s, 20000)
+    })
     return r.data
   }
   const screenshot = async (B, s, st, tid, scale) => {
@@ -3174,7 +3328,7 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
     st.frames.set(tid, { fw, fh, w: v.w, h: v.h })
     const k = scale > 0 && scale < 1 ? Math.max(0.1, scale) : 1
     const W = Math.round(fw * k), H = Math.round(fh * k)
-    const data = await capture(B, s, { x: 0, y: 0, width: v.w, height: v.h }, W, 'jpeg')
+    const data = await capture(B, s, { x: 0, y: 0, width: v.w, height: v.h }, W, H, 'jpeg')
     return { data, W, H, fw, fh, k }
   }
   // frame coordinates → CSS pixels of the viewport
@@ -3334,7 +3488,7 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
     try {
       const v = await viewport(B, s)
       const W = Math.min(800, v.w), k = W / v.w
-      const data = await capture(B, s, { x: 0, y: 0, width: v.w, height: v.h }, W, 'jpeg')
+      const data = await capture(B, s, { x: 0, y: 0, width: v.w, height: v.h }, W, Math.round(v.h * k), 'jpeg')
       const fr = st.frames.get(tid)
       const toG = (p) => (p && fr ? [p[0] * fr.w / fr.fw * k, p[1] * fr.h / fr.fh * k] : null)
       rec.frames.push({ data, action: action ? { label: action.label, at: toG(action.at), from: toG(action.from), to: toG(action.to) } : null })
@@ -3662,7 +3816,7 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
         const p0 = await toCss(B, s, st, tid, x0, y0), p1 = await toCss(B, s, st, tid, x1, y1)
         const k = a.scale > 0 && a.scale < 1 ? Math.max(0.1, a.scale) : 1
         const W = Math.round((x1 - x0) * 2 * k), H = Math.round((y1 - y0) * 2 * k)
-        const data = await capture(B, s, { x: p0.x, y: p0.y, width: p1.x - p0.x, height: p1.y - p0.y }, W, 'png')
+        const data = await capture(B, s, { x: p0.x, y: p0.y, width: p1.x - p0.x, height: p1.y - p0.y }, W, H, 'png')
         const sid = keepShot(data, 'image/png')
         return [T('Successfully captured zoomed screenshot of region (' + x0 + ',' + y0 + ') to (' + x1 + ',' + y1 + ') - ' + W + 'x' + H + ' pixels' + (a.save_to_disk ? '\nSaved to: ' + saveImage(sid, data, 'png') : '')), IMG(data, 'image/png')]
       }
@@ -4001,13 +4155,38 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
     try { const v = await (await fetch(bridgeUrl(b, 'version'), { signal: AbortSignal.timeout(1500) })).json(); o.version = v.Browser || '' } catch (e) {}
     return o
   }
+  // Is a browser profile signed in to Google? Looks for the persistent Google session cookies (name and expiry only, never a value) in a copy of
+  // the profile's cookie database, so it works while the browser is stopped. The address comes from the account Chrome keeps in its own
+  // Preferences, when the profile is signed in to Chrome as well. Cached until one of the files changes.
+  const googleCache = {}
+  const googleOf = async (id) => {
+    const dir = path.join(profDir(id), 'Default'), ck = path.join(dir, 'Cookies'), pf = path.join(dir, 'Preferences')
+    const mt = (f) => { try { return fs.statSync(f).mtimeMs } catch (e) { return 0 } }
+    if (!mt(ck)) return { in: false, email: '' }
+    const key = [mt(ck), mt(ck + '-wal'), mt(pf)].join(':')
+    if (googleCache[id] && googleCache[id].key === key) return googleCache[id].val
+    const tmp = path.join(ctx.tmpPath || ctx.os.tmpdir(), 'nonla-agent-desk-ck-' + id + '.db')
+    try {
+      fs.copyFileSync(ck, tmp)
+      if (mt(ck + '-wal')) fs.copyFileSync(ck + '-wal', tmp + '-wal')
+      const sql = "select count(*) from cookies where host_key in ('.google.com','accounts.google.com') and name in ('SID','__Secure-1PSID') and (expires_utc = 0 or expires_utc / 1000000 - 11644473600 > cast(strftime('%s','now') as integer))"
+      const out = await new Promise((resolve, reject) => ctx.childProcess.execFile('/usr/bin/sqlite3', ['-readonly', tmp, sql], { timeout: 5000 }, (e, o) => (e ? reject(e) : resolve(String(o).trim()))))
+      const signed = Number(out) > 0
+      let email = ''
+      if (signed) { try { const a = (JSON.parse(fs.readFileSync(pf, 'utf8')).account_info || [])[0]; email = (a && a.email) || '' } catch (e) {} }
+      const val = { in: signed, email }
+      googleCache[id] = { key, val }
+      return val
+    } catch (e) { return { in: null, email: '' } } finally { for (const f of [tmp, tmp + '-wal', tmp + '-shm']) { try { fs.unlinkSync(f) } catch (e) {} } }
+  }
   const pushStatus = async () => {
     const { list, def, idleMin } = await getProfiles()
+    const goog = await Promise.all(list.map((x) => googleOf(x.id)))
     const up = await Promise.all(list.map((x) => bridge(x.id)))
     const ps = list.length ? await psList() : []
     const info = await Promise.all(list.map((x, i) => (up[i] ? stats(x.id, up[i], ps) : null)))
     const c = findChrome()
-    ctx.ipc.send('browsers', { list: list.map((x, i) => ({ ...x, running: !!up[i], folder: profDir(x.id).replace(ctx.homePath, '~'), idleSec: up[i] && lastUse[x.id] ? Math.round((Date.now() - lastUse[x.id]) / 1000) : null, ...(info[i] || {}) })), def, idleMin, chrome: c ? c.name : null })
+    ctx.ipc.send('browsers', { list: list.map((x, i) => ({ ...x, running: !!up[i], folder: profDir(x.id).replace(ctx.homePath, '~'), google: goog[i], idleSec: up[i] && lastUse[x.id] ? Math.round((Date.now() - lastUse[x.id]) / 1000) : null, ...(info[i] || {}) })), def, idleMin, chrome: c ? c.name : null })
   }
   ctx.ipc.on('browsers-load', () => pushStatus())
   ctx.ipc.on('browser-add', async ({ name }) => {
@@ -4063,9 +4242,22 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
     let front = null, procs = null
     for (const p of o.list) {
       const b = await bridge(p.id)
-      if (!b) { delete tabSig[p.id]; delete lastUse[p.id]; continue }
-      let sig = null
-      try { sig = JSON.stringify((await (await fetch(bridgeUrl(b, 'list'), { signal: AbortSignal.timeout(1500) })).json()).filter((t) => t.type === 'page').map((t) => [t.id, t.url, t.title])) } catch (e) {}
+      if (!b) { delete tabSig[p.id]; delete lastUse[p.id]; delete emptyAt[p.id]; continue }
+      let sig = null, pages = null
+      try {
+        const l = await (await fetch(bridgeUrl(b, 'list'), { signal: AbortSignal.timeout(1500) })).json()
+        sig = JSON.stringify(l.filter((t) => t.type === 'page').map((t) => [t.id, t.url, t.title]))
+        pages = l.filter((t) => t.type === 'page' && !/^(devtools|chrome-extension):/.test(t.url)).length
+      } catch (e) {}
+      // no tab left, whoever closed the last one: nothing to keep running. It has to hold over two sweeps, so a window that is still opening is not cut short.
+      if (pages === 0 && !busy[p.id]) emptyAt[p.id] = emptyAt[p.id] || Date.now(); else delete emptyAt[p.id]
+      if (emptyAt[p.id] && Date.now() - emptyAt[p.id] >= 10000) {
+        ctx.log('closing browser with no tabs', p.name)
+        delete lastUse[p.id]; delete tabSig[p.id]; delete emptyAt[p.id]
+        await stop(p.id)
+        pushStatus()
+        continue
+      }
       if (!lastUse[p.id] || (sig !== null && sig !== tabSig[p.id])) lastUse[p.id] = Date.now()
       tabSig[p.id] = sig
       if (!idle) continue

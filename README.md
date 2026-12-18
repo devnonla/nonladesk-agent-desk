@@ -98,7 +98,8 @@ Want to read the code first? `nonladesk show devnonla/nonladesk-agent-desk` down
 | 🌿 **Git changes** | Modified, added and untracked files of every repo in the folder. |
 | 📊 **Info** | Session stats: tokens, models and tool calls, and a **Remote Control** switch to drive the session from the Claude app on your phone. |
 | ▶️ **Dev servers** | Reads `.claude/launch.json` in the agent's folder: run and stop each server from the ▶ button in the header, its output in a dock tab, its `localhost` link one click away. Servers already running on their port are recognized. For an SSH agent, **Auto forward ports** tunnels each listening port to `localhost` on this Mac. |
-| 🌐 **Browsers** | Make Chrome profiles, each with its own logins, kept apart from your everyday Chrome. Add one or more to an agent in its **Info** tab; it drives them with 18 browser tools shaped like Claude in Chrome's (list its profiles, open pages, click, type, read, screenshot, upload, record a GIF), from local and SSH agents. See each profile's tabs, memory and uptime; idle ones close on their own. |
+| 🔑 **Claude accounts** | Sign in to more than one Claude account. Each **profile** has its own login in a folder of its own, so agents can use different accounts at the same time. Pick the **active** account on the **Accounts** page: every local agent uses it from its next message, and the plan usage ring follows it. Your own Claude Code login is never changed; sessions, skills and settings are shared with it. |
+| 🌐 **Browsers** | Make Chrome profiles, each with its own logins, kept apart from your everyday Chrome. Add one or more to an agent in its **Info** tab; it drives them with 18 browser tools shaped like Claude in Chrome's (list its profiles, open pages, click, type, read, screenshot, upload, record a GIF), from local and SSH agents. See each profile's tabs, memory, uptime and whether it is signed in to Google; idle ones, and ones with no tab left, close on their own. |
 | 📈 **Plan usage** | A ring next to the model picker shows your plan's 5-hour and weekly limits, from the latest chat turn. |
 | 🔍 **Anatomy** | Skills, MCP servers, memory, subagents, tools and the system prompt, plus a flow map. Tools can be turned off per agent. |
 | 👥 **Teams** | Group agents and give a team a shared brief, like a `CLAUDE.md` for all of them. |
@@ -132,7 +133,8 @@ Your agent learns how mini apps work from `nonladesk guide`, then checks and rel
 2. Click **Add agent** and pick a project folder, or **Add SSH agent** to use a folder on a server.
 3. Type a message. Claude Code works in that folder; switch agents any time, the others keep going.
 4. Open the side panel (top right) for **Info**, **Files**, **Anatomy** and **Git changes**.
-5. To let agents use a browser, open **Browsers** in the sidebar and click **+ New**. To log in to the sites they need, click **Open browser** and log in yourself in that Chrome window. Then open an agent's **Info** tab and **Add browser** for each profile it may use. Its next messages get the browser tools, and it names the profile in every call; an agent with no profile has no browser.
+5. To let agents use a browser, open **Browsers** in the sidebar and click **Add browser**. To log in to the sites they need, click **Open browser** and log in yourself in that Chrome window. Then open an agent's **Info** tab and **Add browser** for each profile it may use. Its next messages get the browser tools, and it names the profile in every call; an agent with no profile has no browser.
+6. To use another Claude account, open **Accounts** in the sidebar and click **Add account**, name it and sign in in the browser window that opens. Then click **Use this account** on it; agents on this Mac run under the active account from their next message.
 
 ## 🧰 Requirements
 
@@ -149,6 +151,12 @@ Your agent learns how mini apps work from `nonladesk guide`, then checks and rel
 - Keeps SSH connection sockets and pasted images in `~/.nonla-desk/agent-desk/`, and pasted images for remote agents in `~/.nonla-agent-desk/pastes` on the host.
 - Network: loads Monaco, xterm and UI libraries from `cdn.jsdelivr.net`, and the Browsers page loads tab favicons from the sites those tabs are on. The **Install** button of the missing-Claude-Code banner downloads and runs Anthropic's installer from `claude.ai`, only when you click it. The browser goes wherever an agent or you take it. With **Remote Control** on, Claude Code connects the session to Anthropic so your phone can reach it. Everything else stays between this Mac, your SSH hosts and Claude Code itself.
 
+### Claude accounts
+
+- A profile is a folder under `~/.nonla-desk/agent-desk/claude-profiles/`, given to Claude Code as `CLAUDE_CONFIG_DIR`. The login itself stays where Claude Code keeps it, in the macOS Keychain, under a name made from that folder. Your own `~/.claude` and its login are not copied, moved or overwritten.
+- `projects`, `tasks`, `agents`, `skills`, `commands`, `plugins`, `settings.json`, `CLAUDE.md` and a few more are symlinks into `~/.claude`, so a profile sees the same sessions, skills and settings. A new profile also gets a copy of your theme, trusted folders and MCP servers from `~/.claude.json` (which can hold keys), but not your account.
+- **Delete** runs `claude auth logout` for that folder, removes the links and deletes the folder. What the links point at is not touched. SSH agents keep using the token from **Add SSH agent**.
+
 ### Browsers
 
 An agent can act with every account you log in to in the profiles you add to it. Log in only to what you want it to use.
@@ -158,6 +166,7 @@ An agent can act with every account you log in to in the profiles you add to it.
 - Serves the MCP server on `127.0.0.1` only. It needs a random token the app makes, and it refuses requests from web pages. The token is written to a file only your user can read (`~/.nonla-desk/agent-desk/mcp/`, and `~/.nonla-agent-desk/mcp/` on an SSH host), never on a command line.
 - For SSH agents, opens `ssh -N -R` so the same port on the host reaches this Mac. While it is open, the agent on that host drives a browser on your Mac. Each host has its own token; root on the host can read it.
 - Uploads: an agent can attach any file on this Mac that your user can read, to a page, except keys, tokens, `.env` files, keychains and the app's own data. This does not go through Claude Code's file permissions.
+- To show whether a profile is signed in to Google, copies its cookie file to a temporary file, asks `/usr/bin/sqlite3` for the name and expiry of the Google session cookies (never a value), and reads the account address Chrome keeps in the profile's `Preferences`. The copy is deleted at once.
 - Runs `ps`, `footprint`, `ioreg`, `osascript` and `open` to show memory and tabs, to tell whether you are using a browser, and to show a folder. Reads the profile's Chrome session file for the tab order. Saves screenshots an agent asks to keep under `~/.nonla-desk/agent-desk/screenshots/`.
 
 ## 🔄 Update
