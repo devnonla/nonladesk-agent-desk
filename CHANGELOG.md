@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.19.0] - 2026-12-23
+
+- Sidebar drag and drop: the row you drag stays under the pointer, and a click with a slightly shaky hand is no longer lost. **Move to team** is gone from the right-click menu: drag the agent instead. A **No team** box appears while you drag.
+- A button in an Agent Desk browser that asks to confirm no longer does nothing when **you** click it: the dialog stays for you to answer. Dialogs caused by an agent are still answered automatically, and the agent is now told.
+- Adding an SSH agent on a server without Claude Code now installs it there (the official installer), like Claude desktop, instead of stopping with an error. **Test connection** can install it too.
+- **SSH hosts** can be managed in **Add SSH agent**: add, edit and remove a server, choose its key, test the connection, trust a new server after checking its fingerprint, and copy the public key or `ssh-copy-id` command. A host you type and connect to is kept in the list.
+- **Context card** next to the model picker, like Claude desktop: how full the context window is and what fills it, **Auto-compact at** for that session only, and **Compact session**. The plan usage ring stays at the bottom of the sidebar.
+- Each Claude account has its own default avatar, also in the account menu, and the account bar at the bottom of the sidebar is more compact.
+- The plan usage card keeps its own width and floats over the window, also from the narrow sidebar.
+- **More models** in the model menu, like Claude desktop: Opus 5.5, Sonnet 5.5, Fable 5.1, Haiku 4.5 and older, for one agent at a time.
+- **New file** in the file tree's right-click menu (on a folder, a file or the project name): type a name, press Enter, and the file opens. An existing name is never overwritten.
+- **Settings page** (in the account menu) with a default **Auto-compact at** for every session, and the Claude Code section: it shows the installed Claude Code version and updates it with one click (`claude update`). When a newer version is out, a notice appears above the account: click it to update, and it shows progress or why it failed. The latest version is looked up on `registry.npmjs.org`.
+- The active Claude account is now at the bottom of the sidebar, with its plan and usage ring; click it to switch account or open **Manage accounts**. The **Accounts** row at the top is gone.
+- The model menu says Opus 5.6 and Sonnet 5.6. Agent Desk passes the `opus` and `sonnet` aliases to Claude Code, so it needs Claude Code 2.1.354 or later (run `claude update`); an older one still answers with 5.5.
+- Fixed: a slash command such as `/model` showed Claude Code's raw tags in the chat. It now shows one line, such as "Set model to claude-opus-5-5".
+
 ## [1.18.0] - 2026-12-18
 
 - **Claude accounts**: sign in to more than one Claude account. Open **Accounts** in the sidebar, **Add account**, then **Use this account**. Each profile keeps its own login in a folder of its own; your own login (Default) is not touched. Sessions, skills and settings are shared with it, so a session carries on under the active account.

@@ -6,7 +6,7 @@ import { WebglAddon } from '@xterm/addon-webgl@0.19.0'
 import 'https://cdn.jsdelivr.net/npm/devnonla-ui@0.20.7/dist/nonla-ui.css'
 import 'https://cdn.jsdelivr.net/npm/@xyflow/react@12.12.0/dist/style.css'
 import { ReactFlow, Background, Controls, Handle, Position, MarkerType } from '@xyflow/react@12.12.0'
-import { App, Button, CodeBlock, ColorPicker, ContextMenu, Dropdown, Empty, Splitter, Tabs, Icon, Input, Modal, Select, SortableTree, Tag, TextArea, Tooltip, Tree, message  } from 'devnonla-ui@0.20.7/esm'
+import { App, Button, CodeBlock, ColorPicker, ContextMenu, Dropdown, Empty, Splitter, Tabs, Icon, Input, Modal, Popover, Select, SortableTree, Tag, TextArea, Tooltip, Tree, message  } from 'devnonla-ui@0.20.7/esm'
 import { ChatMarkdown, ChatSpinner, ChatThinking, ChatToolCall, ChatUserMessage, ToolUiTrailing, resolveToolUI } from 'devnonla-ui@0.20.7/esm/chat'
 import { MarkdownViewer } from 'devnonla-ui@0.20.7/esm/markdown'
 import { createRoot } from 'react-dom/client'
@@ -19,11 +19,25 @@ const MODES = [
   { value: 'auto', label: 'Auto' },
 ]
 const MODELS = [
-  { value: 'opus', label: 'Opus 5.5' },
+  { value: 'opus', label: 'Opus 5.6' },
   { value: 'fable', label: 'Fable 5.2' },
-  { value: 'sonnet', label: 'Sonnet 5.5' },
+  { value: 'sonnet', label: 'Sonnet 5.6' },
   { value: 'haiku', label: 'Haiku 5.5' },
 ]
+// older models, under "More models" (full ids: the short aliases always mean the newest one)
+const MORE_MODELS = [
+  { value: 'claude-opus-5-5', label: 'Opus 5.5' },
+  { value: 'claude-sonnet-5-5', label: 'Sonnet 5.5' },
+  { value: 'claude-fable-5-1', label: 'Fable 5.1' },
+  { value: 'claude-haiku-4-5', label: 'Haiku 4.5' },
+  { value: 'claude-sonnet-5', label: 'Sonnet 5' },
+  { value: 'claude-opus-5', label: 'Opus 5' },
+  { value: 'claude-fable-5', label: 'Fable 5' },
+  { value: 'claude-opus-4-8', label: 'Opus 4.8' },
+  { value: 'claude-opus-4-7', label: 'Opus 4.7' },
+  { value: 'claude-opus-4-6', label: 'Opus 4.6' },
+]
+const ALL_MODELS = [...MODELS, ...MORE_MODELS]
 const EFFORTS = [
   { value: 'low', label: 'Low' },
   { value: 'medium', label: 'Medium' },
@@ -39,7 +53,7 @@ function MenuRow({ label, right, checked }) {
     <span style={{ display: 'flex', alignItems: 'center', gap: 16, minWidth: 180, width: '100%' }}>
       <span style={{ flex: 1 }}>{label}</span>
       {right ? <span style={{ color: 'var(--muted-foreground)' }}>{right}</span> : null}
-      {checked ? <Icon name="check" size={14} /> : null}
+      {checked ? <span style={{ display: 'flex', color: '#2f7cf6' }}><Icon name="check" size={14} /></span> : null}
     </span>
   )
 }
@@ -53,16 +67,9 @@ const fmtReset = (sec) => {
   const t = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
   return 'Resets ' + (d.toDateString() === now.toDateString() ? 'at ' + t : d.toLocaleDateString([], { weekday: 'short' }) + ' ' + t)
 }
-function PlanUsage({ ctx, usage }) {
+// The card is a popover on the page itself (not inside the toolbar or sidebar that holds the ring), so it keeps its own width.
+function PlanUsage({ ctx, usage, placement = 'topRight' }) {
   const [open, setOpen] = useStateR(false)
-  const box = useRefR(null)
-  useEffectR(() => {
-    if (!open) return
-    const off = (e) => { if (box.current && !box.current.contains(e.target)) setOpen(false) }
-    const esc = (e) => { if (e.key === 'Escape') setOpen(false) }
-    document.addEventListener('mousedown', off); document.addEventListener('keydown', esc)
-    return () => { document.removeEventListener('mousedown', off); document.removeEventListener('keydown', esc) }
-  }, [open])
   // a window whose reset time has passed is shown as 0% until the next turn says otherwise
   const now = Date.now() / 1000
   // only the plain limits: variants such as seven_day_overage_included (the weekly limit counted with extra usage) are hidden, they read as noise
@@ -75,18 +82,9 @@ function PlanUsage({ ctx, usage }) {
   const tip = top
     ? <div><div>{windowLabel(top.k)}: {Math.round(tu * 100)}%</div>{top.reset ? <div style={{ opacity: 0.6, fontSize: 12, marginTop: 2 }}>{fmtReset(top.reset)}</div> : null}</div>
     : 'Plan usage limits'
-  return (
-    <span ref={box} style={{ position: 'relative', display: 'inline-flex' }}>
-      <Tooltip title={open ? null : tip}>
-        <button type="button" className="ad-usage-btn" aria-label="Plan usage limits" aria-expanded={open} onClick={() => setOpen((o) => !o)}
-          style={{ width: 24, height: 24, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: 0, border: 0, borderRadius: 6, cursor: 'pointer', color: 'inherit', background: open ? 'var(--muted)' : 'transparent' }}>
-          <svg width="16" height="16" viewBox="0 0 16 16"><circle cx="8" cy="8" r={R} fill="none" stroke="var(--border)" strokeWidth="2.3" /><circle cx="8" cy="8" r={R} fill="none" stroke={usageColor(tu)} strokeWidth="2.3" strokeLinecap="round" strokeDasharray={C * Math.min(1, tu) + ' ' + C} transform="rotate(-90 8 8)" /></svg>
-        </button>
-      </Tooltip>
-      <style>{'.ad-usage-btn:hover{background:var(--muted)!important}'}</style>
-      {open ? (
-        <div role="dialog" aria-label="Plan usage limits" style={{ position: 'absolute', right: 0, bottom: 'calc(100% + 10px)', zIndex: 50, width: 360, padding: '16px 18px 18px', background: 'var(--popover, var(--background))', color: 'var(--foreground)', border: '1px solid var(--border)', borderRadius: 14, boxShadow: '0 12px 32px rgba(0,0,0,.12)', fontSize: 13.5 }}>
-          <div style={{ display: 'flex', alignItems: 'center', marginBottom: 16 }}>
+  const card = (
+    <div role="dialog" aria-label="Plan usage limits">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 16, marginBottom: 16 }}>
             <span style={{ flex: 1, color: 'var(--muted-foreground)' }}>Plan usage limits{usage && usage.plan ? ' · ' + usage.plan : ''}</span>
             <a href="https://claude.ai/settings/usage" onClick={(e) => { e.preventDefault(); ctx.ipc.send('open-url', { url: 'https://claude.ai/settings/usage' }); setOpen(false) }}
               style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: 'var(--foreground)', textDecoration: 'none', cursor: 'pointer' }}>
@@ -105,9 +103,291 @@ function PlanUsage({ ctx, usage }) {
               </div>
             </div>
           ))}
+    </div>
+  )
+  return (
+    <Tooltip title={open ? null : tip}>
+      <span style={{ display: 'inline-flex' }}>
+        <style>{'.ad-usage-btn:hover{background:var(--muted)!important}'}</style>
+        <Popover trigger="click" placement={placement} open={open} onOpenChange={setOpen} content={card}
+          styles={{ body: { width: 360, maxWidth: 'calc(100vw - 24px)', padding: '16px 18px 18px', fontSize: 14, color: 'var(--foreground)', background: 'var(--popover, var(--background))', border: '1px solid var(--border)', borderRadius: 14, boxShadow: '0 12px 32px rgba(0,0,0,.14)', zIndex: 1000 } }}>
+        <button type="button" className="ad-usage-btn" aria-label="Plan usage limits" aria-expanded={open}
+          style={{ width: 24, height: 24, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: 0, border: 0, borderRadius: 6, cursor: 'pointer', color: 'inherit', background: open ? 'var(--muted)' : 'transparent' }}>
+          <svg width="16" height="16" viewBox="0 0 16 16"><circle cx="8" cy="8" r={R} fill="none" stroke="var(--border)" strokeWidth="2.3" /><circle cx="8" cy="8" r={R} fill="none" stroke={usageColor(tu)} strokeWidth="2.3" strokeLinecap="round" strokeDasharray={C * Math.min(1, tu) + ' ' + C} transform="rotate(-90 8 8)" /></svg>
+        </button>
+        </Popover>
+      </span>
+    </Tooltip>
+  )
+}
+// ── Context window, like Claude Desktop: a small meter next to the model; the card breaks down what fills it
+const fmtTok = (n) => (n >= 1e6 ? +(n / 1e6).toFixed(1) + 'M' : n >= 1000 ? +(n / 1000).toFixed(1) + 'K' : String(n || 0))
+const CTX_COLORS = { messages: '#3b7bd8', mcp_tools: '#e4793f', system_tools: '#4cb394', system_prompt: '#e6a83c' }
+const CTX_WINDOWS = [100000, 200000, 400000, 600000, 800000]
+function ContextMeter({ ctx, cwd, model, busy, onCompact, onSettings }) {
+  const [info, setInfo] = useStateR(null) // { data, window, compactedAt, error }
+  const [open, setOpen] = useStateR(false)
+  const [more, setMore] = useStateR({}) // which lists are unfolded
+  useEffectR(() => ctx.ipc.on('context-usage', (d) => { if (d.cwd === cwd) setInfo((p) => (d.data || d.reset || !(p && p.data) ? d : { ...d, data: p.data })) }), [cwd])
+  useEffectR(() => { ctx.ipc.send('context-usage', { cwd, model, open: false }) }, [cwd, model])
+  const data = info && info.data
+  const max = (data && data.maxTokens) || 0
+  const total = (data && data.totalTokens) || 0
+  const used = max ? Math.min(1, total / max) : 0
+  const share = (n) => (max ? (n / max) * 100 : 0)
+  const cats = (data && data.categories) || []
+  const filled = cats.filter((c) => c.kind === 'used' && c.tokens > 0).sort((a, b) => b.tokens - a.tokens)
+  const rest = [...cats.filter((c) => c.kind === 'buffer'), ...cats.filter((c) => c.kind === 'free')]
+  const deferred = cats.filter((c) => c.kind === 'deferred' && c.tokens > 0)
+  const colorOf = (c) => (c.kind === 'free' ? 'var(--muted)' : c.kind === 'used' ? CTX_COLORS[c.id] || '#8a8a86' : '#c4c4bf')
+  const lists = data ? [
+    ['MCP tools', data.mcpTools.filter((t) => t.loaded)],
+    ['Memory files', data.memoryFiles],
+    ['Skills', data.skills],
+    ['Custom agents', data.agents],
+    ['MCP tools (deferred)', data.mcpTools.filter((t) => !t.loaded)],
+  ].filter(([, l]) => l && l.length) : []
+  const until = data && data.isAutoCompactEnabled && data.autoCompactThreshold ? Math.max(0, data.autoCompactThreshold - total) : null
+  const win = (info && info.window) || 'default' // this session: 'default', 'auto' or tokens
+  const def = (info && info.defaultWindow) || 0
+  const mute = 'var(--muted-foreground)'
+  const num = { fontVariantNumeric: 'tabular-nums' }
+  const square = (c) => <span aria-hidden style={{ width: 10, height: 10, flexShrink: 0, borderRadius: 3, background: colorOf(c) }} />
+  const row = (c, pct) => (
+    <div key={c.id} style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '3px 0' }}>
+      {square(c)}
+      <span style={{ flex: 1, minWidth: 0, color: mute }}>{c.name}</span>
+      <span style={{ color: mute, ...num }}>{fmtTok(c.tokens)}</span>
+      <span style={{ width: 46, textAlign: 'right', color: pct ? undefined : mute, ...num }}>{pct ? share(c.tokens).toFixed(1) + '%' : '—'}</span>
+    </div>
+  )
+  const pick = (v) => {
+    setInfo((i) => (i ? { ...i, window: v } : i))
+    ctx.ipc.send('context-window', { cwd, value: v, model })
+  }
+  const card = (
+    <div role="dialog" aria-label="Context window">
+      <div style={{ fontSize: 15, fontWeight: 600, marginBottom: 12 }}>Context</div>
+      {info && info.error ? <div style={{ color: '#b42318', marginBottom: 10, overflowWrap: 'anywhere' }}>{info.error}</div> : null}
+      {!data ? (info && info.error ? null : <div style={{ color: mute }}>Reading…</div>) : (
+        <div>
+          <div style={{ display: 'flex', gap: 12, marginBottom: 8, ...num }}>
+            <span style={{ flex: 1 }}>{Math.round(used * 100)}% used</span>
+            <span style={{ color: mute }}>{fmtTok(total)} / {fmtTok(max)}</span>
+          </div>
+          <div style={{ display: 'flex', gap: 2, height: 6, borderRadius: 3, overflow: 'hidden', background: 'var(--muted)' }}>
+            {[...filled, ...cats.filter((c) => c.kind === 'buffer')].map((c) => <span key={c.id} style={{ width: share(c.tokens) + '%', minWidth: 2, background: colorOf(c) }} />)}
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginTop: 12 }}>
+            <span style={{ flex: 1 }}>Auto-compact at</span>
+            <select aria-label="Auto-compact at" value={win} onChange={(e) => pick(e.target.value === 'default' || e.target.value === 'auto' ? e.target.value : Number(e.target.value))} style={{ font: 'inherit', color: 'inherit', background: 'transparent', border: 0, borderRadius: 6, cursor: 'pointer', textAlign: 'right' }}>
+              <option value="default">{'Default (' + (def ? fmtTok(def) : 'Auto') + ')'}</option>
+              {def ? <option value="auto">Auto</option> : null}
+              {CTX_WINDOWS.map((v) => <option key={v} value={v}>{fmtTok(v)}</option>)}
+            </select>
+          </div>
+          <div style={{ fontSize: 12.5, color: mute, margin: '4px 0 12px' }}>This session only. The default for all sessions is in <button type="button" className="ad-ctx-more" onClick={() => { setOpen(false); onSettings() }} style={{ padding: 0, border: 0, background: 'none', cursor: 'pointer', font: 'inherit', color: 'var(--foreground)', textDecoration: 'underline' }}>Settings</button>.</div>
+          {filled.map((c) => row(c, true))}
+          <div style={{ height: 12 }} />
+          {rest.map((c) => row(c, true))}
+          {deferred.length ? <div style={{ marginTop: 8 }}>{deferred.map((c) => row(c, false))}</div> : null}
+          {lists.length ? (
+            <div style={{ marginTop: 8 }}>
+              {lists.map(([name, list]) => (
+                <div key={name}>
+                  <button type="button" className="ad-ctx-more" aria-expanded={!!more[name]} onClick={() => setMore((m) => ({ ...m, [name]: !m[name] }))} style={{ width: '100%', display: 'flex', alignItems: 'center', gap: 12, padding: '3px 0', border: 0, background: 'none', cursor: 'pointer', font: 'inherit', color: mute, textAlign: 'left' }}>
+                    <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden style={{ flexShrink: 0, transform: more[name] ? 'rotate(90deg)' : 'none' }}><path d="m9 6 6 6-6 6" /></svg>
+                    <span style={{ flex: 1 }}>{name}</span>
+                    <span style={num}>{list.length}</span>
+                  </button>
+                  {more[name] ? (
+                    <div style={{ maxHeight: 160, overflowY: 'auto', padding: '2px 0 4px 22px', fontSize: 12.5 }}>
+                      {[...list].sort((a, b) => b.tokens - a.tokens).map((x) => (
+                        <div key={x.name} style={{ display: 'flex', gap: 12, padding: '2px 0' }}>
+                          <span title={x.name} style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{name === 'Memory files' ? x.name.split('/').slice(-2).join('/') : x.name}</span>
+                          <span style={{ color: mute, ...num }}>{fmtTok(x.tokens)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+          ) : null}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginTop: 14 }}>
+            <span style={{ flex: 1, color: mute, ...num }}>{until == null ? 'Auto-compact is off' : fmtTok(until) + ' until auto-compact'}</span>
+            <Button size="small" disabled={busy || !info.started} onClick={() => { setOpen(false); onCompact() }}>Compact session</Button>
+          </div>
+          {info.compactedAt ? <div style={{ color: mute, marginTop: 10 }}>Compacted {ago(info.compactedAt) === 'just now' ? 'just now' : ago(info.compactedAt) + ' ago'}</div> : null}
         </div>
-      ) : null}
-    </span>
+      )}
+    </div>
+  )
+  const label = data ? 'Context: ' + Math.round(used * 100) + '% used' : 'Context window'
+  return (
+    <Tooltip title={open ? null : label}>
+      <span style={{ display: 'inline-flex' }}>
+        <style>{'.ad-usage-btn:hover{background:var(--muted)!important}.ad-usage-btn:focus-visible,.ad-ctx-more:focus-visible{outline:2px solid #2563eb;outline-offset:1px}'}</style>
+        <Popover trigger="click" placement="topRight" open={open} onOpenChange={(v) => { setOpen(v); if (v) ctx.ipc.send('context-usage', { cwd, model, open: true }) }} content={card}
+          styles={{ body: { width: 360, maxWidth: 'calc(100vw - 24px)', maxHeight: 'min(680px, calc(100vh - 90px))', overflowY: 'auto', padding: '16px 18px', fontSize: 13.5, color: 'var(--foreground)', background: 'var(--popover, var(--background))', border: '1px solid var(--border)', borderRadius: 14, boxShadow: '0 12px 32px rgba(0,0,0,.14)', zIndex: 1000 } }}>
+          <button type="button" className="ad-usage-btn" aria-label={label} aria-expanded={open} style={{ width: 32, height: 24, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: 0, border: 0, borderRadius: 6, cursor: 'pointer', background: open ? 'var(--muted)' : 'transparent' }}>
+            <span style={{ width: 22, height: 12, borderRadius: 6, padding: 2, boxSizing: 'border-box', background: 'var(--border)', display: 'flex' }}>
+              <span style={{ width: data ? Math.max(30, used * 100) + '%' : 0, height: '100%', borderRadius: 4, background: usageColor(data && data.autoCompactThreshold ? total / data.autoCompactThreshold : used) }} />
+            </span>
+          </button>
+        </Popover>
+      </span>
+    </Tooltip>
+  )
+}
+// progress of a Claude Code install on a server
+function SshInstall({ label, text }) {
+  return (
+    <div role="status" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+      <span style={{ fontSize: 12.5, color: 'var(--muted-foreground)' }}>{label}</span>
+      {text ? <pre style={{ margin: 0, maxHeight: 110, overflow: 'auto', padding: 8, borderRadius: 8, background: 'var(--muted)', fontFamily: MONO, fontSize: 11.5, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{text}</pre> : null}
+    </div>
+  )
+}
+// ── SSH hosts in the Add SSH agent dialog: pick one, or add a server, test it, trust its key
+function SshHosts({ ctx, hosts, onPick, copy }) {
+  const [form, setForm] = useStateR(null) // { id, name, hostname, user, port, key }
+  const [keys, setKeys] = useStateR([])
+  const [err, setErr] = useStateR('')
+  const [tests, setTests] = useStateR({}) // dest -> { running } | the backend's answer
+  const [other, setOther] = useStateR('')
+  const test = (dest) => { setTests((t) => ({ ...t, [dest]: { running: true } })); ctx.ipc.send('ssh-host-test', { dest }) }
+  useEffectR(() => {
+    const offs = [
+      ctx.ipc.on('ssh-keys', (l) => setKeys(l || [])),
+      ctx.ipc.on('ssh-host-saved', (d) => { if (d.error) return setErr(d.error); setErr(''); setForm(null); test(d.host) }),
+      ctx.ipc.on('ssh-host-tested', (d) => setTests((t) => ({ ...t, [d.dest]: d }))),
+      ctx.ipc.on('ssh-install-out', (d) => setTests((t) => (t[d.dest] && t[d.dest].ok ? { ...t, [d.dest]: { ...t[d.dest], installing: true, log: d.text, installError: '' } } : t))),
+      ctx.ipc.on('ssh-install-done', (d) => setTests((t) => (t[d.dest] && t[d.dest].ok ? { ...t, [d.dest]: { ...t[d.dest], installing: false, claude: d.version, installError: d.error } } : t))),
+    ]
+    ctx.ipc.send('ssh-keys', {})
+    return () => offs.forEach((off) => off && off())
+  }, [])
+  // the key to hand to the server: the host's own, else the usual default
+  const keyFor = (path) => keys.find((k) => k.path === path) || keys.find((k) => k.name === 'id_ed25519') || keys[0]
+  const copyKey = (path) => copy(keyFor(path).pub, 'Public key copied')
+  const copyId = (dest, path) => {
+    const m = /^(.*):(\d+)$/.exec(dest)
+    copy('ssh-copy-id -i "' + keyFor(path).path + '.pub"' + (m ? ' -p ' + m[2] : '') + ' ' + (m ? m[1] : dest), 'Command copied: run it in Terminal')
+  }
+  const keyButtons = (dest, path) => (
+    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+      <Button size="small" onClick={() => copyKey(path)}>Copy public key</Button>
+      {dest ? <Button size="small" onClick={() => copyId(dest, path)}>Copy ssh-copy-id command</Button> : null}
+    </div>
+  )
+  const result = (h) => {
+    const t = tests[h.host]
+    if (!t) return null
+    const box = { margin: '0 10px 8px 40px', fontSize: 12.5, display: 'flex', flexDirection: 'column', gap: 6 }
+    if (t.running) return <div role="status" style={{ ...box, color: T.mute }}>Testing…</div>
+    if (t.ok) return (
+      <div role="status" style={box}>
+        <span style={{ color: '#15803d' }}>Connected{t.claude ? ' · Claude Code ' + t.claude : ''}</span>
+        {t.claude ? null : t.installing ? <SshInstall text={t.log} label="Installing Claude Code…" /> : <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}><span style={{ color: '#a16207' }}>Claude Code is not installed there.</span><Button size="small" onClick={() => ctx.ipc.send('ssh-install', { dest: h.host })}>Install it</Button></div>}
+        {t.installError ? <span style={{ color: '#b42318', overflowWrap: 'anywhere' }}>{t.installError}</span> : null}
+      </div>
+    )
+    if (t.unknown) return (
+      <div role="status" style={box}>
+        <span>First connection to this server. Check that the fingerprint is the server's:</span>
+        {t.unknown.map((k) => <code key={k.print} style={{ fontFamily: MONO, fontSize: 11.5, color: T.mute, overflowWrap: 'anywhere' }}>{k.type.replace('ssh-', '')} {k.print}</code>)}
+        <div><Button size="small" type="primary" onClick={() => { setTests((x) => ({ ...x, [h.host]: { running: true } })); ctx.ipc.send('ssh-host-trust', { dest: h.host, prints: t.unknown.map((k) => k.print) }) }}>Trust this server</Button></div>
+      </div>
+    )
+    return (
+      <div role="status" style={box}>
+        <span style={{ color: '#b42318', overflowWrap: 'anywhere' }}>{t.error}</span>
+        {t.denied && keyFor(h.key) ? keyButtons(h.host, h.key) : null}
+      </div>
+    )
+  }
+  const remove = (h) => Modal.confirm({
+    title: 'Remove "' + h.name + '"?',
+    content: h.agents ? h.agents + (h.agents === 1 ? ' agent stays' : ' agents stay') + ' and will connect with your default SSH settings.' : 'Nothing changes on the server.',
+    okText: 'Remove', cancelText: 'Cancel', okButtonProps: { danger: true }, onOk: () => ctx.ipc.send('ssh-host-remove', { id: h.id }),
+  })
+  const edit = (h) => { setErr(''); setForm(h ? { id: h.id, name: h.name, hostname: h.hostname, user: h.user, port: String(h.port), key: h.key } : { name: '', hostname: '', user: 'root', port: '22', key: '' }) }
+  const save = () => ctx.ipc.send('ssh-host-save', { ...form, port: Number(form.port) || 22 })
+  const field = (label, k, props) => (
+    <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+      <span style={{ fontSize: 12.5, color: T.mute }}>{label}</span>
+      <Input value={form[k]} onChange={(e) => { const v = e.target.value; setForm((f) => ({ ...f, [k]: v })) }} onPressEnter={save} {...props} />
+    </label>
+  )
+  if (form) return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <div style={{ fontWeight: 600, fontSize: 14 }}>{form.id ? 'Edit host' : 'Add host'}</div>
+      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 2fr) minmax(0, 1fr) 90px', gap: 10 }}>
+        {field('Host (IP or domain)', 'hostname', { autoFocus: true, placeholder: '203.0.113.10' })}
+        {field('User', 'user', { placeholder: 'root' })}
+        {field('Port', 'port', { inputMode: 'numeric' })}
+      </div>
+      {field('Name (optional)', 'name', { placeholder: 'Web server' })}
+      <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+        <span style={{ fontSize: 12.5, color: T.mute }}>SSH key</span>
+        <select value={form.key} onChange={(e) => { const v = e.target.value; setForm((f) => ({ ...f, key: v })) }} style={{ font: 'inherit', fontSize: 13.5, color: 'inherit', background: T.bg, border: '1px solid ' + T.border, borderRadius: 8, padding: '7px 8px', cursor: 'pointer' }}>
+          <option value="">Default (ssh agent and ssh config)</option>
+          {keys.map((k) => <option key={k.path} value={k.path}>{k.name}</option>)}
+        </select>
+      </label>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12.5, color: T.mute }}>
+        {keyFor(form.key) ? <>
+          <span>The server needs your public key. Paste it at your provider, or run the command in Terminal (it asks for the server password there).</span>
+          {keyButtons(form.hostname.trim() ? (form.user.trim() ? form.user.trim() + '@' : '') + form.hostname.trim() + (Number(form.port) && Number(form.port) !== 22 ? ':' + Number(form.port) : '') : '', form.key)}
+        </> : <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}><span>No SSH key in ~/.ssh yet.</span><Button size="small" onClick={() => copy('ssh-keygen -t ed25519', 'Command copied: run it in Terminal, then reopen this dialog')}>Copy ssh-keygen command</Button></div>}
+      </div>
+      {err ? <div role="alert" style={{ fontSize: 13, color: '#b42318' }}>{err}</div> : null}
+      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+        <Button onClick={() => { setForm(null); setErr('') }}>Cancel</Button>
+        <Button type="primary" disabled={!form.hostname.trim()} onClick={save}>Save and test</Button>
+      </div>
+    </div>
+  )
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div style={{ fontWeight: 600, fontSize: 14, flex: 1 }}>Choose a host</div>
+        <Button size="small" icon={<Icon name="add" size={14} />} onClick={() => edit(null)}>Add host</Button>
+      </div>
+      <div style={{ border: '1px solid ' + T.border, borderRadius: 12, padding: 4, maxHeight: 300, overflowY: 'auto' }}>
+        {hosts.map((h) => (
+          <div key={h.host}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+              <div className="ca-row" role="button" tabIndex={0} onClick={() => onPick(h.host)} onKeyDown={(e) => { if (e.key === 'Enter') onPick(h.host) }} style={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: 12, padding: '9px 10px', borderRadius: 8, cursor: 'pointer' }}>
+                <svg {...svgProps(18)}><rect x="3.5" y="4.5" width="17" height="6" rx="1.5" /><rect x="3.5" y="13.5" width="17" height="6" rx="1.5" /><path d="M7 7.5h.01M7 16.5h.01" /></svg>
+                <span style={{ fontSize: 14, fontWeight: 500, ...ellipsis }}>{h.name}</span>
+                <span style={{ ...ellipsis, fontSize: 12, color: T.mute, fontFamily: MONO, flex: 1, minWidth: 0 }}>{h.name !== h.host ? h.host : ''}</span>
+                {h.mine ? null : <span style={{ flexShrink: 0, fontSize: 11.5, color: T.mute }}>Claude Desktop</span>}
+              </div>
+              <Dropdown trigger={['click']} placement="bottomRight" menu={{
+                items: [
+                  { key: 'test', label: 'Test connection', icon: <Icon name="refresh" size={14} /> },
+                  ...(keyFor(h.key) ? [{ key: 'key', label: 'Copy public key', icon: <Icon name="copy" size={14} /> }] : []),
+                  ...(h.mine ? [{ key: 'edit', label: 'Edit', icon: <Icon name="pen" size={14} /> }, { type: 'divider' }, { key: 'remove', label: 'Remove', icon: <Icon name="trash" size={14} />, danger: true }] : []),
+                ],
+                onClick: ({ key }) => { if (key === 'test') test(h.host); else if (key === 'key') copyKey(h.key); else if (key === 'edit') edit(h); else if (key === 'remove') remove(h) },
+              }}>
+                <button type="button" className="ca-iconbtn" aria-label={'More actions for ' + h.name} style={{ width: 30, height: 30, flexShrink: 0, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: 0, border: 0, borderRadius: 6, background: 'transparent', color: T.mute, cursor: 'pointer' }}>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden><circle cx="5" cy="12" r="1.8" /><circle cx="12" cy="12" r="1.8" /><circle cx="19" cy="12" r="1.8" /></svg>
+                </button>
+              </Dropdown>
+            </div>
+            {result(h)}
+          </div>
+        ))}
+        {!hosts.length ? <div style={{ padding: '8px 10px', fontSize: 13, color: T.mute }}>No hosts yet. Add your server.</div> : null}
+      </div>
+      <div style={{ display: 'flex', gap: 8 }}>
+        <div style={{ flex: 1, minWidth: 0 }}><Input value={other} onChange={(e) => setOther(e.target.value)} onPressEnter={() => other.trim() && onPick(other.trim())} placeholder="Or type an ssh config alias or user@host[:port]" /></div>
+        <Button disabled={!other.trim()} onClick={() => onPick(other.trim())}>Connect</Button>
+      </div>
+    </div>
   )
 }
 // ── Search in files (Files dialog), like VS Code's Search view. The backend greps; matches are highlighted here with the same query.
@@ -2144,6 +2424,19 @@ const Item = memo(function Item({ m, generating }) {
   }
   if (m.kind === 'thinking') return <ChatThinking thinking={m.text} />
   if (m.kind === 'bgnote') return <BgNote m={m} />
+  if (m.role === 'user' && /<command-name>|<local-command-stdout>/.test(m.text || '')) {
+    // Claude Code's own slash commands come back from the session as tagged text (<command-name>…, <local-command-stdout>…):
+    // a command shows as the line the user typed, its result as one quiet line. /model has no line of its own, its result says it all.
+    const tag = (n) => { const r = new RegExp('<' + n + '>([\\s\\S]*?)</' + n + '>').exec(m.text); return r ? r[1].trim() : '' }
+    const cmd = tag('command-name'), args = tag('command-args')
+    const line = tag('local-command-stdout').replace(/\u001b\[[0-9;]*m/g, '').replace(/^Set model to `?[^`(]*\(([^)]+)\)`?\s*$/, 'Set model to $1').replace(/`/g, '').trim()
+    return (
+      <>
+        {cmd && cmd !== '/model' ? <div style={{ display: 'flex', justifyContent: 'flex-end' }}><div style={{ maxWidth: '88%', minWidth: 0 }}><ChatUserMessage content={cmd + (args ? ' ' + args : '')} /></div></div> : null}
+        {line ? <div style={{ fontSize: 13, color: 'var(--muted-foreground)', margin: '4px 0' }}>{line}</div> : null}
+      </>
+    )
+  }
   if (m.role === 'user' && /^\s*<task-notification>/.test(m.text || '')) {
     // Claude Code tells the session a background task ended (as a user message): show one quiet line instead of the raw XML
     const tag = (n) => { const r = new RegExp('<' + n + '>([\\s\\S]*?)</' + n + '>').exec(m.text); return r ? r[1].trim() : '' }
@@ -2176,10 +2469,104 @@ const Item = memo(function Item({ m, generating }) {
   )
 })
 
+// ── Settings page: defaults for every session, and Claude Code itself
+function SettingsPage({ ctx, settings, cc, run }) {
+  const win = (settings && settings.compactWindow) || 0
+  const head = { margin: 0, fontSize: 13, fontWeight: 600, color: T.mute }
+  const card = { borderRadius: 14, background: T.card, border: '1px solid ' + T.border, padding: '16px 20px' }
+  return (
+    <div style={{ height: '100%', overflowY: 'auto', background: T.bg }}>
+      <div style={{ maxWidth: 760, margin: '0 auto', padding: '36px 32px 48px', display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <h1 style={{ margin: '0 0 12px', fontSize: 22, fontWeight: 700, letterSpacing: '-.01em' }}>Settings</h1>
+        <h2 style={head}>Sessions</h2>
+        <div style={{ ...card, display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
+          <div style={{ flex: 1, minWidth: 220, display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <label htmlFor="ad-compact" style={{ fontSize: 14.5, fontWeight: 600 }}>Auto-compact at</label>
+            <span style={{ fontSize: 12.5, color: T.mute }}>For every session. A session can set its own in its Context card.</span>
+          </div>
+          <select id="ad-compact" value={win} disabled={!settings} onChange={(e) => ctx.ipc.send('settings-set', { compactWindow: Number(e.target.value) })} style={{ font: 'inherit', fontSize: 13.5, color: 'inherit', background: T.bg, border: '1px solid ' + T.border, borderRadius: 8, padding: '6px 8px', cursor: 'pointer', minWidth: 150 }}>
+            <option value={0}>Auto (by model)</option>
+            {CTX_WINDOWS.map((v) => <option key={v} value={v}>{fmtTok(v)}</option>)}
+          </select>
+        </div>
+        <h2 style={{ ...head, marginTop: 16 }}>Claude Code</h2>
+        <ClaudeCodeSection ctx={ctx} cc={cc} run={run} />
+      </div>
+    </div>
+  )
+}
+// the installed version, whether a newer one is out, and an Update button (`claude update`)
+function ClaudeCodeSection({ ctx, cc, run }) {
+  const [more, setMore] = useStateR(false)
+  const upd = !!(run && run.running) || !!(cc && cc.updating)
+  const state = !cc || (cc.checking && !cc.current) ? 'checking' : !cc.current ? 'missing' : cc.available ? 'available' : cc.error ? 'error' : 'current'
+  const tone = state === 'available' ? '#b45309' : state === 'error' || state === 'missing' ? '#b42318' : state === 'current' ? '#15803d' : T.mute
+  const note = { checking: 'Checking…', missing: 'Claude Code was not found on this Mac', error: cc && cc.error, available: cc && 'Version ' + cc.latest + ' is available', current: 'Up to date' }[state]
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      <style>{'.ca-spin{width:14px;height:14px;flex-shrink:0;border-radius:50%;border:2px solid var(--border);border-top-color:#d97706;animation:ca-rot .8s linear infinite}@keyframes ca-rot{to{transform:rotate(360deg)}}@media (prefers-reduced-motion:reduce){.ca-spin{animation:none}}.ca-link:hover{color:var(--foreground)!important}.ca-link:focus-visible{outline:2px solid #2563eb;outline-offset:2px;border-radius:6px}'}</style>
+        <div style={{ borderRadius: 14, background: T.card, border: '1px solid ' + (state === 'available' ? 'rgba(217,119,6,.45)' : T.border), padding: '18px 20px', display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
+            <span aria-hidden style={{ width: 44, height: 44, flexShrink: 0, borderRadius: 12, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', background: '#d97757', color: '#fff' }}>
+              <svg {...svgProps(22)}><path d="M12 3v12" /><path d="m7 10 5 5 5-5" /><path d="M5 20h14" /></svg>
+            </span>
+            <div style={{ flex: 1, minWidth: 200, display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <span style={{ fontSize: 20, fontWeight: 700, letterSpacing: '-.01em', fontVariantNumeric: 'tabular-nums' }}>{cc && cc.current ? cc.current : '–'}</span>
+              <span role="status" aria-live="polite" style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13.5, color: tone }}>
+                {state === 'checking' || upd ? <span className="ca-spin" aria-hidden /> : <span aria-hidden style={{ width: 7, height: 7, borderRadius: 4, background: tone }} />}
+                {upd ? 'Updating…' : note}
+              </span>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              {state === 'available' || upd
+                ? <Button type="primary" disabled={upd} onClick={() => { setMore(false); ctx.ipc.send('claude-update-run', {}) }}>{upd ? 'Updating…' : 'Update to ' + cc.latest}</Button>
+                : <Button disabled={state === 'checking'} onClick={() => ctx.ipc.send('claude-update-check', {})}>Check for updates</Button>}
+            </div>
+          </div>
+          {run && (run.running || run.error) ? (
+            <div style={{ borderTop: '1px solid ' + T.border, paddingTop: 14, display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {run.error ? <div style={{ fontSize: 13.5, color: '#b42318' }}>{run.error}</div> : null}
+              {run.text ? (
+                <div>
+                  <button type="button" className="ca-link" aria-expanded={more || !!run.error} onClick={() => setMore(!more)} style={{ padding: 0, border: 0, background: 'none', cursor: 'pointer', color: T.mute, fontSize: 12 }}>{more || run.error ? 'Hide details' : 'Show details'}</button>
+                  {more || run.error ? <pre style={{ margin: '8px 0 0', maxHeight: 180, overflow: 'auto', padding: 10, borderRadius: 8, background: T.muted, color: T.fg, fontFamily: MONO, fontSize: 11.5, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{run.text}</pre> : null}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+          {run && run.done ? <div role="status" style={{ borderTop: '1px solid ' + T.border, paddingTop: 14, fontSize: 13.5, color: T.mute }}>Updated to {run.version}. Agents that are already running switch to it when they restart.</div> : null}
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap', fontSize: 12.5, color: T.mute }}>
+          {cc && cc.checkedAt ? <span>Checked {ago(cc.checkedAt) === 'just now' ? 'just now' : ago(cc.checkedAt) + ' ago'}</span> : null}
+          <button type="button" className="ca-link" onClick={() => ctx.ipc.send('open-url', { url: 'https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md' })} style={{ padding: 0, border: 0, background: 'none', cursor: 'pointer', color: T.mute, font: 'inherit' }}>Release notes</button>
+        </div>
+    </div>
+  )
+}
 // ── Claude accounts page: the Default login and the profiles, one of them active for every local agent
-const ACC_COLORS = ['#2563eb', '#7c3aed', '#db2777', '#d97706', '#0d9488', '#4f46e5', '#65a30d']
 // stable per profile, so an account looks the same in the sidebar and on its card
-const accColor = (id) => { let h = 0; for (const c of id) h = (h * 31 + c.charCodeAt(0)) >>> 0; return ACC_COLORS[h % ACC_COLORS.length] }
+// Default account avatars: simple warm marks, one per account. The Default login gets the first; the others pick one from
+// their id and skip one already taken, so two accounts never look alike (until there are more accounts than marks).
+const ACC_LOOKS = [
+  { bg: '#d97757', art: <g stroke="#fff8f0" strokeWidth="2.6" strokeLinecap="round">{[0, 45, 90, 135, 180, 225, 270, 315].map((d, i) => <path key={d} d={i % 2 ? 'M16 12V9' : 'M16 12V6.5'} transform={'rotate(' + d + ' 16 16)'} />)}</g> },
+  { bg: '#6f8b62', art: <g fill="#f4f7ec">{[0, 60, 120, 180, 240, 300].map((d) => <ellipse key={d} cx="16" cy="10" rx="3" ry="4.6" transform={'rotate(' + d + ' 16 16)'} />)}<circle cx="16" cy="16" r="2.6" fill="#e8b04b" /></g> },
+  { bg: '#5b87b8', art: <g fill="none" stroke="#eef5fc" strokeWidth="2.4" strokeLinecap="round"><path d="M7 12q4.5-4 9 0t9 0" /><path d="M7 17q4.5-4 9 0t9 0" /><path d="M7 22q4.5-4 9 0t9 0" /></g> },
+  { bg: '#8268a8', art: <g><ellipse cx="16" cy="16" rx="11" ry="4.6" fill="none" stroke="#f3eefb" strokeWidth="1.8" transform="rotate(-28 16 16)" /><circle cx="16" cy="16" r="5" fill="#f3eefb" /><circle cx="24.6" cy="10" r="2.2" fill="#f2c56b" /></g> },
+  { bg: '#c08a3e', art: <g fill="#fff6e3"><path d="M9 21a7 7 0 0 1 14 0z" /><g stroke="#fff6e3" strokeWidth="2.2" strokeLinecap="round"><path d="M16 7.5v3" /><path d="m8.5 11 2 2" /><path d="m23.5 11-2 2" /><path d="M7 25h18" /></g></g> },
+  { bg: '#b95f7c', art: <g fill="#fdf0f3"><path d="M14 6c.8 5.6 2.4 7.2 8 8-5.6.8-7.2 2.4-8 8-.8-5.6-2.4-7.2-8-8 5.6-.8 7.2-2.4 8-8z" /><path d="M23 19c.4 2.8 1.2 3.6 4 4-2.8.4-3.6 1.2-4 4-.4-2.8-1.2-3.6-4-4 2.8-.4 3.6-1.2 4-4z" /></g> },
+]
+const accLook = (id, list) => {
+  if (id === 'default') return ACC_LOOKS[0]
+  const n = ACC_LOOKS.length - 1, taken = new Set()
+  for (const x of list || []) {
+    let h = 0; for (const c of x.id) h = (h * 31 + c.charCodeAt(0)) >>> 0
+    let k = h % n
+    while (taken.has(k) && taken.size < n) k = (k + 1) % n
+    taken.add(k)
+    if (x.id === id) return ACC_LOOKS[k + 1]
+  }
+  return ACC_LOOKS[1]
+}
 // Google's "G", in colour when the profile is signed in to Google and grey when it is not
 const GoogleG = ({ on }) => (
   <svg width="13" height="13" viewBox="0 0 24 24" aria-hidden style={{ flexShrink: 0, filter: on ? 'none' : 'grayscale(1)', opacity: on ? 1 : 0.55 }}>
@@ -2189,12 +2576,9 @@ const GoogleG = ({ on }) => (
     <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1A11 11 0 0 0 2.18 7.06l3.66 2.84C6.71 7.31 9.14 5.38 12 5.38z" />
   </svg>
 )
-function AccAvatar({ x, size = 40 }) {
-  return (
-    <span aria-hidden style={{ width: size, height: size, flexShrink: 0, borderRadius: size / 2, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', color: '#fff', background: accColor(x.id), fontSize: Math.max(11, size * 0.42), fontWeight: 600 }}>
-      {(x.name || '?').trim().charAt(0).toUpperCase()}
-    </span>
-  )
+function AccAvatar({ x, list, size = 40 }) {
+  const look = accLook(x.id, list)
+  return <svg aria-hidden width={size} height={size} viewBox="0 0 32 32" style={{ flexShrink: 0, display: 'block' }}><circle cx="16" cy="16" r="16" fill={look.bg} />{look.art}</svg>
 }
 // the 5-hour and weekly limits of one account, as reported by its latest reply
 function AccUsage({ usage }) {
@@ -2289,7 +2673,7 @@ function ClaudeAccountsPage({ ctx, cprof, usage, run, onSignIn }) {
     return (
       <div key={x.id} className="ca-acc" aria-current={on ? 'true' : undefined} style={{ borderRadius: 14, background: T.card, border: '1px solid ' + (on ? '#16a34a' : T.border), boxShadow: on ? '0 0 0 3px rgba(22,163,74,.10)' : 'none', padding: '16px 18px', display: 'flex', flexDirection: 'column', gap: 14 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
-          <AccAvatar x={x} />
+          <AccAvatar x={x} list={cprof.list} />
           <div style={{ flex: 1, minWidth: 200, display: 'flex', flexDirection: 'column', gap: 4 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
               {ren === x.id ? (
@@ -2478,7 +2862,6 @@ function Inner({ ctx }) {
   const [brAdding, setBrAdding] = useState(false)
   const [brPaint, setBrPaint] = useState(null)
   const folded = {} // teams are always open
-  const pendingAssign = useRef(null)
   const [termOpen, setTermOpen] = useState({}) // cwd -> true while a terminal process runs // cwd -> { phase, detail }
   // Bottom shell dock: cwd -> { open, tabs: [{ id, title }], active, seq, tick }
   const [docks, setDocks] = useState({})
@@ -2531,14 +2914,14 @@ function Inner({ ctx }) {
   const defRef = useRef({})
   defRef.current = { model: defModel, effort: defEffort }
   useEffect(() => {
-    ctx.storage.get('model').then((v) => { if (v && MODELS.some((m) => m.value === v)) setDefModel(v) })
+    ctx.storage.get('model').then((v) => { if (v && ALL_MODELS.some((m) => m.value === v)) setDefModel(v) })
     ctx.storage.get('effort').then((v) => { if (v && EFFORTS.some((e) => e.value === v)) setDefEffort(v) })
     ctx.storage.get('agentModels').then((v) => { try { const o = JSON.parse(v || '{}'); if (o && typeof o === 'object') setAgentModels(o) } catch (e) {} }).catch(() => {})
   }, [])
   const modelOf = (cwd) => {
     const a = (cwd && agentModelsRef.current[cwd]) || {}
     return {
-      model: MODELS.some((m) => m.value === a.model) ? a.model : defRef.current.model,
+      model: ALL_MODELS.some((m) => m.value === a.model) ? a.model : defRef.current.model,
       effort: EFFORTS.some((e) => e.value === a.effort) ? a.effort : defRef.current.effort,
     }
   }
@@ -2565,16 +2948,26 @@ function Inner({ ctx }) {
   const [sshBrowse, setSshBrowse] = useState(null) // { dir, dirs } | { error }
   const [sshBusy, setSshBusy] = useState(false)
   const [sshStep, setSshStep] = useState('host') // 'host' → pick a host, 'folder' → browse its folders
-  const [sshOther, setSshOther] = useState('')
   const [sshQ, setSshQ] = useState('')
   const [sshAdding, setSshAdding] = useState(false)
+  const [sshInstall, setSshInstall] = useState(null) // output of a Claude Code install on the host, while adding
   const [tok, setTok] = useState(null) // { set, hint }: the Claude login pushed to SSH hosts with every run
   const [setup, setSetup] = useState(null) // `claude setup-token` run: { running, text, error }
   const [setupIn, setSetupIn] = useState('')
   const [claudeBy, setClaudeBy] = useState({}) // Claude profile id → { installed, loggedIn, cmd }: Claude Code on this Mac and whether that profile is signed in
   const [cprof, setCprof] = useState({ active: 'default', dflt: null, list: [] }) // the Claude profiles, who is signed in on each and which one is active
   const [accOpen, setAccOpen] = useState(false) // the Claude accounts page
+  const [ccOpen, setCcOpen] = useState(false) // the Settings page
+  const [cc, setCc] = useState(null) // { current, latest, available, checkedAt, error, checking, updating }
+  const [settings, setSettings] = useState(null) // { compactWindow }
+  const [ccRun, setCcRun] = useState(null) // an update: { running, text, error } and, once done, { done, version }
   const curProf = cprof.active || 'default' // the active Claude profile: every local agent runs under it
+  const hasAccounts = !!cprof.dflt
+  useEffect(() => {
+    if (hasAccounts) return
+    const t = setInterval(() => { ctx.ipc.send('claude-profiles', {}); ctx.ipc.send('claude-update-check', {}); ctx.ipc.send('settings-get', {}) }, 4000)
+    return () => clearInterval(t)
+  }, [hasAccounts])
   const claude = claudeBy[curProf] || (claudeBy.default ? { installed: claudeBy.default.installed, loggedIn: null, cmd: claudeBy.default.cmd } : null)
   const [claudeRun, setClaudeRun] = useState(null) // install / sign in from the banner: { kind, running, text, error }
   const claudeOk = !claude || (claude.installed && claude.loggedIn !== false)
@@ -2590,6 +2983,10 @@ function Inner({ ctx }) {
       ctx.ipc.on('ssh-hosts', (l) => setSshHosts(l || [])),
       ctx.ipc.on('token-state', (d) => setTok(d)),
       ctx.ipc.on('claude-status', (d) => setClaudeBy((m) => ({ ...m, [d.profile || 'default']: d }))),
+      ctx.ipc.on('claude-update', (d) => setCc(d)),
+      ctx.ipc.on('settings', (d) => setSettings(d)),
+      ctx.ipc.on('claude-update-out', (d) => setCcRun({ running: true, text: d.text || '', error: '' })),
+      ctx.ipc.on('claude-update-done', (d) => { if (d.error) setCcRun((x) => ({ running: false, text: (x && x.text) || '', error: d.error })); else { setCcRun({ done: true, version: d.version }); message.success('Claude Code ' + d.version) } }),
       ctx.ipc.on('claude-profiles', (d) => setCprof(d || { active: 'default', dflt: null, list: [] })),
       ctx.ipc.on('claude-profile-added', (d) => { setClaudeRun({ kind: 'login', profile: d.id, running: true, text: '', error: '' }); ctx.ipc.send('claude-fix', { kind: 'login', profile: d.id }) }),
       ctx.ipc.on('claude-fix-out', (d) => setClaudeRun({ kind: d.kind, profile: d.profile, running: true, text: d.text, error: '' })),
@@ -2597,6 +2994,8 @@ function Inner({ ctx }) {
       ctx.ipc.on('token-setup-out', (d) => setSetup((x) => ({ ...(x || {}), running: true, text: d.text }))),
       ctx.ipc.on('token-setup-done', (d) => setSetup((x) => (d.ok ? null : { ...(x || {}), running: false, error: d.error }))),
       ctx.ipc.on('ssh-browse', (d) => { setSshBusy(false); setSshQ(''); setSshBrowse((b) => (d.error && b && !b.error ? b : d)); if (d.dir && !d.error) setSshDir(d.dir); if (d.error) message.error(d.error) }),
+      ctx.ipc.on('ssh-install-out', (d) => setSshInstall({ dest: d.dest, text: d.text || '' })),
+      ctx.ipc.on('ssh-install-done', () => setSshInstall(null)),
       ctx.ipc.on('ssh-added', (d) => {
         setSshBusy(false); setSshAdding(false)
         if (d.error) return message.error(d.error)
@@ -2711,7 +3110,7 @@ function Inner({ ctx }) {
         const c = curRef.current
         if (c && c.cwd === d.cwd && (!!c.missing !== d.missing || !!c.offline !== !!d.offline)) { const n = { ...c, missing: d.missing, offline: !!d.offline }; curRef.current = n; setCur(n) }
       }),
-      ctx.ipc.on('team-saved', (d) => { if (pendingAssign.current) { ctx.ipc.send('set-team', { cwd: pendingAssign.current, team: d.id }); pendingAssign.current = null } setTeamDlg(null) }),
+      ctx.ipc.on('team-saved', () => setTeamDlg(null)),
       ctx.ipc.on('term-state', (d) => setTermOpen((m) => ({ ...m, [d.cwd]: d.open }))),
       ctx.ipc.on('term-exit', (d) => { const c = curRef.current; if (c && c.cwd === d.cwd) ctx.ipc.send('chat-load', { cwd: d.cwd }) }),
       ctx.ipc.on('phase', (d) => {
@@ -2748,6 +3147,8 @@ function Inner({ ctx }) {
     ctx.ipc.send('plan-usage', {})
     ctx.ipc.send('claude-check', {})
     ctx.ipc.send('claude-profiles', {})
+    ctx.ipc.send('claude-update-check', {})
+    ctx.ipc.send('settings-get', {})
     return () => offs.forEach((o) => o())
   }, [])
 
@@ -2788,6 +3189,7 @@ function Inner({ ctx }) {
   const pick = (p) => {
     setBrOpen(false)
     setAccOpen(false)
+    setCcOpen(false)
     if (cur && cur.cwd === p.cwd) return // already the open agent: clicking it again must not reload anything
     ctx.storage.set('lastAgent', p.cwd)
     ctx.ipc.send('check-folder', { cwd: p.cwd })
@@ -2882,17 +3284,26 @@ function Inner({ ctx }) {
     const t = setInterval(() => ctx.ipc.send('browsers-load', {}), 3000)
     return () => clearInterval(t)
   }, [brOpen])
+  // The tree starts a drag after 4px and then swallows the click, so a slightly shaky click did nothing.
+  // The row decides by itself: released within 10px of where it was pressed, it was a click.
+  const [draggingAgent, setDraggingAgent] = useState(false) // shows the "No team" box as a place to drop
+  const pressRow = (e, p) => {
+    if (e.button !== 0 || e.ctrlKey) return
+    const x = e.clientX, y = e.clientY
+    let far = false
+    const move = (m) => { if (!far && Math.hypot(m.clientX - x, m.clientY - y) > 10) { far = true; setDraggingAgent(true) } }
+    const end = (u) => {
+      window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', end); window.removeEventListener('pointercancel', end)
+      if (far) setTimeout(() => setDraggingAgent(false), 0) // after the tree has handled the drop
+      else if (u.type === 'pointerup') pick(p)
+    }
+    window.addEventListener('pointermove', move); window.addEventListener('pointerup', end); window.addEventListener('pointercancel', end)
+  }
   const rowMenu = (p) => ({
     items: [
       { key: 'edit', label: 'Edit name, description & avatar', icon: <Icon name="pen" size={14} /> },
       ...(p.remote ? [] : [{ key: 'open', label: 'Open folder', icon: <FolderIcon size={14} /> }]),
       { key: 'copy', label: 'Copy path', icon: <Icon name="copy" size={14} /> },
-      { key: 'team', label: 'Move to team', icon: <svg {...svgProps(14)}><circle cx="9" cy="8" r="3" /><circle cx="17" cy="9.5" r="2.3" /><path d="M3.5 19c.6-3.2 2.8-5 5.5-5s4.9 1.8 5.5 5M15 14.2c2.6-.4 4.8 1.2 5.5 4.3" /></svg>, children: [
-        ...Object.entries(teams).map(([id, t]) => ({ key: 'team:' + id, label: (p.team === id ? '✓ ' : '') + t.name })),
-        ...(p.team ? [{ key: 'team:none', label: 'Remove from team' }] : []),
-        { type: 'divider' },
-        { key: 'team:new', label: 'New team…' },
-      ] },
       { type: 'divider' },
       { key: 'remove', label: 'Remove from list', icon: <Icon name="close" size={14} />, danger: true },
     ],
@@ -2901,9 +3312,6 @@ function Inner({ ctx }) {
       else if (key === 'open') ctx.ipc.send('open-folder', { cwd: p.cwd })
       else if (key === 'copy') copy(p.cwd, 'Path copied')
       else if (key === 'remove') removeFolder(p)
-      else if (key === 'team:none') ctx.ipc.send('set-team', { cwd: p.cwd, team: null })
-      else if (key === 'team:new') { pendingAssign.current = p.cwd; setTeamDlg({ name: '', brief: '', color: TEAM_COLORS[Object.keys(teams).length % TEAM_COLORS.length] }) }
-      else if (key.startsWith('team:')) ctx.ipc.send('set-team', { cwd: p.cwd, team: key.slice(5) })
     },
   })
 
@@ -2925,7 +3333,7 @@ function Inner({ ctx }) {
   // Composer is memo'd: give it stable callbacks (they read the latest closures through a ref) and a toolbar that only
   // changes with model/effort, so streaming replies and polling don't re-render the message box while you type.
   const composerCb = useRef({})
-  composerCb.current = { send, addImages, stop: () => { const c = curRef.current; if (c) ctx.ipc.send('chat-stop', { cwd: c.cwd }) } }
+  composerCb.current = { send, addImages, settings: () => openSettings(), compact: () => { const c = curRef.current; if (c) sendNow(c.cwd, '/compact', []) }, stop: () => { const c = curRef.current; if (c) ctx.ipc.send('chat-stop', { cwd: c.cwd }) } }
   const composerSend = useCallback((t, now) => composerCb.current.send(t, now), [])
   const composerPick = useCallback((fs) => composerCb.current.addImages(fs), [])
   const composerStop = useCallback(() => composerCb.current.stop(), [])
@@ -2937,17 +3345,19 @@ function Inner({ ctx }) {
           ...MODELS.map((m, i) => ({ key: 'm:' + m.value, label: <MenuRow label={m.label} right={m.value === model ? null : String(i + 1)} checked={m.value === model} /> })),
           { type: 'divider' },
           { key: 'effort', label: <MenuRow label="Effort" right={labelOf(EFFORTS, effort)} />, children: EFFORTS.map((e) => ({ key: 'e:' + e.value, label: <MenuRow label={e.label} checked={e.value === effort} /> })) },
+          { type: 'divider' },
+          { key: 'more', label: <MenuRow label="More models" />, children: MORE_MODELS.map((m) => ({ key: 'm:' + m.value, label: <MenuRow label={m.label} checked={m.value === model} /> })) },
         ],
         onClick: ({ key }) => {
           if (key.startsWith('m:')) setModel(key.slice(2))
           else if (key.startsWith('e:')) setEffort(key.slice(2))
         },
       }}>
-        <Button size="small" type="text">{labelOf(MODELS, model)} <span style={{ color: 'var(--muted-foreground)', marginLeft: 6 }}>{labelOf(EFFORTS, effort)}</span></Button>
+        <Button size="small" type="text">{labelOf(ALL_MODELS, model)} <span style={{ color: 'var(--muted-foreground)', marginLeft: 6 }}>{labelOf(EFFORTS, effort)}</span></Button>
       </Dropdown>
-      <PlanUsage ctx={ctx} usage={planUsage && planUsage.by ? planUsage.by[curProf] || null : null} />
+      {cur ? <ContextMeter key={cur.cwd} ctx={ctx} cwd={cur.cwd} model={model} busy={busy} onCompact={() => composerCb.current.compact()} onSettings={() => composerCb.current.settings()} /> : null}
     </div>
-  ), [model, effort, planUsage, curProf])
+  ), [model, effort, cur && cur.cwd, busy])
 
   useEffect(() => { setInfo(null); if (cur && !cur.missing) ctx.ipc.send('session-info', { cwd: cur.cwd }) }, [cur && cur.cwd, cur && cur.bound && cur.bound.sessionId])
 
@@ -3083,6 +3493,8 @@ function Inner({ ctx }) {
     const rel = root && abs.startsWith(root + '/') ? abs.slice(root.length + 1) : null
     return {
       items: [
+        { key: 'newfile', label: 'New file', icon: <Icon name="add" size={14} /> },
+        { type: 'divider' },
         ...(remote ? [] : [{ key: 'finder', label: 'Open in Finder', icon: <FolderIcon size={14} /> }]),
         { key: 'copy', label: 'Copy path', icon: <Icon name="copy" size={14} /> },
         ...(rel ? [{ key: 'rel', label: 'Copy relative path', icon: <Icon name="copy" size={14} /> }] : []),
@@ -3091,7 +3503,8 @@ function Inner({ ctx }) {
         { key: 'delete', label: remote ? 'Delete (⌫)' : 'Move to Trash (⌫)', icon: <Icon name="trash" size={14} />, danger: true },
       ],
       onClick: ({ key }) => {
-        if (key === 'finder') ctx.ipc.send('reveal-path', { path: abs })
+        if (key === 'newfile') startCreate(isDirPath(abs) ? abs : abs.slice(0, abs.lastIndexOf('/')) || '/')
+        else if (key === 'finder') ctx.ipc.send('reveal-path', { path: abs })
         else if (key === 'copy') copy(plain, 'Path copied')
         else if (key === 'rel') copy(rel, 'Path copied')
         else if (key === 'rename') { setTreeSel(abs); startRename(abs) }
@@ -3112,6 +3525,34 @@ function Inner({ ctx }) {
   const renameRef = useRef(null)
   renameRef.current = renaming
   const cancelRename = () => { renameRef.current = null; setRenaming(null) }
+  // ── New file: a name field at the top of the folder, Enter creates it and opens it, Escape cancels
+  const [creating, setCreating] = useState(null) // { dir, value }
+  const creatingRef = useRef(null)
+  creatingRef.current = creating
+  const openFileRef = useRef(null)
+  openFileRef.current = openFile
+  const startCreate = (dir) => {
+    if (cur && dir !== cur.cwd && dir !== (explorer && explorer.root)) setOpenDirs((o) => (o[dir] ? o : { ...o, [dir]: true }))
+    if (!dirs[dir]) ctx.ipc.send('list-dir', { path: dir })
+    setCreating({ dir, value: '' })
+  }
+  const cancelCreate = () => { creatingRef.current = null; setCreating(null) }
+  // fromBlur: leaving the field with a name that can't be used just drops it, no error popup
+  const commitCreate = (fromBlur) => {
+    const c = creatingRef.current
+    if (!c) return
+    const name = c.value.trim()
+    const d = dirs[c.dir]
+    const taken = !!(d && d.entries && d.entries.some((x) => x.name.toLowerCase() === name.toLowerCase()))
+    const bad = !name || name === '.' || name === '..' || name.includes('/')
+    if (bad || taken) {
+      if (fromBlur || !name) return cancelCreate()
+      return message.error(name.includes('/') ? 'A name cannot contain "/"' : '"' + name + '" already exists')
+    }
+    creatingRef.current = null
+    setCreating(null)
+    ctx.ipc.send('create-file', { dir: c.dir, name })
+  }
   const commitRename = () => {
     const r = renameRef.current
     if (!r) return
@@ -3151,6 +3592,13 @@ function Inner({ ctx }) {
           return { ...x, active: a }
         })
       }),
+      ctx.ipc.on('file-created', (d) => {
+        if (d.error) return message.error('Could not create the file: ' + d.error)
+        ctx.ipc.send('list-dir', { path: d.dir })
+        setOpenDirs((o) => (o[d.dir] ? o : { ...o, [d.dir]: true }))
+        setTreeSel(d.path)
+        if (openFileRef.current) openFileRef.current(d.path)
+      }),
       ctx.ipc.on('path-deleted', (d) => {
         if (d.error) return message.error('Could not delete: ' + d.error)
         message.success((d.trash ? 'Moved to Trash: ' : 'Deleted ') + d.path.slice(d.path.lastIndexOf('/') + 1))
@@ -3172,8 +3620,24 @@ function Inner({ ctx }) {
     const d = dirs[dir]
     if (!d) return <div style={{ padding: '3px 0 3px ' + (12 + depth * 16) + 'px', fontSize: 12, color: T.mute }}>Reading…</div>
     if (d.error) return <div style={{ padding: '3px 12px', fontSize: 12, color: '#b91c1c' }}>{d.error}</div>
-    if (!d.entries.length) return <div style={{ padding: '3px 0 3px ' + (12 + depth * 16) + 'px', fontSize: 12, color: T.mute }}>(empty)</div>
-    return d.entries.map((e) => {
+    const newRow = creating && creating.dir === dir ? (
+      <div key="__new" style={{ display: 'flex', alignItems: 'center', gap: 7, padding: '3px 10px 3px ' + (10 + depth * 16) + 'px', fontSize: 13, borderRadius: 6 }}>
+        <span style={{ width: 10, flexShrink: 0 }} />
+        <span style={{ display: 'flex', flexShrink: 0 }}><FileGlyph name={creating.value || 'file'} /></span>
+        <input autoFocus value={creating.value} spellCheck={false} aria-label="New file name" placeholder="File name"
+          onChange={(ev) => { const value = ev.target.value; setCreating((c) => (c ? { ...c, value } : c)) }}
+          onClick={(ev) => ev.stopPropagation()}
+          onKeyDown={(ev) => {
+            ev.stopPropagation()
+            if (ev.key === 'Enter') { ev.preventDefault(); commitCreate(false) }
+            else if (ev.key === 'Escape') { ev.preventDefault(); cancelCreate(); ev.currentTarget.closest('[tabindex]') && ev.currentTarget.closest('[tabindex]').focus() }
+          }}
+          onBlur={() => commitCreate(true)}
+          style={{ flex: 1, minWidth: 0, font: 'inherit', fontSize: 13, padding: '0 4px', margin: '-1px 0', border: '1px solid #2563eb', borderRadius: 4, outline: '2px solid rgba(37,99,235,.25)', background: 'var(--background)', color: 'inherit' }} />
+      </div>
+    ) : null
+    if (!d.entries.length) return newRow || <div style={{ padding: '3px 0 3px ' + (12 + depth * 16) + 'px', fontSize: 12, color: T.mute }}>(empty)</div>
+    return [newRow, ...d.entries.map((e) => {
       const abs = dir.replace(/\/$/, '') + '/' + e.name
       const st = gitStatusOf[abs]
       const open = !!openDirs[abs]
@@ -3204,16 +3668,18 @@ function Inner({ ctx }) {
           {e.isDir && open ? renderDir(abs, depth + 1, onFile, activePath, dim) : null}
         </div>
       )
-    })
+    })]
   }
   // the project folder's name above the tree, as a heading (the tree itself is not nested under it)
   const filesEl = cur ? (
     <div style={{ margin: '0 -6px' }}>
+      <ContextMenu menu={{ items: [{ key: 'newfile', label: 'New file', icon: <Icon name="add" size={14} /> }], onClick: () => startCreate(cur.cwd) }}>
       <div title={cur.cwd} style={{ display: 'flex', alignItems: 'center', gap: 7, margin: '0 6px 6px', padding: '5px 10px', fontSize: 12, fontFamily: MONO, color: T.mute, background: T.muted, border: '1px solid ' + T.border, borderRadius: 8 }}>
         <FolderFill size={16} open />
         {/* a long path is cut on the left: its end (the folder name) matters most */}
         <span style={{ ...ellipsis, flex: 1, minWidth: 0, direction: 'rtl', textAlign: 'left' }}>{'\u200E' + cur.cwd}</span>
       </div>
+      </ContextMenu>
       <div tabIndex={0} onKeyDown={treeKeys} style={{ outline: 'none' }}>{renderDir(cur.cwd, 0)}</div>
     </div>
   ) : null
@@ -3387,7 +3853,7 @@ function Inner({ ctx }) {
       <div style={{ flex: 1, minHeight: 260, display: 'flex', flexDirection: 'column' }}>
         <div style={{ flex: 1, minHeight: 0, border: '1px solid ' + T.border, borderRadius: 12, overflow: 'hidden', position: 'relative' }}>
           <div style={{ position: 'absolute', top: 8, right: 8, zIndex: 4 }}><Tooltip title="Full screen"><Button type="icon" size="small" aria-label="Full screen" icon={<Icon name="maximize" size={13} />} onClick={() => { setFlowSel(null); setFlowBig(true) }} /></Tooltip></div>
-          <AnatomyFlow anat={anat} off={cur.disabledTools} name={dName(cur)} sub={labelOf(MODELS, model) + ' · ' + labelOf(EFFORTS, effort)} onPick={setAnatSub} onSelect={(l, a) => setFlowSel(l ? { ...l, anchor: a } : null)} selected={flowSel && flowSel.key} phase={phases[cur.cwd]} />{selPanel}</div>
+          <AnatomyFlow anat={anat} off={cur.disabledTools} name={dName(cur)} sub={labelOf(ALL_MODELS, model) + ' · ' + labelOf(EFFORTS, effort)} onPick={setAnatSub} onSelect={(l, a) => setFlowSel(l ? { ...l, anchor: a } : null)} selected={flowSel && flowSel.key} phase={phases[cur.cwd]} />{selPanel}</div>
       </div>
     )
     // ── list tabs (Skills, MCP, Memory, Subagents, Tools): one look for all of them.
@@ -3768,7 +4234,7 @@ function Inner({ ctx }) {
             <div style={{ marginTop: 2 }}>
               <Dropdown trigger={['click']} menu={{
                 items: [...others.map((b) => ({ key: b.id, label: <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}><ChromeLogo size={15} />{b.name}</span> })), ...(others.length ? [{ type: 'divider' }] : []), { key: 'manage', label: 'Manage browsers…' }],
-                onClick: ({ key }) => { if (key === 'manage') { setAccOpen(false); setBrOpen(true) } else set([...mine.map((x) => x.id), key]) },
+                onClick: ({ key }) => { if (key === 'manage') { setAccOpen(false); setCcOpen(false); setBrOpen(true) } else set([...mine.map((x) => x.id), key]) },
               }}>
                 <Button size="small" icon={<Icon name="add" size={14} />}>Add browser</Button>
               </Dropdown>
@@ -3833,9 +4299,10 @@ function Inner({ ctx }) {
       </div>
     </div>
   )
+  const openSettings = () => { setBrOpen(false); setAccOpen(false); setCcOpen(true); ctx.ipc.send('claude-update-check', {}) }
   const sidebarEl = (
     <div style={{ height: '100%', display: 'flex', flexDirection: 'column', minHeight: 0, background: 'color-mix(in srgb, var(--muted) 45%, var(--background))' }}>
-      <style>{`.ca-tree,.ca-tree *,.ca-row,.ca-row *{user-select:none;-webkit-user-select:none}.ca-row{transition:background .12s}.ca-row:hover{background:var(--muted)}.ca-row.on:hover{filter:brightness(.98)}.ca-tree .ps-4{padding-inline-start:8px!important;padding-inline-end:8px!important;padding-block:8px!important}.ca-tree>div>.flex-col{gap:28px!important}.ca-tree>div>.flex-col>.relative{padding:0 0 8px 0;border:1.5px solid var(--border);border-radius:12px;overflow:hidden}.ca-tree .ps-4>.flex-col{gap:6px!important}.ca-tree>div>.flex-col>.relative>div>[data-tree-face]{padding:0!important}.ca-tree .min-h-8{padding:0!important}@keyframes ca-blink{50%{opacity:.25}}.ca-busy{animation:ca-blink 1.2s ease-in-out infinite}.ca-grp .ca-grp-edit{opacity:0}.ca-grp:hover .ca-grp-edit{opacity:.7}.ca-grp-edit:hover{background:var(--muted)}.ca-side-scroll{scrollbar-width:thin;scrollbar-color:transparent transparent}.ca-side-scroll:hover{scrollbar-color:color-mix(in srgb, var(--muted-foreground) 45%, transparent) transparent}`}</style>
+      <style>{`.ca-tree,.ca-tree *,.ca-row,.ca-row *{user-select:none;-webkit-user-select:none}.ca-row{transition:background .12s}.ca-row:hover{background:var(--muted)}.ca-row.on:hover{filter:brightness(.98)}.ca-tree .ps-4{padding-inline-start:8px!important;padding-inline-end:8px!important;padding-block:8px!important}.ca-tree>div>.flex-col{gap:28px!important}.ca-tree>div>.flex-col>.relative{padding:0 0 8px 0;border:1.5px solid var(--border);border-radius:12px;overflow:hidden}.ca-tree .ps-4>.flex-col{gap:6px!important}.ca-tree>div>.flex-col>.relative>div>[data-tree-face]{padding:0!important}.ca-tree .min-h-8,[data-sortable-overlay] .min-h-8{padding:0!important}[data-sortable-overlay] .ps-4{padding:8px!important;display:flex;flex-direction:column;gap:6px}[data-sortable-overlay]>div:has(.ca-grp){padding:0 0 8px 0;border:1.5px solid var(--border);border-radius:12px;overflow:hidden}@keyframes ca-blink{50%{opacity:.25}}.ca-busy{animation:ca-blink 1.2s ease-in-out infinite}.ca-grp .ca-grp-edit{opacity:0}.ca-grp:hover .ca-grp-edit{opacity:.7}.ca-grp-edit:hover{background:var(--muted)}.ca-side-scroll{scrollbar-width:thin;scrollbar-color:transparent transparent}.ca-side-scroll:hover{scrollbar-color:color-mix(in srgb, var(--muted-foreground) 45%, transparent) transparent}`}</style>
       <div style={{ flexShrink: 0, padding: '12px 10px 8px', display: 'flex', flexDirection: 'column', gap: 2, background: 'var(--background)', borderBottom: '1px solid var(--border)' }}>
         <div className="ca-row" onClick={() => ctx.ipc.send('add-folder', {})} style={navRow}>
           <Icon name="add" size={18} /><span>Add agent</span>
@@ -3843,18 +4310,9 @@ function Inner({ ctx }) {
         <div className="ca-row" onClick={openSsh} style={navRow}>
           <Icon name="globe" size={18} /><span>Add SSH agent</span>
         </div>
-        <div className={'ca-row' + (brOpen ? ' on' : '')} onClick={() => { setAccOpen(false); setBrOpen(true) }} style={{ ...navRow, background: brOpen ? 'var(--muted)' : undefined, fontWeight: brOpen ? 600 : undefined }}>
+        <div className={'ca-row' + (brOpen ? ' on' : '')} onClick={() => { setAccOpen(false); setCcOpen(false); setBrOpen(true) }} style={{ ...navRow, background: brOpen ? 'var(--muted)' : undefined, fontWeight: brOpen ? 600 : undefined }}>
           <svg {...svgProps(18)}><circle cx="12" cy="12" r="10" /><circle cx="12" cy="12" r="4" /><path d="M10.88 21.94 15.46 14" /><path d="M21.17 8H12" /><path d="M3.95 6.06 8.54 14" /></svg><span>Browsers</span>
           {browsers.list.length ? <span style={{ marginLeft: 'auto', minWidth: 22, height: 22, padding: '0 7px', boxSizing: 'border-box', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', borderRadius: 11, fontSize: 12, fontWeight: 500, color: T.mute, background: 'color-mix(in srgb, var(--foreground) 7%, transparent)', fontVariantNumeric: 'tabular-nums' }}>{browsers.list.length}</span> : null}
-        </div>
-        <div className={'ca-row' + (accOpen ? ' on' : '')} onClick={() => { setBrOpen(false); setAccOpen(true); ctx.ipc.send('claude-check', { profile: curProf }) }} style={{ ...navRow, background: accOpen ? 'var(--muted)' : undefined, fontWeight: accOpen ? 600 : undefined }}>
-          <svg {...svgProps(18)}><circle cx="12" cy="8" r="4" /><path d="M4 21a8 8 0 0 1 16 0" /></svg><span>Accounts</span>
-          {(() => {
-            // the account agents run under, as a small avatar: shown once there is more than one account to tell apart
-            if (!cprof.list.length) return null
-            const nm = curProf === 'default' ? (cprof.dflt && cprof.dflt.email) || 'Account' : (cprof.list.find((x) => x.id === curProf) || {}).name || 'Account'
-            return <Tooltip title={'Active: ' + nm}><span style={{ marginLeft: 'auto', display: 'inline-flex' }}><AccAvatar x={{ id: curProf, name: nm }} size={22} /></span></Tooltip>
-          })()}
         </div>
       </div>
 
@@ -3867,9 +4325,12 @@ function Inner({ ctx }) {
             ...Object.entries(teams).sort((x, y) => ((x[1].order ?? 1e9) - (y[1].order ?? 1e9)) || ((x[1].created || 0) - (y[1].created || 0)))
               .map(([id, t]) => ({ id, team: t, list: people.filter((p) => p.team === id).sort(byOrder) })),
             { id: '_none', team: null, list: people.filter((p) => !p.team || !teams[p.team]).sort(byOrder) },
-          ].filter((g) => g.team || g.list.length)
+          ].filter((g) => g.team || g.list.length || draggingAgent)
           const items = groups.map((g) => ({ id: 'g:' + g.id, data: { kind: 'group', g }, children: folded[g.id] ? [] : g.list.map((p) => ({ id: 'a:' + p.cwd, data: { kind: 'agent', p, g } })) }))
           const onTree = (next) => {
+            // an agent dropped on the upper half of the "No team" title lands just above it: it belongs in that box
+            const at = next.findIndex((it, i) => it.id.startsWith('a:') && next[i + 1] && next[i + 1].id === 'g:_none')
+            if (at >= 0) next = next.filter((it, i) => i !== at).map((it) => (it.id === 'g:_none' ? { ...it, children: [next[at], ...(it.children || [])] } : it))
             // top level must be groups; agents dropped onto agents get flattened into that group
             if (next.some((it) => !it.id.startsWith('g:'))) return
             const flat = (arr) => arr.flatMap((it) => [it, ...flat(it.children || [])])
@@ -3898,11 +4359,11 @@ function Inner({ ctx }) {
             )
           }
           const renderAgent = (p, g) => {
-            const active = cur && cur.cwd === p.cwd && !brOpen && !accOpen
+            const active = cur && cur.cwd === p.cwd && !brOpen && !accOpen && !ccOpen
             const color = (g.team && g.team.color) || '#d97757'
             return (
               <ContextMenu menu={rowMenu(p)}>
-                <div className={'ca-row' + (active ? ' on' : '')} onClick={() => pick(p)} title={p.missing ? 'Folder no longer exists: ' + p.cwd : p.remote && p.offline ? 'Cannot connect to ' + p.remote : busyMap[p.cwd] && phases[p.cwd] ? phaseText(phases[p.cwd]) : ((p.profile && p.profile.description) || p.cwd)} style={{
+                <div className={'ca-row' + (active ? ' on' : '')} onPointerDown={(e) => pressRow(e, p)} title={p.missing ? 'Folder no longer exists: ' + p.cwd : p.remote && p.offline ? 'Cannot connect to ' + p.remote : busyMap[p.cwd] && phases[p.cwd] ? phaseText(phases[p.cwd]) : ((p.profile && p.profile.description) || p.cwd)} style={{
                   opacity: p.missing ? 0.5 : 1,
                   display: 'flex', alignItems: 'center', gap: 9, width: '100%', padding: '5px 8px', borderRadius: 9, cursor: 'pointer',
                   background: active ? tint(color, 0.26) : undefined,
@@ -3927,6 +4388,57 @@ function Inner({ ctx }) {
           <svg {...svgProps(18)}><circle cx="9" cy="8" r="3" /><circle cx="17" cy="9.5" r="2.3" /><path d="M3.5 19c.6-3.2 2.8-5 5.5-5s4.9 1.8 5.5 5M15 14.2c2.6-.4 4.8 1.2 5.5 4.3" /></svg><span>New team</span>
         </div>
       </div>
+
+      {cprof.dflt ? (() => {
+        // the account every local agent runs under: its avatar, name and plan; a click lists the accounts to switch to
+        const short = (x) => (x.id === 'default' ? (x.email || '').split('@')[0] || 'Account' : x.name)
+        const all = [{ id: 'default', ...cprof.dflt }, ...cprof.list]
+        const act = all.find((x) => x.id === curProf) || all[0]
+        const nm = short(act)
+        return (
+          <div style={{ flexShrink: 0, borderTop: '1px solid ' + T.border, background: 'var(--background)' }}>
+            <style>{'.ca-foot:hover,.ca-foot[aria-expanded=true]{background:var(--muted)!important}.ca-foot:focus-visible,.ca-update:focus-visible{outline:2px solid #2563eb;outline-offset:1px}.ca-spin{width:12px;height:12px;flex-shrink:0;border-radius:50%;border:2px solid var(--border);border-top-color:#d97706;animation:ca-rot .8s linear infinite}@keyframes ca-rot{to{transform:rotate(360deg)}}'}</style>
+            {(() => {
+              const busy = !!(ccRun && ccRun.running) || !!(cc && cc.updating)
+              const failed = !busy && !!(ccRun && ccRun.error)
+              if (ccOpen || !(busy || failed || (cc && cc.available))) return null
+              const tone = failed ? { color: '#b42318', border: '1px solid rgba(180,35,24,.35)', background: 'rgba(180,35,24,.08)' } : { color: '#b45309', border: '1px solid rgba(217,119,6,.35)', background: 'rgba(217,119,6,.1)' }
+              return (
+                <button type="button" className="ca-update" onClick={() => { openSettings(); if (!busy && !failed) ctx.ipc.send('claude-update-run', {}) }} style={{ display: 'flex', alignItems: 'center', gap: 7, width: 'calc(100% - 16px)', margin: '6px 8px 0', padding: '5px 9px', borderRadius: 8, cursor: 'pointer', font: 'inherit', fontSize: 12, textAlign: 'left', ...tone }}>
+                  {busy ? <span className="ca-spin" aria-hidden /> : <svg {...svgProps(13)} style={{ flexShrink: 0 }}><path d="M12 3v12" /><path d="m7 10 5 5 5-5" /><path d="M5 20h14" /></svg>}
+                  <span style={{ flex: 1, minWidth: 0, ...ellipsis }}>{busy ? 'Updating Claude Code…' : failed ? 'Claude Code update failed' : 'Claude Code ' + cc.latest}</span>
+                  {busy ? null : <span style={{ flexShrink: 0, fontWeight: 600 }}>{failed ? 'Details' : 'Update'}</span>}
+                </button>
+              )
+            })()}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '5px 8px 6px' }}>
+            <Dropdown trigger={['click']} placement="topLeft" menu={{
+              items: [
+                ...all.map((x) => ({ key: 'use:' + x.id, disabled: x.loggedIn === false, label: <MenuRow label={<span style={{ display: 'flex', alignItems: 'center', gap: 8 }}><AccAvatar x={x} list={cprof.list} size={20} />{short(x) + (x.loggedIn === false ? ' (signed out)' : '')}</span>} right={x.id === curProf ? null : x.plan || ''} checked={x.id === curProf} /> })),
+                { type: 'divider' },
+                { key: 'manage', label: 'Manage accounts' },
+                { key: 'settings', label: <MenuRow label="Settings" right={cc && cc.available ? 'Update' : ''} /> },
+              ],
+              onClick: ({ key }) => {
+                if (key === 'settings') openSettings()
+                else if (key === 'manage') { setBrOpen(false); setCcOpen(false); setAccOpen(true); ctx.ipc.send('claude-profiles', { fresh: true }) }
+                else if (key.startsWith('use:') && key.slice(4) !== curProf) { ctx.ipc.send('claude-profile-use', { id: key.slice(4) }); message.success('Now using ' + short(all.find((x) => x.id === key.slice(4)) || act)) }
+              },
+            }}>
+              <button type="button" className="ca-foot" aria-label={'Claude account: ' + nm + '. Switch account'} style={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: 8, padding: '4px 6px', border: 0, borderRadius: 8, background: accOpen || ccOpen ? 'var(--muted)' : 'transparent', cursor: 'pointer', color: T.fg, textAlign: 'left', font: 'inherit' }}>
+                <AccAvatar x={act} list={cprof.list} size={22} />
+                <span style={{ minWidth: 0, flex: 1, display: 'flex', alignItems: 'baseline', gap: 6 }}>
+                  <span style={{ minWidth: 0, ...ellipsis, fontSize: 13, fontWeight: 500 }}>{nm}</span>
+                  {act.plan ? <span style={{ flexShrink: 0, fontSize: 12, color: T.mute }}>· {act.plan}</span> : null}
+                </span>
+                <svg {...svgProps(14)} style={{ flexShrink: 0, color: T.mute }}><path d="m6 9 6 6 6-6" /></svg>
+              </button>
+            </Dropdown>
+            <PlanUsage ctx={ctx} placement="topLeft" usage={planUsage && planUsage.by ? planUsage.by[curProf] || null : null} />
+            </div>
+          </div>
+        )
+      })() : null}
     </div>
   )
   const mainEl = (
@@ -4151,6 +4663,7 @@ function Inner({ ctx }) {
       </div>
     )
   }
+  const settingsPage = <SettingsPage ctx={ctx} settings={settings} cc={cc} run={ccRun} />
   const accountsPage = <ClaudeAccountsPage ctx={ctx} cprof={cprof} usage={(planUsage && planUsage.by) || {}} run={claudeRun} onSignIn={(id) => { setClaudeRun({ kind: 'login', profile: id, running: true, text: '', error: '' }); ctx.ipc.send('claude-fix', { kind: 'login', profile: id }) }} />
   const browsersPage = (
     <div style={{ height: '100%', overflowY: 'auto', background: T.bg }}>
@@ -4197,13 +4710,13 @@ function Inner({ ctx }) {
           onResize={(sizes) => { if (!modalOpen && sizes && sizes[0]) setSideW(Math.round(sizes[0])) }}
           onResizeEnd={(sizes) => { if (!modalOpen && sizes && sizes[0]) ctx.storage.set('sidebarWidth', String(Math.round(sizes[0]))) }}>
           <Splitter.Panel size={sideEff} min={200} max={360}>{sidebarEl}</Splitter.Panel>
-          <Splitter.Panel min={320}>{brOpen ? browsersPage : accOpen ? accountsPage : chatEl}</Splitter.Panel>
+          <Splitter.Panel min={320}>{brOpen ? browsersPage : accOpen ? accountsPage : ccOpen ? settingsPage : chatEl}</Splitter.Panel>
         </Splitter>
       )}
 
       <Modal open={flowBig && !!anat} centered width="calc(100vw - 48px)" title={'Anatomy · ' + (cur ? dName(cur) : '')} footer={null} onCancel={() => setFlowBig(false)}
         styles={{ body: { overflow: 'hidden' }, content: { overflow: 'hidden' } }}>
-        {flowBig && anat ? <div style={{ height: 'calc(100vh - 170px)', display: 'flex', flexDirection: 'column', gap: 8 }}><div style={{ flex: 1, minHeight: 0, position: 'relative', overflow: 'hidden' }}><AnatomyFlow anat={anat} off={cur ? cur.disabledTools : null} name={cur ? dName(cur) : 'Claude'} sub={labelOf(MODELS, model) + ' · ' + labelOf(EFFORTS, effort)} big phase={cur ? phases[cur.cwd] : null} onSelect={(l, a) => setFlowSel(l ? { ...l, anchor: a } : null)} selected={flowSel && flowSel.key} onPick={(k) => { setFlowBig(false); setAnatSub(k) }} />{selPanel}</div></div> : null}
+        {flowBig && anat ? <div style={{ height: 'calc(100vh - 170px)', display: 'flex', flexDirection: 'column', gap: 8 }}><div style={{ flex: 1, minHeight: 0, position: 'relative', overflow: 'hidden' }}><AnatomyFlow anat={anat} off={cur ? cur.disabledTools : null} name={cur ? dName(cur) : 'Claude'} sub={labelOf(ALL_MODELS, model) + ' · ' + labelOf(EFFORTS, effort)} big phase={cur ? phases[cur.cwd] : null} onSelect={(l, a) => setFlowSel(l ? { ...l, anchor: a } : null)} selected={flowSel && flowSel.key} onPick={(k) => { setFlowBig(false); setAnatSub(k) }} />{selPanel}</div></div> : null}
       </Modal>
 
       <Modal open={!!explorer} footer={null} maskClosable={false} width="100vw" onCancel={closeExplorer} title={cur ? (() => { const rt = explorer && explorer.solo ? explorer.active.slice(0, explorer.active.lastIndexOf('/')).replace(/^\/Users\/[^/]+/, '~') : !explorer || !explorer.root || explorer.root === cur.cwd ? dName(cur) : explorer.root.replace(/^\/Users\/[^/]+/, '~'); return (
@@ -4305,12 +4818,12 @@ function Inner({ ctx }) {
         )}
       </Modal>
 
-      <Modal open={!!teamDlg} width={640} title={teamDlg && teamDlg.id ? 'Edit team' : 'New team'} onCancel={() => { pendingAssign.current = null; setTeamDlg(null) }}
+      <Modal open={!!teamDlg} width={640} title={teamDlg && teamDlg.id ? 'Edit team' : 'New team'} onCancel={() => { setTeamDlg(null) }}
         footer={teamDlg ? (
           <div style={{ display: 'flex', gap: 8, width: '100%' }}>
             {teamDlg.id ? <Button danger onClick={() => Modal.confirm({ title: 'Delete team "' + teamDlg.name + '"?', content: 'The agents stay, they are only removed from the team.', okText: 'Delete', cancelText: 'Cancel', okButtonProps: { danger: true }, onOk: () => { ctx.ipc.send('team-delete', { id: teamDlg.id }); setTeamDlg(null) } })}>Delete team</Button> : null}
             <span style={{ flex: 1 }} />
-            <Button onClick={() => { pendingAssign.current = null; setTeamDlg(null) }}>Cancel</Button>
+            <Button onClick={() => { setTeamDlg(null) }}>Cancel</Button>
             <Button type="primary" disabled={!teamDlg.name.trim()} onClick={() => ctx.ipc.send('team-save', { id: teamDlg.id, name: teamDlg.name, brief: teamDlg.brief, color: teamDlg.color })}>Save</Button>
           </div>
         ) : null}>
@@ -4375,25 +4888,7 @@ function Inner({ ctx }) {
             ) : null}
             </>)}
           </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            <div style={{ fontWeight: 600, fontSize: 14 }}>Choose a host</div>
-            <div style={{ border: '1px solid ' + T.border, borderRadius: 12, padding: 4, maxHeight: 300, overflowY: 'auto' }}>
-              {sshHosts.map((h) => (
-                <div key={h.host} className="ca-row" onClick={() => pickSshHost(h.host)} style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '9px 10px', borderRadius: 8, cursor: 'pointer' }}>
-                  <svg {...svgProps(18)}><rect x="3.5" y="4.5" width="17" height="6" rx="1.5" /><rect x="3.5" y="13.5" width="17" height="6" rx="1.5" /><path d="M7 7.5h.01M7 16.5h.01" /></svg>
-                  <span style={{ fontSize: 14, fontWeight: 500 }}>{h.name}</span>
-                  <span style={{ ...ellipsis, fontSize: 12, color: T.mute, fontFamily: MONO, flex: 1, minWidth: 0 }}>{h.name !== h.host ? h.host : ''}</span>
-                  <Icon name="arrow-right" size={14} />
-                </div>
-              ))}
-              {!sshHosts.length ? <div style={{ padding: '8px 10px', fontSize: 13, color: T.mute }}>No SSH connections in Claude Desktop yet. Type a host below.</div> : null}
-            </div>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <div style={{ flex: 1, minWidth: 0 }}><Input value={sshOther} onChange={(e) => setSshOther(e.target.value)} onPressEnter={() => sshOther.trim() && pickSshHost(sshOther.trim())} placeholder="Other host: user@host or user@host:port" style={{ fontFamily: MONO }} /></div>
-              <Button disabled={!sshOther.trim()} onClick={() => pickSshHost(sshOther.trim())}>Connect</Button>
-            </div>
-            <div style={{ fontSize: 12, color: T.mute }}>Uses your SSH keys / ssh-agent (password logins are not supported).</div>
-          </div>
+          <SshHosts ctx={ctx} hosts={sshHosts} onPick={pickSshHost} copy={copy} />
         </div>
         ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12, paddingTop: 4 }}>
@@ -4439,6 +4934,7 @@ function Inner({ ctx }) {
               )}
             </div>
           </div>
+          {sshAdding && sshInstall ? <SshInstall text={sshInstall.text} label={'Installing Claude Code on ' + sshInstall.dest + ' (first time only)…'} /> : null}
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
             <Button onClick={() => setSshDlg(false)}>Cancel</Button>
             <Button type="primary" loading={sshAdding} disabled={!sshBrowse || !!sshBrowse.error || sshBusy || sshAdding} onClick={() => { setSshAdding(true); ctx.ipc.send('ssh-add', { dest: sshHost, dir: sshBrowse.dir }) }}>Select folder</Button>

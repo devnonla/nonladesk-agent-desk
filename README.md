@@ -89,6 +89,7 @@ Want to read the code first? `nonladesk show devnonla/nonladesk-agent-desk` down
 
 | | |
 |---|---|
+| 🖧 **SSH hosts** | In **Add SSH agent**: add a server (address, user, port, key), test the connection, trust a new server after checking its fingerprint, copy your public key or the `ssh-copy-id` command. Hosts from Claude Desktop are listed too. |
 | 🧑‍💻 **Agents per folder** | Local or SSH. Each keeps its Claude Code session, name, avatar and team. |
 | 💬 **Chat** | Tool calls, thinking and replies as they stream. Stop a run, clear the conversation, queue a message while it is busy (it waits in the chat, with Send now and Cancel) or send it right away (Claude reads it mid-turn). Model and effort are picked per agent. |
 | ✅ **Task list** | Claude Code's to-dos show as a card in the chat, ticking off as it works. |
@@ -98,9 +99,11 @@ Want to read the code first? `nonladesk show devnonla/nonladesk-agent-desk` down
 | 🌿 **Git changes** | Modified, added and untracked files of every repo in the folder. |
 | 📊 **Info** | Session stats: tokens, models and tool calls, and a **Remote Control** switch to drive the session from the Claude app on your phone. |
 | ▶️ **Dev servers** | Reads `.claude/launch.json` in the agent's folder: run and stop each server from the ▶ button in the header, its output in a dock tab, its `localhost` link one click away. Servers already running on their port are recognized. For an SSH agent, **Auto forward ports** tunnels each listening port to `localhost` on this Mac. |
-| 🔑 **Claude accounts** | Sign in to more than one Claude account. Each **profile** has its own login in a folder of its own, so agents can use different accounts at the same time. Pick the **active** account on the **Accounts** page: every local agent uses it from its next message, and the plan usage ring follows it. Your own Claude Code login is never changed; sessions, skills and settings are shared with it. |
+| ⬆️ **Claude Code updates** | **Settings** in the account menu (bottom of the sidebar) shows the installed version and has an **Update** button that runs `claude update`. When a newer version is out, a notice appears above the account; clicking it runs the update. |
+| 🔑 **Claude accounts** | Sign in to more than one Claude account. Each **profile** has its own login in a folder of its own, so switching never signs you out. Pick the **active** account from the account button at the bottom of the sidebar (**Manage accounts** opens the page): every local agent uses it from its next message, and the plan usage ring follows it. Your own Claude Code login is never changed; sessions, skills and settings are shared with it. |
 | 🌐 **Browsers** | Make Chrome profiles, each with its own logins, kept apart from your everyday Chrome. Add one or more to an agent in its **Info** tab; it drives them with 18 browser tools shaped like Claude in Chrome's (list its profiles, open pages, click, type, read, screenshot, upload, record a GIF), from local and SSH agents. See each profile's tabs, memory, uptime and whether it is signed in to Google; idle ones, and ones with no tab left, close on their own. |
-| 📈 **Plan usage** | A ring next to the model picker shows your plan's 5-hour and weekly limits, from the latest chat turn. |
+| 🧠 **Context** | A meter next to the model picker shows how full the agent's context window is. Its card lists what fills it (messages, tools, skills, memory), sets **Auto-compact at** for that session and has **Compact session**. The default for all sessions is in **Settings**. |
+| 📈 **Plan usage** | A ring at the bottom of the sidebar shows your plan's 5-hour and weekly limits, from the latest chat turn. |
 | 🔍 **Anatomy** | Skills, MCP servers, memory, subagents, tools and the system prompt, plus a flow map. Tools can be turned off per agent. |
 | 👥 **Teams** | Group agents and give a team a shared brief, like a `CLAUDE.md` for all of them. |
 
@@ -134,7 +137,7 @@ Your agent learns how mini apps work from `nonladesk guide`, then checks and rel
 3. Type a message. Claude Code works in that folder; switch agents any time, the others keep going.
 4. Open the side panel (top right) for **Info**, **Files**, **Anatomy** and **Git changes**.
 5. To let agents use a browser, open **Browsers** in the sidebar and click **Add browser**. To log in to the sites they need, click **Open browser** and log in yourself in that Chrome window. Then open an agent's **Info** tab and **Add browser** for each profile it may use. Its next messages get the browser tools, and it names the profile in every call; an agent with no profile has no browser.
-6. To use another Claude account, open **Accounts** in the sidebar and click **Add account**, name it and sign in in the browser window that opens. Then click **Use this account** on it; agents on this Mac run under the active account from their next message.
+6. To use another Claude account, click the account button at the bottom of the sidebar, choose **Manage accounts** and click **Add account**, name it and sign in in the browser window that opens. Then click **Use this account** on it; agents on this Mac run under the active account from their next message.
 
 ## 🧰 Requirements
 
@@ -142,14 +145,15 @@ Your agent learns how mini apps work from `nonladesk guide`, then checks and rel
 - [Claude Code](https://claude.com/claude-code) (`claude`) installed and logged in on this Mac (looked up in the usual install places and on your login shell's `PATH`). If it is missing or not signed in, a banner at the top of the app says so and offers **Install** (Anthropic's own installer, `curl -fsSL https://claude.ai/install.sh | bash`) or **Sign in** (`claude auth login`).
 - `python3` on this Mac, for the embedded terminal and the **Sign in** button (it provides the PTY).
 - Optional, for **Browsers**: a recent Google Chrome on this Mac. Chromium, Edge and Brave are picked up when Chrome is missing, but are not tested.
-- For SSH agents: `ssh` access with keys or your SSH agent (no password prompts; `BatchMode`), and `claude` installed on the host. SSH agents log in to Claude with a token made by `claude setup-token`, which you paste once in **Add SSH agent → Claude login**; it is kept in the app's local storage and sent to the host only through ssh stdin.
+- For SSH agents: `ssh` access with keys or your SSH agent (no password prompts; `BatchMode`). A host without Claude Code gets it installed when you add the agent, with the official installer (`curl -fsSL https://claude.ai/install.sh | bash`, so the host needs `curl` and internet access). SSH agents log in to Claude with a token made by `claude setup-token`, which you paste once in **Add SSH agent → Claude login**; it is kept in the app's local storage and sent to the host only through ssh stdin.
 
 ## 🔒 What it touches
 
-- Runs `claude`, `git`, `ssh` and `python3` on this Mac, and `claude`, `git` and shell commands on your SSH hosts.
+- Runs `claude`, `git`, `ssh`, `ssh-keyscan` and `python3` on this Mac, and `claude`, `git` and shell commands on your SSH hosts.
 - Reads and writes files inside the folders you add, reads `~/.claude` (sessions, agents, skills, settings).
+- For SSH hosts: reads the public keys (`~/.ssh/*.pub`, never a private key) and, only when you click **Trust this server**, adds that server's key to `~/.ssh/known_hosts`. Your `~/.ssh/config` is not changed.
 - Keeps SSH connection sockets and pasted images in `~/.nonla-desk/agent-desk/`, and pasted images for remote agents in `~/.nonla-agent-desk/pastes` on the host.
-- Network: loads Monaco, xterm and UI libraries from `cdn.jsdelivr.net`, and the Browsers page loads tab favicons from the sites those tabs are on. The **Install** button of the missing-Claude-Code banner downloads and runs Anthropic's installer from `claude.ai`, only when you click it. The browser goes wherever an agent or you take it. With **Remote Control** on, Claude Code connects the session to Anthropic so your phone can reach it. Everything else stays between this Mac, your SSH hosts and Claude Code itself.
+- Network: loads Monaco, xterm and UI libraries from `cdn.jsdelivr.net`, looks up the latest Claude Code version at `registry.npmjs.org` (a plain GET, nothing about you is sent), and the Browsers page loads tab favicons from the sites those tabs are on. The **Install** button of the missing-Claude-Code banner downloads and runs Anthropic's installer from `claude.ai`, only when you click it. The browser goes wherever an agent or you take it. With **Remote Control** on, Claude Code connects the session to Anthropic so your phone can reach it. Everything else stays between this Mac, your SSH hosts and Claude Code itself.
 
 ### Claude accounts
 

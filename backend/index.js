@@ -150,13 +150,18 @@ module.exports = async function setup(ctx) {
   const RTOKEN = 'IFS= read -r T; if [ -n "$T" ]; then export CLAUDE_CODE_OAUTH_TOKEN="$T"; fi; unset T; '
   const pushToken = (p) => { try { p.stdin.on('error', () => {}); p.stdin.end(claudeToken + '\n') } catch (e) {} }
   const RCLAUDE_RUN = RCLAUDE + '[ -n "$C" ] || { echo "Claude Code is not installed on this host. Install it there: curl -fsSL https://claude.ai/install.sh | bash" >&2; exit 127; }; exec "$C" '
+  // SSH hosts added in the app (name, address, user, port, key). A connection is still `user@host[:port]`; a chosen key is added as -i.
+  let myHosts = []
+  const hostsLoaded = Promise.resolve(ctx.storage.get('sshHosts')).then((v) => { myHosts = JSON.parse(v || '[]') }).catch(() => {})
+  const hostDest = (h) => (h.user ? h.user + '@' : '') + h.hostname + (h.port && h.port !== 22 ? ':' + h.port : '')
+  const hostOpts = (dest) => { const h = myHosts.find((x) => hostDest(x) === dest); return h && h.key ? ['-i', h.key, '-o', 'IdentitiesOnly=yes'] : [] }
   // only short sshExec calls may start the shared master (ControlMaster=auto); long runs and the PTY reuse it when it exists (=no)
   const sshArgs = (dest, tty, master) => {
     const m = /^(.*):(\d+)$/.exec(dest)
     const a = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4',
       '-o', 'ControlMaster=' + (master ? 'auto' : 'no'), '-o', 'ControlPath=' + path.join(sshDir, '%C'), '-o', 'ControlPersist=10m', '-o', 'Compression=yes']
     if (m) a.push('-p', m[2])
-    a.push(tty ? '-tt' : '-T', '--', m ? m[1] : dest)
+    a.push(...hostOpts(dest), tty ? '-tt' : '-T', '--', m ? m[1] : dest)
     return a
   }
   const sshCmd = (dest, script, tty, master) => [...sshArgs(dest, tty, master), 'sh -c ' + q(script)]
@@ -181,6 +186,7 @@ module.exports = async function setup(ctx) {
   })
   // run a script on the host: { code, out: Buffer, err }. code 255 = ssh itself failed (host down, auth…)
   const sshExec = async (dest, script, opts) => {
+    await hostsLoaded // a host's key must be known before connecting
     const release = await sshSlot(dest)
     try { return await sshExec1(dest, script, opts) } finally { release() }
   }
@@ -201,7 +207,7 @@ module.exports = async function setup(ctx) {
     p.stdin.on('error', () => {})
     if (input != null) p.stdin.end(input); else p.stdin.end()
   })
-  const sshFail = (r, dest) => (r.code === 255 ? 'Cannot reach ' + dest + (r.err ? ': ' + r.err.split('\n').pop() : '') : (r.err || 'exit ' + r.code))
+  const sshFail = (r, dest) => (r.code === 255 ? 'Cannot reach ' + dest + (r.err ? ': ' + r.err.split('\n').pop() : '') + (/Host key verification failed|Permission denied/.test(r.err || '') ? '. Open Add SSH agent and use Test connection on this host.' : '') : (r.err || 'exit ' + r.code))
   // Claude Code keeps sessions in ~/.claude/projects/<cwd with every non-alphanumeric char as "-">/<id>.jsonl on that host
   const rSessFile = (rpath, id) => '"$HOME/.claude/projects/' + rpath.replace(/[^a-zA-Z0-9]/g, '-') + '/' + String(id).replace(/[^a-zA-Z0-9-]/g, '') + '.jsonl"'
   const MTIME = (f) => '(stat -c %Y ' + f + ' 2>/dev/null || stat -f %m ' + f + ')'
@@ -524,7 +530,8 @@ module.exports = async function setup(ctx) {
   ctx.ipc.on('plan-usage', () => { sendPlanUsage(); Promise.all(['default', ...cfgProfiles.map((p) => p.id)].map(loadPlanName)).then(sendPlanUsage) })
   const enc = (cwd) => cwd.replace(/[^a-zA-Z0-9]/g, '-')
   const MODES = ['bypassPermissions', 'acceptEdits', 'auto', 'plan']
-  const MODELS = ['opus', 'fable', 'sonnet', 'haiku']
+  // the aliases mean the newest of each family; the full ids are the older models under "More models"
+  const MODELS = ['opus', 'fable', 'sonnet', 'haiku', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-fable-5-1', 'claude-haiku-4-5', 'claude-sonnet-5', 'claude-opus-5', 'claude-fable-5', 'claude-opus-4-8', 'claude-opus-4-7', 'claude-opus-4-6']
   const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
   const IDLE_MS = 5 * 60 * 1000 // a process with no turn and no background task is closed after this (the next message starts a new one)
   let ctlSeq = 0
@@ -591,6 +598,7 @@ module.exports = async function setup(ctx) {
     loadSession({ cwd: L.cwd, id, force: true })
     pushPeople()
     armIdle(id, L)
+    if (!L.closed) askContext(id, L)
   }
   const startLive = ({ id, cwd, create, name, mode, model, effort, extra }, sig) => {
     const bin = claudeBin()
@@ -612,7 +620,7 @@ module.exports = async function setup(ctx) {
         env: claudeEnv({ CLAUDE_CODE_ENABLE_TODO_TOOLS: '1', ...cfgEnv(cwd) }),
         stdio: ['pipe', 'pipe', 'pipe'],
       })
-    const L = { p, cwd, sig, mode, model, tasks: [], idle: null, poll: null, closed: false, ended: false, replies: {}, toolIn: {}, taskTool: {} }
+    const L = { p, cwd, sig, mode, model, window: windowOf(extra), tasks: [], idle: null, poll: null, closed: false, ended: false, replies: {}, toolIn: {}, taskTool: {} }
     L.exited = new Promise((resolve) => { L.done = resolve })
     live[id] = L
     running.add(id)
@@ -634,6 +642,7 @@ module.exports = async function setup(ctx) {
         let d
         try { d = JSON.parse(line) } catch (e) { continue }
         if (d.type === 'system') {
+          if (d.subtype === 'compact_boundary') noteCompaction(id)
           if (d.subtype === 'init') { turnStart(id, L); lastPhase = 'claude'; phase('claude', 'reading message') }
           else if (d.subtype === 'bridge_state' && d.state === 'failed' && L.rc) {
             L.rc = null
@@ -907,6 +916,7 @@ module.exports = async function setup(ctx) {
   ctx.ipc.on('send', ({ project, id, cwd, text }) => { if (text && (!running.has(id) || live[id])) run({ id, cwd, text }) })
 
   const getPeople = async () => {
+    await Promise.all([hostsLoaded, windowLoaded]) // every launch of claude or ssh reads the agents first
     let store = {}
     try { store = JSON.parse((await ctx.storage.get('people')) || '{}') } catch (e) {}
     // drop agents left over from the old, removed SSH feature (current SSH agents carry `ssh: 1`)
@@ -934,6 +944,7 @@ module.exports = async function setup(ctx) {
         let t = ''
         if (typeof c === 'string') t = c
         else if (Array.isArray(c)) { const x = c.find((y) => y.type === 'text'); if (x) t = x.text }
+        if (/^\s*<(command-(name|message|args)|local-command-)/.test(t)) continue // a slash command, not something said: show the message before it
         t = clean(t).replace(/[#*`>_\-]+/g, ' ').replace(/\s+/g, ' ').trim()
         if (t) return { text: (o.type === 'user' ? 'You: ' : '') + t.slice(0, 100), ts: st.mtimeMs }
       }
@@ -1040,6 +1051,15 @@ module.exports = async function setup(ctx) {
   })
   // Tools the user switched off for this agent: passed as --disallowedTools on every run (chat, terminal, SSH)
   const offArgs = (s) => (s && Array.isArray(s.disabledTools) && s.disabledTools.length ? ['--disallowedTools', s.disabledTools.join(',')] : [])
+  // "Auto-compact at" (tokens): the default from Settings, unless the agent's current session has its own (store[cwd].compactWindow:
+  // a number, or 'auto'; /clear drops it). Auto = no flag, Claude Code's own window for the model.
+  // (never `await` here: a message sent before every handler is registered is lost, and the window asks as soon as it loads)
+  let defaultWindow = 0
+  const windowLoaded = Promise.resolve(ctx.storage.get('compactWindow')).then((v) => { defaultWindow = Number(v) || 0 }).catch(() => {})
+  const windowOk = (n) => Number.isInteger(n) && n >= 100000 && n <= 1000000
+  const effWindow = (s) => { const own = s && s.compactWindow; return own === 'auto' ? 0 : Number(own) || defaultWindow }
+  const windowArgs = (s) => (effWindow(s) ? ['--settings', JSON.stringify({ autoCompactWindow: effWindow(s) })] : [])
+  const windowOf = (args) => { const i = (args || []).indexOf('--settings'); return i >= 0 ? JSON.parse(args[i + 1]).autoCompactWindow || 0 : 0 }
   ctx.ipc.on('tool-toggle', async ({ cwd, tools, off }) => {
     const store = await getPeople()
     if (!store[cwd]) return
@@ -1082,7 +1102,117 @@ module.exports = async function setup(ctx) {
     for (const c of cfg.configs || []) { const h = destOk(c && c.sshHost); if (h && !out.some((x) => x.host === h)) out.push({ name: c.name || h, host: h }) }
     return out
   }
-  ctx.ipc.on('ssh-hosts', () => ctx.ipc.send('ssh-hosts', desktopHosts()))
+  // ── Managing hosts: the app's own list (editable) first, then Claude Desktop's (read only) ──
+  const agentsOn = (people, dest) => Object.keys(people).filter((c) => { const r = remoteOf(c); return r && r.dest === dest }).length
+  const sendHosts = async () => {
+    const people = await getPeople()
+    const mine = myHosts.map((h) => ({ ...h, host: hostDest(h), mine: true, agents: agentsOn(people, hostDest(h)) }))
+    ctx.ipc.send('ssh-hosts', [...mine, ...desktopHosts().filter((d) => !mine.some((m) => m.host === d.host))])
+  }
+  ctx.ipc.on('ssh-hosts', () => sendHosts())
+  // a destination that was typed and connected is kept in the list (it can be renamed, given a key, or removed there)
+  const remember = async (dest) => {
+    await hostsLoaded
+    const m = /^(?:([^@]+)@)?([^@:]+)(?::(\d+))?$/.exec(dest)
+    if (!m) return
+    const h = { id: 'h' + ctx.crypto.randomUUID().slice(0, 8), name: m[2], hostname: m[2], user: m[1] || '', port: Number(m[3]) || 22, key: '' }
+    if (myHosts.some((x) => hostDest(x) === hostDest(h)) || desktopHosts().some((x) => x.host === dest)) return
+    myHosts = [...myHosts, h]
+    await ctx.storage.set('sshHosts', JSON.stringify(myHosts))
+    await sendHosts()
+  }
+  // hosts that agents already use are added once, so they show too (a later Remove stays removed)
+  ;(async () => {
+    if (await ctx.storage.get('sshHostsSeeded')) return
+    for (const cwd of Object.keys(await getPeople())) { const r = remoteOf(cwd); if (r) await remember(r.dest) }
+    await ctx.storage.set('sshHostsSeeded', '1')
+  })().catch(() => {})
+  // private keys in ~/.ssh that have a .pub next to them; only the public half is ever read
+  const sshHome = path.join(ctx.homePath, '.ssh')
+  const sshKeys = () => {
+    try {
+      return fs.readdirSync(sshHome).filter((f) => f.endsWith('.pub')).map((f) => path.join(sshHome, f.slice(0, -4))).filter((k) => fs.existsSync(k))
+        .map((k) => ({ path: k, name: path.basename(k), pub: fs.readFileSync(k + '.pub', 'utf8').trim().slice(0, 2000) }))
+    } catch (e) { return [] }
+  }
+  ctx.ipc.on('ssh-keys', () => ctx.ipc.send('ssh-keys', sshKeys()))
+  const HOSTNAME_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/
+  const saveHosts = () => ctx.storage.set('sshHosts', JSON.stringify(myHosts))
+  ctx.ipc.on('ssh-host-save', async ({ id, name, hostname, user, port, key }) => {
+    const fail = (error) => ctx.ipc.send('ssh-host-saved', { error })
+    hostname = String(hostname || '').trim()
+    user = String(user || '').trim()
+    port = Number(port) || 22
+    if (!HOSTNAME_RE.test(hostname)) return fail('Enter a host name or IP address')
+    if (user && !HOSTNAME_RE.test(user)) return fail('The user name has characters ssh does not accept')
+    if (!(Number.isInteger(port) && port >= 1 && port <= 65535)) return fail('The port is a number from 1 to 65535')
+    if (key && !sshKeys().some((k) => k.path === key)) return fail('That key is not in ~/.ssh')
+    const old = myHosts.find((x) => x.id === id)
+    const h = { id: old ? old.id : 'h' + ctx.crypto.randomUUID().slice(0, 8), name: String(name || '').trim().slice(0, 60) || hostname, hostname, user, port, key: key || '' }
+    const people = await getPeople()
+    const used = old ? agentsOn(people, hostDest(old)) : 0
+    // agents are stored by address: changing it under them would leave them pointing nowhere
+    if (old && used && hostDest(old) !== hostDest(h)) return fail(used + (used === 1 ? ' agent uses' : ' agents use') + ' the old address. Remove them first, or add this as a new host.')
+    if (myHosts.some((x) => x.id !== h.id && hostDest(x) === hostDest(h))) return fail('This address is already in the list')
+    myHosts = old ? myHosts.map((x) => (x.id === h.id ? h : x)) : [...myHosts, h]
+    await saveHosts()
+    ctx.ipc.send('ssh-host-saved', { id: h.id, host: hostDest(h) })
+    sendHosts()
+  })
+  ctx.ipc.on('ssh-host-remove', async ({ id }) => {
+    await hostsLoaded
+    myHosts = myHosts.filter((x) => x.id !== id)
+    await saveHosts()
+    sendHosts()
+  })
+  const local = (cmd, args) => new Promise((resolve) => ctx.childProcess.execFile(cmd, args, { cwd: ctx.homePath, env: claudeEnv(), timeout: 25000, maxBuffer: 1 << 20 },
+    (e, out, err) => resolve({ code: e ? (typeof e.code === 'number' ? e.code : 1) : 0, out: String(out || ''), err: String(err || (e && e.message) || '') })))
+  const splitDest = (dest) => { const m = /^(.*):(\d+)$/.exec(dest); return { to: m ? m[1] : dest, port: m ? ['-p', m[2]] : [] } }
+  // the server's public host keys, as known_hosts lines, with the fingerprints ssh would show. `ssh -G` resolves a config alias first
+  const scanHost = async (dest) => {
+    const { to, port } = splitDest(dest)
+    const g = await local('ssh', ['-G', ...port, '--', to])
+    const opt = (k) => (new RegExp('^' + k + ' (.+)$', 'm').exec(g.out) || [])[1] || ''
+    if (!opt('hostname')) return []
+    const s = await local('ssh-keyscan', ['-T', '8', '-p', opt('port') || '22', '-t', 'ed25519,ecdsa,rsa', opt('hostname')])
+    return s.out.split('\n').filter((l) => l && !l.startsWith('#')).map((line) => {
+      const [, type, blob] = line.split(' ')
+      return { line, type, print: 'SHA256:' + ctx.crypto.createHash('sha256').update(Buffer.from(blob || '', 'base64')).digest('base64').replace(/=+$/, '') }
+    })
+  }
+  // a fresh connection (no shared master), so the answer is about the settings as they are now
+  const testHost = async (dest) => {
+    const { to, port } = splitDest(dest)
+    const r = await local('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ControlMaster=no', '-o', 'ControlPath=none', ...hostOpts(dest), ...port, '-T', '--', to,
+      'sh -c ' + q(RCLAUDE + 'echo AD_OK; [ -n "$C" ] && "$C" --version 2>/dev/null | head -1; true')])
+    if (/^AD_OK$/m.test(r.out)) return { dest, ok: true, claude: (/(\d+\.\d+\.\d+)/.exec(r.out) || [])[1] || '' }
+    const last = r.err.trim().split('\n').pop() || 'ssh exit ' + r.code
+    if (/REMOTE HOST IDENTIFICATION HAS CHANGED/.test(r.err)) return { dest, ok: false, error: 'The server key changed since the last connection. If the server was reinstalled, remove the old key in Terminal: ssh-keygen -R ' + to.replace(/^.*@/, '') }
+    if (/Host key verification failed/.test(r.err)) {
+      const keys = await scanHost(dest)
+      return keys.length ? { dest, ok: false, unknown: keys.map((k) => ({ type: k.type, print: k.print })) } : { dest, ok: false, error: 'This server is not trusted yet and its key could not be read. Connect once in Terminal: ssh ' + to }
+    }
+    if (/Permission denied/.test(r.err)) return { dest, ok: false, denied: true, error: 'The server does not accept the key yet (permission denied)' }
+    return { dest, ok: false, error: last }
+  }
+  ctx.ipc.on('ssh-host-test', async ({ dest }) => {
+    await hostsLoaded
+    const d = destOk(dest)
+    ctx.ipc.send('ssh-host-tested', d ? await testHost(d) : { dest, ok: false, error: 'Invalid host. Use an ssh config alias or user@host[:port]' })
+  })
+  // "Trust this server": only the keys whose fingerprints were shown are written to known_hosts
+  ctx.ipc.on('ssh-host-trust', async ({ dest, prints }) => {
+    const d = destOk(dest)
+    if (!d) return
+    const add = (await scanHost(d)).filter((k) => (prints || []).includes(k.print))
+    if (!add.length) return ctx.ipc.send('ssh-host-tested', { dest: d, ok: false, error: 'The server answered with another key than the one shown. Nothing was saved.' })
+    const file = path.join(sshHome, 'known_hosts')
+    fs.mkdirSync(sshHome, { recursive: true, mode: 0o700 })
+    let had = ''
+    try { had = fs.readFileSync(file, 'utf8') } catch (e) {}
+    fs.appendFileSync(file, (had && !had.endsWith('\n') ? '\n' : '') + add.map((k) => k.line).join('\n') + '\n', { mode: 0o600 })
+    ctx.ipc.send('ssh-host-tested', await testHost(d))
+  })
   const tokenState = () => ctx.ipc.send('token-state', { set: !!claudeToken, hint: claudeToken ? '…' + claudeToken.slice(-4) : '' })
   ctx.ipc.on('token-get', tokenState)
   ctx.ipc.on('token-set', async ({ token }) => {
@@ -1160,6 +1290,59 @@ module.exports = async function setup(ctx) {
     const pick = (id) => { const s = acct[id] || {}; return { loggedIn: s.loggedIn === undefined ? null : s.loggedIn, email: s.email || '', plan: s.plan || '' } }
     ctx.ipc.send('claude-profiles', { active: cfgActiveId(), dflt: pick('default'), list: cfgProfiles.map((p) => ({ id: p.id, name: p.name, ...pick(p.id) })) })
   }
+  // ── Claude Code itself: which version is installed, which is the latest, and an Update button that runs `claude update`.
+  // The latest version comes from the public npm registry (the same release train as the native installer); nothing about the user is sent.
+  const ccInfo = { current: '', latest: '', checkedAt: 0, error: '', checking: false }
+  let ccProc = null
+  const verCmp = (a, b) => { const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number); for (let i = 0; i < 3; i++) { const d = (x[i] || 0) - (y[i] || 0); if (d) return d } return 0 }
+  const sendClaudeUpdate = () => ctx.ipc.send('claude-update', { current: ccInfo.current, latest: ccInfo.latest, available: !!(ccInfo.current && ccInfo.latest && verCmp(ccInfo.latest, ccInfo.current) > 0), checkedAt: ccInfo.checkedAt, error: ccInfo.error, checking: ccInfo.checking, updating: !!ccProc })
+  let ccPending = null
+  const ccCheck = () => ccPending || (ccPending = ccLook().finally(() => { ccPending = null }))
+  const ccLook = async () => {
+    ccInfo.checking = true; sendClaudeUpdate()
+    try {
+      ccInfo.current = await new Promise((resolve) => ctx.childProcess.execFile(claudeBin(), ['--version'], { cwd: ctx.homePath, env: claudeEnv(), timeout: 15000 }, (e, out) => resolve(e ? '' : (/(\d+\.\d+\.\d+)/.exec(String(out)) || [])[1] || '')))
+      try {
+        const r = await fetch('https://registry.npmjs.org/@anthropic-ai/claude-code/latest', { signal: AbortSignal.timeout(10000) })
+        const v = r.ok ? (await r.json()).version : ''
+        if (!/^\d+\.\d+\.\d+$/.test(v || '')) throw new Error('unexpected answer')
+        ccInfo.latest = v; ccInfo.error = ''; ccInfo.checkedAt = Date.now()
+      } catch (e) { ccInfo.error = 'Could not look up the latest version: ' + e.message }
+    } finally { ccInfo.checking = false; sendClaudeUpdate() }
+  }
+  ctx.ipc.on('claude-update-check', () => ccCheck())
+  ctx.ipc.on('claude-update-run', () => {
+    if (ccProc) return
+    let raw = ''
+    const from = ccInfo.current
+    console.log('claude update: starting with ' + claudeBin() + ', installed ' + (from || '?') + ', latest ' + (ccInfo.latest || '?'))
+    const p = ctx.childProcess.spawn(claudeBin(), ['update'], { cwd: ctx.homePath, env: claudeEnv(), stdio: ['ignore', 'pipe', 'pipe'] })
+    ccProc = p
+    const onOut = (c) => { raw = (raw + c.toString('utf8')).slice(-8000); ctx.ipc.send('claude-update-out', { text: raw.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '').trim() }) }
+    p.stdout.on('data', onOut); p.stderr.on('data', onOut)
+    let ended = false
+    const end = async (error) => {
+      if (ended) return
+      ended = true
+      // ccProc stays set until the version is read again, so the app never offers the same update in between
+      if (ccPending) await ccPending // a check that began before the update finished may hold the old version
+      await ccCheck()
+      ccProc = null
+      // exit 0 is not proof: say so when a newer version is out and the installed one did not move
+      if (!error && ccInfo.latest && ccInfo.current === from && verCmp(ccInfo.latest, ccInfo.current) > 0) error = 'claude update finished, but the version is still ' + ccInfo.current
+      console.log('claude update: ' + (error || 'now ' + ccInfo.current) + ' | ' + raw.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '').trim().slice(-600))
+      sendClaudeUpdate()
+      ctx.ipc.send('claude-update-done', { error: error || '', version: ccInfo.current })
+      sendClaudeStatus('default')
+    }
+    p.on('close', (code) => end(code ? 'The update stopped (exit ' + code + ')' : ''))
+    p.on('error', (e) => end(e.message))
+    ctx.ipc.send('claude-update-out', { text: '' })
+    sendClaudeUpdate()
+  })
+  // look once shortly after start and then every 6 hours, so the Claude Code row can show that an update is waiting
+  setTimeout(() => ccCheck().catch(() => {}), 8000)
+  ctx.setInterval(() => { ccCheck().catch(() => {}) }, 6 * 3600e3)
   ctx.ipc.on('claude-profiles', (d) => pushCfgProfiles(!!(d && d.fresh)))
   ctx.ipc.on('claude-profile-add', async ({ name }) => {
     const id = 'cp' + ctx.crypto.randomBytes(4).toString('hex')
@@ -1236,9 +1419,37 @@ module.exports = async function setup(ctx) {
     const res = await sshExec(d, 'cd ' + rq(dir || '~') + ' 2>/dev/null || { echo NODIR; exit 0; }; pwd; echo "$HOME"; ls -1ApL 2>/dev/null | grep "/$"; exit 0', { timeout: 20000 }) // grep exits 1 when there are no subfolders: an empty folder is still a valid pick
     if (res.code !== 0) return ctx.ipc.send('ssh-browse', { dest: d, error: sshFail(res, d) })
     const lines = res.out.toString('utf8').split('\n').filter(Boolean)
+    remember(d).catch(() => {})
     if (lines[0] === 'NODIR') return ctx.ipc.send('ssh-browse', { dest: d, dir, error: 'Folder not found on ' + d + ': ' + dir })
     ctx.ipc.send('ssh-browse', { dest: d, dir: lines[0], home: lines[1], dirs: lines.slice(2).map((x) => x.replace(/\/$/, '')).filter((x) => x !== '.git').slice(0, 2000) })
   })
+  // Like Claude Desktop, a host without Claude Code gets it installed: the official installer, run on the host over SSH
+  const installing = {} // dest -> the running install
+  const installClaude = (dest) => installing[dest] || (installing[dest] = new Promise((resolve) => {
+    const script = 'command -v curl >/dev/null || { echo "curl is not installed on this host"; exit 9; }; curl -fsSL https://claude.ai/install.sh | bash 2>&1; ' +
+      RCLAUDE + 'echo AD_VERSION; [ -n "$C" ] && "$C" --version 2>/dev/null | head -n 1'
+    let raw = '', over = false, p
+    const clean = () => raw.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '').replace(/\r/g, '\n').split('AD_VERSION')[0].replace(/\n{2,}/g, '\n').trim()
+    const end = (version, error) => {
+      if (over) return
+      over = true; clearTimeout(t)
+      ctx.ipc.send('ssh-install-done', { dest, version, error })
+      resolve({ version, error })
+    }
+    const t = setTimeout(() => { if (p) killHard(p); end('', 'The installation on ' + dest + ' took more than 6 minutes') }, 6 * 60000)
+    try { p = own(sshSpawn(dest, script)) } catch (e) { return end('', e.message) }
+    const onOut = (c) => { raw = (raw + c.toString('utf8')).slice(-6000); ctx.ipc.send('ssh-install-out', { dest, text: clean().slice(-2000) }) }
+    p.stdout.on('data', onOut); p.stderr.on('data', onOut)
+    p.stdin.on('error', () => {}); p.stdin.end()
+    p.on('error', (e) => end('', e.message))
+    p.on('close', () => {
+      const version = (/AD_VERSION\s+(\d+\.\d+\.\d+)/.exec(raw) || [])[1] || ''
+      end(version, version ? '' : 'Claude Code could not be installed on ' + dest + (clean() ? ': ' + clean().split('\n').pop() : ''))
+    })
+    ctx.ipc.send('ssh-install-out', { dest, text: '' })
+  }).finally(() => { delete installing[dest] }))
+  ctx.ipc.on('ssh-install', ({ dest }) => { const d = destOk(dest); if (d) installClaude(d) })
+
   ctx.ipc.on('ssh-add', async ({ dest, dir }) => {
     const d = destOk(dest)
     if (!d) return ctx.ipc.send('ssh-added', { error: 'Invalid host. Use an ssh config alias or user@host[:port]' })
@@ -1246,13 +1457,18 @@ module.exports = async function setup(ctx) {
     if (res.code !== 0) return ctx.ipc.send('ssh-added', { error: sshFail(res, d) })
     const lines = res.out.toString('utf8').split('\n').map((x) => x.trim()).filter(Boolean)
     if (lines[0] === 'NODIR') return ctx.ipc.send('ssh-added', { error: 'Folder not found on ' + d + ': ' + dir })
-    if (!lines[1] || lines[1] === 'NOCLAUDE') return ctx.ipc.send('ssh-added', { error: 'Claude Code is not installed on ' + d + ' . Open one SSH session to it in Claude Desktop (it installs its CLI there), or install Claude Code there, then try again.' })
+    if (!lines[1] || lines[1] === 'NOCLAUDE') {
+      const got = await installClaude(d)
+      if (got.error) return ctx.ipc.send('ssh-added', { error: got.error })
+      lines[1] = got.version
+    }
     const cwd = 'ssh://' + d + lines[0]
     const store = await getPeople()
     store[cwd] = { ...(store[cwd] || { sessionId: null, name: null }), ssh: 1 }
     await ctx.storage.set('people', JSON.stringify(store))
     delete remoteInfo[cwd]
     ctx.ipc.send('ssh-added', { cwd, version: lines[1] })
+    remember(d).catch(() => {})
     pushPeople()
   })
   ctx.ipc.on('add-folder', async () => {
@@ -1348,7 +1564,7 @@ module.exports = async function setup(ctx) {
     // the id is stored but Claude Code never wrote its file (empty terminal session, failed first run…): --resume would fail with
     // "No conversation found", so start it again under the same id instead
     if (!create && !(r ? /F/.test(rstate) : fs.existsSync(path.join(proj, enc(cwd), b.sessionId + '.jsonl')))) create = true
-    await run({ id: b.sessionId, cwd, text, create: create && !live[b.sessionId], name: b.name, mode, model, effort, extra: [...(await teamArgs(cwd)), ...offArgs(store[cwd]), ...(await browsers.mcpArgs(cwd, store))] })
+    await run({ id: b.sessionId, cwd, text, create: create && !live[b.sessionId], name: b.name, mode, model, effort, extra: [...(await teamArgs(cwd)), ...offArgs(store[cwd]), ...windowArgs(store[cwd]), ...(await browsers.mcpArgs(cwd, store))] })
   }
   ctx.ipc.on('chat-send', (d) => chatSend(d, false))
   // Remote Control (control the session from the Claude app on a phone, or claude.ai/code): a control request on the session's live process, like Claude Desktop's toggle
@@ -1371,7 +1587,7 @@ module.exports = async function setup(ctx) {
         if (running.has(id)) return done({ on: false, error: 'This session is running in Terminal or from before a reload. Try again when it has finished.' })
         const r = remoteOf(cwd)
         if (!r && !fs.existsSync(path.join(proj, enc(cwd), id + '.jsonl'))) return done({ on: false, error: 'Send the first message first: Remote Control needs a started session.' })
-        const extra = [...(await teamArgs(cwd)), ...offArgs(store[cwd]), ...(await browsers.mcpArgs(cwd, store))]
+        const extra = [...(await teamArgs(cwd)), ...offArgs(store[cwd]), ...windowArgs(store[cwd]), ...(await browsers.mcpArgs(cwd, store))]
         L = startLive({ id, cwd, create: false, mode, model, effort, extra }, JSON.stringify([effort || '', extra]))
         started = true
       }
@@ -1400,9 +1616,11 @@ module.exports = async function setup(ctx) {
     if (id && (busy.has(id) || (L && L.tasks.length))) { stopped.add(id); hardStop(id, cwd) }
     if (L) closeLive(id)
     store[cwd] = { ...b, sessionId: null, name: null }
+    delete store[cwd].compactWindow // it was for that session: the new one follows Settings
     await ctx.storage.set('people', JSON.stringify(store))
     pushPeople()
     ctx.ipc.send('chat-cleared', { cwd })
+    sendContext(cwd, { reset: true }) // a fresh session: drop the old session's numbers
   })
   ctx.ipc.on('chat-load', async ({ cwd }) => {
     const b = (await getPeople())[cwd]
@@ -1801,6 +2019,27 @@ module.exports = async function setup(ctx) {
   // ── Rename / delete from the file tree (Enter / Delete on a selected row). A rename never overwrites: an existing target is an error.
   // Delete on this Mac goes to the Trash (macOS `trash`, so Finder's Put Back works); on an SSH host it is rm -rf, after the user confirmed.
   const badName = (n) => !n || n === '.' || n === '..' || n.includes('/') || n.includes('\0')
+  // a new empty file in a folder (this Mac or an SSH host); never overwrites: a name that exists is an error
+  ctx.ipc.on('create-file', async ({ dir, name }) => {
+    const reply = (d) => ctx.ipc.send('file-created', { dir, name, ...d })
+    name = String(name || '').trim()
+    if (!dir || typeof dir !== 'string' || badName(name)) return reply({ error: 'Invalid name' })
+    const to = dir.replace(/\/$/, '') + '/' + name
+    const r = remoteOf(dir)
+    if (r) {
+      const t = r.path.replace(/\/$/, '') + '/' + name
+      const res = await sshExec(r.dest, 'd=' + q(r.path) + '; t=' + q(t) + '; [ -d "$d" ] || { echo NODIR; exit 0; }; if [ -e "$t" ] || [ -L "$t" ]; then echo EXISTS; else : > "$t" && echo OK; fi', { timeout: 30000 })
+      const o = res.out.toString().trim()
+      if (res.code !== 0 || o !== 'OK') return reply({ error: o === 'NODIR' ? 'Folder not found' : o === 'EXISTS' ? '"' + name + '" already exists' : res.code === 255 ? sshFail(res, r.dest) : String(res.err || o || 'Could not create the file').trim() })
+      return reply({ path: to, ok: true })
+    }
+    try {
+      if (!path.isAbsolute(dir)) throw new Error('Invalid path')
+      if (!fs.statSync(dir).isDirectory()) throw new Error('Not a folder')
+      fs.writeFileSync(to, '', { flag: 'wx' }) // wx: fails if it exists, also under another letter case on this disk
+      reply({ path: to, ok: true })
+    } catch (e) { reply({ error: e.code === 'EEXIST' ? '"' + name + '" already exists' : e.code === 'ENOENT' ? 'Folder not found' : String(e.message || e) }) }
+  })
   ctx.ipc.on('rename-path', async ({ path: p, name }) => {
     const reply = (d) => ctx.ipc.send('path-renamed', { path: p, ...d })
     name = String(name || '').trim()
@@ -2016,6 +2255,123 @@ module.exports = async function setup(ctx) {
     }
   })
 
+  // ── Context window, like Claude Desktop's Context card. The numbers are Claude Code's own (the get_context_usage control request,
+  // which costs no model call). Kept per session so the meter shows at once; a session with no running process is asked through a
+  // short-lived one that resumes it without writing anything (--no-session-persistence).
+  const ctxCache = {} // session id (or 'new:' + cwd before the first message) -> { at, window, model, compactedAt, data }
+  const ctxKey = (cwd, s) => (s && s.sessionId) || 'new:' + cwd
+  const ctxLoaded = Promise.resolve(ctx.storage.get('contextUsage')).then((v) => { try { const o = JSON.parse(v || '{}'); for (const k of Object.keys(o)) ctxCache[k] = { ...o[k], ...ctxCache[k] } } catch (e) {} }).catch(() => {})
+  const saveContextCache = async () => {
+    await ctxLoaded
+    const keep = Object.entries(ctxCache).sort((a, b) => (b[1].at || 0) - (a[1].at || 0)).slice(0, 40)
+    await ctx.storage.set('contextUsage', JSON.stringify(Object.fromEntries(keep)))
+  }
+  const slimContext = (d) => ({
+    totalTokens: d.totalTokens, maxTokens: d.maxTokens, percentage: d.percentage, model: d.model,
+    autoCompactThreshold: d.autoCompactThreshold, isAutoCompactEnabled: d.isAutoCompactEnabled,
+    categories: (d.categories || []).map((c) => ({ id: c.id || c.name, name: c.name, tokens: c.tokens, kind: c.kind || (c.isDeferred ? 'deferred' : 'used') })),
+    mcpTools: (d.mcpTools || []).map((t) => ({ name: t.name, tokens: t.tokens, loaded: t.isLoaded !== false })),
+    memoryFiles: (d.memoryFiles || []).map((f) => ({ name: f.path, tokens: f.tokens })),
+    skills: ((d.skills && d.skills.skillFrontmatter) || []).map((k) => ({ name: k.name, tokens: k.tokens })),
+    agents: (d.agents || []).map((x) => ({ name: x.agentType || x.name, tokens: x.tokens })),
+  })
+  const sendContext = async (cwd, more) => {
+    const s = (await getPeople())[cwd] || {}
+    const c = ctxCache[ctxKey(cwd, s)]
+    ctx.ipc.send('context-usage', { cwd, window: s.compactWindow || 'default', defaultWindow, started: !!s.sessionId, data: c ? c.data : null, compactedAt: (c && c.compactedAt) || 0, ...more })
+  }
+  const keepContext = (key, cwd, resp, model, window) => {
+    ctxCache[key] = { ...ctxCache[key], at: Date.now(), window, model: model || '', data: slimContext(resp) }
+    saveContextCache().catch(() => {})
+    sendContext(cwd)
+  }
+  const askContext = (id, L, done) => ctl(L, { subtype: 'get_context_usage' }, (resp, err) => {
+    if (resp && resp.categories) keepContext(id, L.cwd, resp, L.model, L.window)
+    else if (done) sendContext(L.cwd, { error: String(err || 'Claude Code did not report the context') })
+  }, 30000)
+  const noteCompaction = (id) => { ctxCache[id] = { ...ctxCache[id], compactedAt: Date.now() }; saveContextCache().catch(() => {}) }
+  const probing = {}
+  const probeContext = (cwd, model) => probing[cwd] || (probing[cwd] = (async () => {
+    const store = await getPeople()
+    const s = store[cwd] || {}
+    const id = s.sessionId
+    const r = remoteOf(cwd)
+    const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--no-session-persistence']
+    if (id && (r || fs.existsSync(path.join(proj, enc(cwd), id + '.jsonl')))) args.push('--resume', id)
+    if (MODELS.includes(model)) args.push('--model', model)
+    args.push(...(await teamArgs(cwd)), ...offArgs(s), ...windowArgs(s), ...(await browsers.mcpArgs(cwd, store)))
+    const p = own(r
+      ? sshSpawn(r.dest, RTOKEN + 'cd ' + q(r.path) + ' || exit 3; ' + RCLAUDE_RUN + args.map(qa).join(' '))
+      : ctx.childProcess.spawn(claudeBin(), args, { cwd: fs.existsSync(cwd) ? cwd : ctx.homePath, env: claudeEnv({ CLAUDE_CODE_ENABLE_TODO_TOOLS: '1', ...cfgEnv(cwd) }), stdio: ['pipe', 'pipe', 'pipe'] }))
+    const resp = await new Promise((resolve) => {
+      let buf = '', err = '', over = false
+      const end = (v, e) => { if (over) return; over = true; clearTimeout(t); resolve(v ? { v } : { e: e || err.trim().split('\n').pop() || 'Claude Code did not report the context' }) }
+      const t = setTimeout(() => end(null, 'No answer from Claude Code'), 60000)
+      p.stdout.on('data', (d) => {
+        buf += d.toString('utf8')
+        let i
+        while ((i = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, i); buf = buf.slice(i + 1)
+          try { const m = JSON.parse(line); if (m.type === 'control_response' && m.response) return end(m.response.subtype === 'success' ? m.response.response : null, m.response.error) } catch (e) {}
+        }
+      })
+      p.stderr.on('data', (d) => { err = (err + d).slice(-2000) })
+      p.stdin.on('error', () => {})
+      p.on('error', (e) => end(null, e.message))
+      p.on('close', () => end(null))
+      if (r) p.stdin.write(claudeToken + '\n')
+      p.stdin.write(JSON.stringify({ type: 'control_request', request_id: 'ctx', request: { subtype: 'get_context_usage' } }) + '\n')
+    })
+    killHard(p)
+    if (!(resp.v && resp.v.categories)) sendContext(cwd, { error: resp.e || 'Claude Code did not report the context' })
+    else keepContext(ctxKey(cwd, s), cwd, resp.v, model, effWindow(s))
+  })().catch((e) => sendContext(cwd, { error: String((e && e.message) || e) })).finally(() => { delete probing[cwd] }))
+  // the kept numbers still hold unless the model or the window changed, or the session was written to since (Terminal mode, another app)
+  const contextStale = (cwd, s, model) => {
+    const c = ctxCache[ctxKey(cwd, s)]
+    if (!c || !c.data || c.window !== effWindow(s) || c.model !== (model || '')) return true
+    if (!s.sessionId || remoteOf(cwd)) return Date.now() - c.at > 10 * 60 * 1000
+    try { return fs.statSync(path.join(proj, enc(cwd), s.sessionId + '.jsonl')).mtimeMs > c.at + 5000 } catch (e) { return false }
+  }
+  // open = the card is opened: bring the numbers up to date. Otherwise (the meter) the kept ones are enough.
+  ctx.ipc.on('context-usage', async ({ cwd, model, open }) => {
+    await ctxLoaded
+    const store = await getPeople()
+    if (!store[cwd]) return
+    const id = store[cwd].sessionId
+    const L = id && live[id]
+    await sendContext(cwd)
+    if (L && !L.closed) return askContext(id, L, open)
+    if (open && contextStale(cwd, store[cwd], model)) probeContext(cwd, model)
+  })
+  const sendSettings = () => ctx.ipc.send('settings', { compactWindow: defaultWindow })
+  ctx.ipc.on('settings-get', () => windowLoaded.then(sendSettings))
+  ctx.ipc.on('settings-set', async ({ compactWindow }) => {
+    await windowLoaded
+    if (compactWindow !== 0 && !windowOk(compactWindow)) return sendSettings()
+    defaultWindow = compactWindow
+    await ctx.storage.set('compactWindow', String(compactWindow))
+    // idle processes started with another window are closed, so the next message (and the card) use the new one
+    const store = await getPeople()
+    for (const [id, L] of Object.entries(live)) if (!L.closed && !busy.has(id) && !L.tasks.length && !L.rc && L.window !== effWindow(store[L.cwd])) closeLive(id)
+    sendSettings()
+  })
+  ctx.ipc.on('context-window', async ({ cwd, value, model }) => {
+    const store = await getPeople()
+    if (!store[cwd]) return
+    if (value !== 'default' && value !== 'auto' && !windowOk(value)) return
+    const next = { ...store[cwd] }
+    if (value === 'default') delete next.compactWindow
+    else next.compactWindow = value
+    store[cwd] = next
+    await ctx.storage.set('people', JSON.stringify(store))
+    const id = next.sessionId
+    const L = id && live[id]
+    // a start flag: an idle process is closed (the next message starts one with it), a working one gets it once it is idle
+    if (L && !busy.has(id) && !L.tasks.length && !L.rc) { closeLive(id); await waitExit(id, L) }
+    await sendContext(cwd)
+    probeContext(cwd, model)
+  })
   ctx.ipc.on('session-info', async ({ cwd }) => {
     const b = (await getPeople())[cwd]
     if (!b || !b.sessionId) return ctx.ipc.send('session-info', { cwd, none: true })
@@ -2158,7 +2514,7 @@ module.exports = async function setup(ctx) {
     if (live[b.sessionId] && !busy.has(b.sessionId) && !live[b.sessionId].tasks.length) await closeLive(b.sessionId)
     if (running.has(b.sessionId)) return ctx.ipc.send('term-exit', { cwd, error: live[b.sessionId] && !busy.has(b.sessionId) ? 'A background task of this session is still running in chat mode: stop it first, then open Terminal' : 'The session is running in chat mode, wait for the reply to finish, then open Terminal' })
     const bin = claudeBin()
-    args.push(...(await teamArgs(cwd)), ...offArgs(store[cwd]), ...(await browsers.mcpArgs(cwd, store)))
+    args.push(...(await teamArgs(cwd)), ...offArgs(store[cwd]), ...windowArgs(store[cwd]), ...(await browsers.mcpArgs(cwd, store)))
     const p = ctx.childProcess.spawn('python3', [ptyFile, fs.existsSync(cwd) ? cwd : ctx.homePath, bin, ...args], {
       env: claudeEnv({ ...cfgEnv(cwd), TERM: 'xterm-256color', COLORTERM: 'truecolor', COLORFGBG: light ? '0;15' : '15;0', PTY_COLS: String(cols || 100), PTY_ROWS: String(rows || 30) }),
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -2317,7 +2673,7 @@ module.exports = async function setup(ctx) {
     const args = ['-N', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4',
       '-o', 'ExitOnForwardFailure=yes', '-o', 'ControlMaster=no', '-o', 'ControlPath=none', '-L', '127.0.0.1:' + port + ':localhost:' + port]
     if (m) args.push('-p', m[2])
-    args.push('--', m ? m[1] : dest)
+    args.push(...hostOpts(dest), '--', m ? m[1] : dest)
     const t = tunnels[port] = { dest, state: 'starting', error: '', users: users || new Set() }
     let err = ''
     try { t.p = ctx.childProcess.spawn('ssh', args, { cwd: ctx.homePath, env: claudeEnv(), stdio: ['ignore', 'ignore', 'pipe'] }) } catch (e) { t.state = 'error'; t.error = e.message; t.retryAt = Date.now() + 30000; return }
@@ -3005,7 +3361,7 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
   const openConn = async (id, start) => {
     let b = await bridge(id)
     if (!b) { if (!start) return null; b = await launch(id) }
-    const B = { id, closed: false, seq: 0, pending: new Map(), sess: new Map(), tidOf: new Map(), logs: new Map(), net: new Map(), origin: new Map(), dialogWait: new Map() }
+    const B = { id, closed: false, seq: 0, pending: new Map(), sess: new Map(), tidOf: new Map(), logs: new Map(), net: new Map(), origin: new Map(), dialogWait: new Map(), agentUntil: new Map(), userDialog: new Map(), dismissed: new Map() }
     await new Promise((resolve, reject) => {
       const ws = new WebSocket('ws://127.0.0.1:' + b.port + '/ctl?token=' + b.token)
       B.ws = ws
@@ -3068,8 +3424,12 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
     } else if (m.method === 'Page.javascriptDialogOpening') {
       const w = B.dialogWait.get(tid)
       if (w) w(p)
-      else B.send('Page.handleJavaScriptDialog', { accept: p.type !== 'beforeunload' ? p.type === 'alert' : false }, m.sessionId).catch(() => {})
-    }
+      else if (Date.now() < (B.agentUntil.get(tid) || 0)) {
+        // the agent caused it: answer it so it is not stuck, and tell it
+        B.dismissed.set(tid, p)
+        B.send('Page.handleJavaScriptDialog', { accept: p.type === 'alert' }, m.sessionId).catch(() => {})
+      } else B.userDialog.set(tid, p) // the person's own click: the dialog stays for them to answer
+    } else if (m.method === 'Page.javascriptDialogClosed') B.userDialog.delete(tid)
   }
   const pages = async (B) => {
     const { targetInfos } = await B.send('Target.getTargets')
@@ -3382,6 +3742,10 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
     const list = await groupTabs(B, st)
     if (!list.some((x) => x.n === n)) throw new Error('Tab ' + tabId + ' is not in this session\'s tab group. Use tabs_context_mcp to get valid tab IDs.')
     const tid = tidByNum.get(n)
+    const open = B.userDialog.get(tid)
+    if (open) throw new Error('A ' + open.type + ' dialog is open on this tab ("' + String(open.message || '').slice(0, 120) + '"), waiting for the person at the computer. Ask them to answer it, then try again.')
+    B.agentUntil.set(tid, Infinity)
+    ;(st.touched || (st.touched = new Set())).add(tid)
     return { tid, n, s: await attach(B, tid) }
   }
   const waitLoad = async (B, s) => {
@@ -3887,6 +4251,21 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
   const tag = (name, a) => (name === 'computer' || name === 'javascript_tool' ? name + ':' + (a.action || '') : name)
   const PAGE_TOOLS = new Set(['computer', 'read_page', 'find', 'form_input', 'get_page_text', 'javascript_tool', 'read_console_messages', 'read_network_requests', 'resize_window', 'file_upload', 'upload_image', 'gif_creator'])
   const callTool = async (prof, st, name, a) => {
+    let res
+    try { res = await callOne(prof, st, name, a) }
+    finally {
+      const B = await connect(prof.id, false).catch(() => null)
+      for (const tid of (B && st.touched) || []) {
+        B.agentUntil.set(tid, Date.now() + 5000) // a dialog that follows a click a moment later is still the agent's
+        const d = B.dismissed.get(tid)
+        if (d && res && res.content) res.content.push(T('Note: the page opened a ' + d.type + ' dialog ("' + String(d.message || '').slice(0, 200) + '"), which was ' + (d.type === 'alert' ? 'accepted' : 'dismissed (Cancel)') + ' automatically.'))
+        B.dismissed.delete(tid)
+      }
+      if (st.touched) st.touched.clear()
+    }
+    return res
+  }
+  const callOne = async (prof, st, name, a) => {
     lastUse[prof.id] = Date.now()
     const B = await connect(prof.id, true)
     if (name === 'browser_batch') {
@@ -4033,7 +4412,7 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
     const args = ['-N', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4',
       '-o', 'ExitOnForwardFailure=yes', '-o', 'ControlMaster=no', '-o', 'ControlPath=none', '-R', '127.0.0.1:' + port + ':127.0.0.1:' + port]
     if (m) args.push('-p', m[2])
-    args.push('--', m ? m[1] : dest)
+    args.push(...hostOpts(dest), '--', m ? m[1] : dest)
     const n = rtun[dest] = { p: null, err: '' }
     try { n.p = ctx.childProcess.spawn('ssh', args, { cwd: ctx.homePath, env: claudeEnv(), stdio: ['ignore', 'ignore', 'pipe'] }) } catch (e) { n.err = e.message; return }
     n.p.stderr.on('data', (b) => { n.err = (n.err + b).slice(-1000) })
