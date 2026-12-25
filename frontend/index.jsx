@@ -703,90 +703,17 @@ function MonacoView({ path, content, original, dark, onEdit, onSave, readOnly, r
   return <div ref={wrap} style={{ width: '100%', height: '100%', position: 'relative' }}><div ref={box} style={{ position: 'absolute', inset: 0 }} /><div ref={diffBox} style={{ position: 'absolute', inset: 0, display: 'none' }} /></div>
 }
 
-// ── Embedded terminal running interactive `claude` (PTY lives in the backend) ──
+// ── Terminal helpers of the bottom shell dock (PTYs live in the backend) ──
 const b64bytes = (b64) => { const s = atob(b64); const a = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) a[i] = s.charCodeAt(i); return a }
-const TERM_THEMES = {
-  dark: {}, // filled below (Solarized Dark)
-  light: { background: '#ffffff', foreground: '#2b2f36', cursor: '#c8613f', selectionBackground: 'rgba(217,119,87,.28)',
-    black: '#2b2f36', red: '#c0392b', green: '#1e7e34', yellow: '#9a6700', blue: '#1f5fbf', magenta: '#8e44ad', cyan: '#0e7490', white: '#6b7280',
-    brightBlack: '#6b7280', brightRed: '#d9534f', brightGreen: '#28a745', brightYellow: '#b8860b', brightBlue: '#2f7de1', brightMagenta: '#a855c7', brightCyan: '#0891b2', brightWhite: '#9ca3af' },
-}
 // Powerline / Nerd Font glyphs (prompt separators, git icon) as a fallback font next to the normal monospace one
 try { const st = document.createElement('style'); st.textContent = "@font-face{font-family:'Symbols Nerd Font Mono';src:url(https://cdn.jsdelivr.net/gh/ryanoasis/nerd-fonts@v3.2.1/patched-fonts/NerdFontsSymbolsOnly/SymbolsNerdFontMono-Regular.ttf) format('truetype');font-display:swap}"; document.head.appendChild(st) } catch (e) {}
 // WebGL renderer: draws powerline arrows and box-drawing chars itself so they fill the whole cell (the DOM renderer uses font glyphs that leave gaps).
 // Falls back to the DOM renderer when WebGL is not available or its context is lost.
 const loadGl = (term) => { try { const gl = new WebglAddon(); gl.onContextLoss(() => { try { gl.dispose() } catch (e) {} }); term.loadAddon(gl) } catch (e) {} }
 // Terminal color scheme: Oh My Posh (ohmyposh.dev hero) — #151515 background, #e0def4 text, yellow / orange / blue / teal accents.
-const mk = (bg, fg, cur, sel, a) => ({ background: bg, foreground: fg, cursor: cur, cursorAccent: bg, selectionBackground: sel,
-  black: a[0], red: a[1], green: a[2], yellow: a[3], blue: a[4], magenta: a[5], cyan: a[6], white: a[7],
-  brightBlack: a[8], brightRed: a[9], brightGreen: a[10], brightYellow: a[11], brightBlue: a[12], brightMagenta: a[13], brightCyan: a[14], brightWhite: a[15] })
-Object.assign(TERM_THEMES.dark, mk('#151515', '#e0def4', '#e0def4', 'rgba(75,149,233,.35)',
-  ['#262b44', '#e5534b', '#59c9a5', '#f3ae35', '#4b95e9', '#c386f1', '#5ccfe6', '#e0def4', '#6b6f8a', '#ff6b6b', '#7ee0bf', '#ffc85c', '#6aaaf2', '#d6a4ff', '#8de3f0', '#ffffff']))
-const TERM_UI = { border: '#2b2b2b', tab: '#2b2b2b', mute: '#8b8b99', text: '#e0def4', accent: '#f3ae35' }
-function TermView({ ctx, cwd, onExit, light }) {
-  const box = useRefR(null)
-  const termRef = useRefR(null)
-  const ridRef = useRefR(null)
-  const startedAt = useRefR(0)
-  const lightRef = useRefR(light)
-  lightRef.current = light
-  useEffectR(() => { if (termRef.current) { termRef.current.options.theme = TERM_THEMES[light ? 'light' : 'dark']; termRef.current.options.minimumContrastRatio = light ? 5 : 1 } }, [light])
-  const [exited, setExited] = useStateR(null)
-  const [run, setRun] = useStateR(0)
-  useEffectR(() => {
-    setExited(null)
-    ridRef.current = null
-    const term = new Terminal({ fontFamily: "ui-monospace, SFMono-Regular, Menlo, 'Symbols Nerd Font Mono', monospace", fontSize: 13, lineHeight: 1.15, cursorBlink: true, allowProposedApi: true, scrollback: 5000,
-      theme: TERM_THEMES[light ? 'light' : 'dark'], minimumContrastRatio: light ? 5 : 1 })
-    termRef.current = term
-    // Answer color queries (OSC 10 = foreground, OSC 11 = background) so Claude Code's "auto" theme sees the real colors
-    const oscRgb = (hex) => { const n = parseInt(hex.slice(1), 16); const c = (v) => { const h = v.toString(16).padStart(2, '0'); return h + h }; return 'rgb:' + c(n >> 16) + '/' + c((n >> 8) & 255) + '/' + c(n & 255) }
-    const oscAnswer = (code, key) => term.parser.registerOscHandler(code, (data) => {
-      if (data === '?') ctx.ipc.send('term-input', { cwd, data: '\x1b]' + code + ';' + oscRgb(TERM_THEMES[lightRef.current ? 'light' : 'dark'][key]) + '\x1b\\' })
-      return true
-    })
-    const oscH = [oscAnswer(10, 'foreground'), oscAnswer(11, 'background')]
-    const fit = new FitAddon()
-    term.loadAddon(fit)
-    term.open(box.current)
-    loadGl(term)
-    try { fit.fit() } catch (e) {}
-    term.focus()
-    const offs = [
-      ctx.ipc.on('term-data', (d) => { if (d.cwd !== cwd) return; if (d.reset) term.reset(); if (d.b64) term.write(b64bytes(d.b64)) }),
-      ctx.ipc.on('term-state', (d) => { if (d.cwd === cwd && d.open && d.rid) { ridRef.current = d.rid; startedAt.current = Date.now() } }),
-      ctx.ipc.on('term-exit', (d) => {
-        if (d.cwd !== cwd) return
-        if (d.rid && d.rid !== ridRef.current) return // exit of an older terminal that was closed on purpose
-        onExit && onExit()
-        // Claude quit (e.g. /exit) or died: reconnect by itself; if it dies right away, stop and show why
-        if (!d.error && Date.now() - startedAt.current > 4000) { ridRef.current = null; setTimeout(() => setRun((n) => n + 1), 300) }
-        else setExited(d.error || ('Claude exited right after starting' + (d.code ? ' (code ' + d.code + ')' : '')))
-      }),
-    ]
-    const imeOff = attachImeFix(term, box.current)
-    const sub = term.onData((data) => ctx.ipc.send('term-input', { cwd, data }))
-    ctx.ipc.send('term-open', { cwd, cols: term.cols, rows: term.rows, light: !!light })
-    let t = null
-    const ro = new ResizeObserver(() => {
-      clearTimeout(t)
-      t = setTimeout(() => { try { fit.fit() } catch (e) {} ; ctx.ipc.send('term-resize', { cwd, cols: term.cols, rows: term.rows }) }, 80)
-    })
-    ro.observe(box.current)
-    return () => { offs.forEach((o) => o && o()); oscH.forEach((h) => h && h.dispose()); sub.dispose(); imeOff(); ro.disconnect(); clearTimeout(t); term.dispose() }
-  }, [cwd, run])
-  return (
-    <div style={{ position: 'relative', flex: 1, minHeight: 0, background: TERM_THEMES[light ? 'light' : 'dark'].background, padding: '6px 0 0 8px', overflow: 'hidden', borderTop: light ? '1px solid var(--border)' : 'none' }}>
-      <div ref={box} style={{ width: '100%', height: '100%' }} />
-      {exited ? (
-        <div style={{ position: 'absolute', left: 0, right: 0, bottom: 0, display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px', background: 'rgba(26,27,38,.92)', color: '#d7dae0', fontSize: 13, borderTop: '1px solid #33363c' }}>
-          <span style={{ flex: 1 }}>{exited}</span>
-          <button type="button" onClick={() => setRun((n) => n + 1)} style={{ border: 'none', borderRadius: 8, padding: '5px 12px', background: '#d97757', color: '#fff', cursor: 'pointer', fontFamily: 'inherit', fontSize: 13 }}>Run again</button>
-        </div>
-      ) : null}
-    </div>
-  )
-}
+const TERM_THEME = { background: '#151515', foreground: '#e0def4', cursor: '#e0def4', cursorAccent: '#151515', selectionBackground: 'rgba(75,149,233,.35)',
+  black: '#262b44', red: '#e5534b', green: '#59c9a5', yellow: '#f3ae35', blue: '#4b95e9', magenta: '#c386f1', cyan: '#5ccfe6', white: '#e0def4',
+  brightBlack: '#6b6f8a', brightRed: '#ff6b6b', brightGreen: '#7ee0bf', brightYellow: '#ffc85c', brightBlue: '#6aaaf2', brightMagenta: '#d6a4ff', brightCyan: '#8de3f0', brightWhite: '#ffffff' }
 // ── Bottom terminal dock (like VS Code): several shell tabs per agent folder, toggled with Ctrl+` ──
 // Vietnamese / Telex IMEs (macOS) type into xterm's hidden textarea with `insertText` and then `insertReplacementText` (the whole word each time,
 // "l" -> "ll"), never with composition events, so xterm sends only the first letter. Like other apps: keep the word being typed as underlined text
@@ -798,7 +725,7 @@ function attachImeFix(term, host) {
   if (!ta || !par) return () => {}
   let pend = '', ime = false, swallowUntil = 0, swallowKey = '', passed = 0 // passed = chars of the textarea already sent to the shell as plain keys (the first letter of a word is not an IME key)
   const ov = document.createElement('div')
-  ov.style.cssText = 'position:absolute;display:none;z-index:6;pointer-events:none;white-space:pre;font:13px ui-monospace,SFMono-Regular,Menlo,monospace;text-decoration:underline;text-decoration-color:' + TERM_THEMES.dark.blue + ';text-decoration-thickness:2px;text-underline-offset:3px;color:' + TERM_THEMES.dark.foreground + ';background:' + TERM_THEMES.dark.background
+  ov.style.cssText = 'position:absolute;display:none;z-index:6;pointer-events:none;white-space:pre;font:13px ui-monospace,SFMono-Regular,Menlo,monospace;text-decoration:underline;text-decoration-color:' + TERM_THEME.blue + ';text-decoration-thickness:2px;text-underline-offset:3px;color:' + TERM_THEME.foreground + ';background:' + TERM_THEME.background
   par.appendChild(ov)
   const paint = () => {
     if (!pend) { ov.style.display = 'none'; return }
@@ -881,7 +808,7 @@ function ShellTerm({ ctx, id, cwd, run, server, url, visible, open = true, focus
     ctx.ipc.send('sh-resize', { id, cols: term.cols, rows: term.rows })
   }
   useEffectR(() => {
-    const term = new Terminal({ fontFamily: "ui-monospace, SFMono-Regular, Menlo, 'Symbols Nerd Font Mono', monospace", fontSize: 13.5, lineHeight: 1, cursorBlink: true, allowProposedApi: true, scrollback: 5000, theme: TERM_THEMES.dark })
+    const term = new Terminal({ fontFamily: "ui-monospace, SFMono-Regular, Menlo, 'Symbols Nerd Font Mono', monospace", fontSize: 13.5, lineHeight: 1, cursorBlink: true, allowProposedApi: true, scrollback: 5000, theme: TERM_THEME })
     const fit = new FitAddon()
     term.loadAddon(fit)
     term.open(box.current)
@@ -979,7 +906,7 @@ function ShellDock({ ctx, cwd, dock, setDock, height, setHeight }) {
     window.addEventListener('mousemove', move); window.addEventListener('mouseup', up)
   }
   return (
-    <div style={{ flexShrink: 0, height: shown ? height : 0, overflow: 'hidden', background: TERM_THEMES.dark.background, position: 'relative', transition: dragging ? 'none' : 'height .32s cubic-bezier(.22,1,.36,1)' }}>
+    <div style={{ flexShrink: 0, height: shown ? height : 0, overflow: 'hidden', background: TERM_THEME.background, position: 'relative', transition: dragging ? 'none' : 'height .32s cubic-bezier(.22,1,.36,1)' }}>
       <style>{DOCK_CSS}</style>
       {shown ? <div onMouseDown={startDrag} style={{ position: 'absolute', left: 0, right: 0, top: 0, height: 5, cursor: 'row-resize', zIndex: 5 }} /> : null}
       <div style={{ height, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
@@ -1134,8 +1061,8 @@ function TreeNode({ node, depth, onOpen }) {
 const BranchIcon = ({ size = 14 }) => <svg {...svgProps(size)}><circle cx="6" cy="5.5" r="2" /><circle cx="6" cy="18.5" r="2" /><circle cx="18" cy="8" r="2" /><path d="M6 7.5v9M18 10c0 4-6 3.5-11 7" /></svg>
 const GitMark = () => <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><rect x="4.2" y="4.2" width="15.6" height="15.6" rx="2.6" transform="rotate(45 12 12)" fill="#e5533c" /><g stroke="#fff" strokeWidth="1.7" strokeLinecap="round" fill="none"><path d="M9.5 8.5l5 5M11 10v5" /></g><circle cx="11" cy="15.5" r="1.4" fill="#fff" /><circle cx="14.8" cy="13.8" r="1.4" fill="#fff" /><circle cx="9.4" cy="8.4" r="1.3" fill="#fff" /></svg>
 // ── Message box (own implementation, Claude-desktop style): "+" · auto-growing text · send / stop, "/" command menu, toolbar under it ──
-const drafts = {} // agent folder -> unsent text
-const Composer = memo(function Composer({ draftKey, commands, busy, disabled, placeholder, toolbar, attach, onRemoveAttach, onPickFiles, onSend, onStop, restore }) {
+const drafts = {} // agent -> unsent text
+const Composer = memo(function Composer({ draftKey, commands, busy, placeholder, toolbar, attach, onRemoveAttach, onPickFiles, onSend, onStop, restore }) {
   // onSend(text, now): now = send at once even while Claude is working (it reads it mid-turn) instead of queueing it
   const [text, setText] = useStateR(drafts[draftKey] || '')
   const [caret, setCaret] = useStateR(0)
@@ -1184,7 +1111,7 @@ const Composer = memo(function Composer({ draftKey, commands, busy, disabled, pl
   }, [restore && restore.n])
   const pick = (name) => {
     // /clear (/new, /reset) runs at once when picked, like Claude Desktop: no Enter needed, and the box is left empty
-    if (/^(clear|new|reset)$/i.test(name) && !disabled) {
+    if (/^(clear|new|reset)$/i.test(name)) {
       onSend('/' + name, false)
       setText(''); drafts[draftKey] = ''; setMenuOff(false); setCaret(0)
       setTimeout(() => ta.current && ta.current.focus(), 0)
@@ -1198,7 +1125,7 @@ const Composer = memo(function Composer({ draftKey, commands, busy, disabled, pl
   }
   const submit = (now) => {
     const t = text.trim()
-    if (!t || disabled) return
+    if (!t) return
     if (onSend(t, now === true) === false) return // not sent: keep what was typed
     setText(''); drafts[draftKey] = ''; setMenuOff(false)
   }
@@ -1212,7 +1139,7 @@ const Composer = memo(function Composer({ draftKey, commands, busy, disabled, pl
     }
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(e.metaKey || e.ctrlKey) }
   }
-  const canSend = !!text.trim() && !disabled
+  const canSend = !!text.trim()
   const showStop = busy && !text.trim()
   const circle = { width: 30, height: 30, borderRadius: 15, border: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, transition: 'background .12s, opacity .12s' }
   return (
@@ -1225,7 +1152,7 @@ const Composer = memo(function Composer({ draftKey, commands, busy, disabled, pl
             ))}
           </div>
         ) : null}
-        <div style={{ display: 'flex', flexDirection: 'column', borderRadius: 16, border: '1px solid var(--border)', background: 'var(--background)', boxShadow: '0 2px 14px rgba(0,0,0,.06)', opacity: disabled ? 0.6 : 1 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', borderRadius: 16, border: '1px solid var(--border)', background: 'var(--background)', boxShadow: '0 2px 14px rgba(0,0,0,.06)' }}>
           {attach.length ? (
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, padding: '12px 14px 0' }}>
               {attach.map((a) => (
@@ -1249,7 +1176,7 @@ const Composer = memo(function Composer({ draftKey, commands, busy, disabled, pl
               </button>
             </Dropdown>
             <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple style={{ display: 'none' }} onChange={(e) => { if (e.target.files && e.target.files.length) onPickFiles(e.target.files); e.target.value = '' }} />
-            <textarea ref={ta} rows={1} disabled={disabled} placeholder={placeholder}
+            <textarea ref={ta} rows={1} placeholder={placeholder}
               spellCheck={false} autoCorrect="off" autoCapitalize="off" autoComplete="off"
               onChange={(e) => { change(e.target.value); setCaret(e.target.selectionStart) }}
               onSelect={(e) => { const c = e.target.selectionStart; if (c !== caret) setCaret(c) }}
@@ -1862,7 +1789,7 @@ function AgentCard({ msg, generating }) {
     const mp = mainAgent.p
     if (!open || !agentId || !mp || !mp.bound || !window.__caOn) return
     const off = window.__caOn('agent-tools', (d) => { if (d.agentId === agentId) setSubTools(d) })
-    window.__caSend('agent-tools', { project: mp.cwd.replace(/[^a-zA-Z0-9]/g, '-'), sessionId: mp.bound.sessionId, agentId })
+    window.__caSend('agent-tools', { project: mp.dir.replace(/[^a-zA-Z0-9]/g, '-'), sessionId: mp.bound.sessionId, agentId })
     return () => off && off()
   }, [open, agentId, !!done, running])
   const stt = msg.toolStats
@@ -2833,13 +2760,8 @@ function Inner({ ctx }) {
   const [phases, setPhases] = useState({})
   const [bgTasks, setBgTasks] = useState({}) // cwd -> background tasks of its live claude process
   const [bgOut, setBgOut] = useState({}) // task id -> { output, total, truncated, error } while its output is open
-  const [viewModes, setViewModes] = useState({}) // cwd -> 'chat' | 'terminal': each agent keeps its own mode
-  const viewMode = cur && cur.remote ? 'chat' : (cur && viewModes[cur.cwd]) || 'chat' // SSH agents are chat-only (no Terminal mode)
-  useEffect(() => { ctx.storage.get('viewModes').then((v) => { try { const o = JSON.parse(v); if (o && typeof o === 'object') setViewModes((m) => ({ ...o, ...m })) } catch (e) {} }).catch(() => {}) }, [])
   const [lastAgent, setLastAgent] = useState(undefined) // undefined = not read yet, null = none
   useEffect(() => { ctx.storage.get('lastAgent').then((v) => setLastAgent(v || null)).catch(() => setLastAgent(null)) }, [])
-  const setViewMode = (v) => { if (cur) setViewModes((m) => { const n = { ...m, [cur.cwd]: v }; ctx.storage.set('viewModes', JSON.stringify(n)); return n }) }
-  const termLight = false // dark only
   const [attach, setAttach] = useState([]) // pasted images: [{ id, name, dataUrl }]
   const attachRef = useRef([])
   attachRef.current = attach
@@ -2862,7 +2784,6 @@ function Inner({ ctx }) {
   const [brAdding, setBrAdding] = useState(false)
   const [brPaint, setBrPaint] = useState(null)
   const folded = {} // teams are always open
-  const [termOpen, setTermOpen] = useState({}) // cwd -> true while a terminal process runs // cwd -> { phase, detail }
   // Bottom shell dock: cwd -> { open, tabs: [{ id, title }], active, seq, tick }
   const [docks, setDocks] = useState({})
   const [fwd, setFwd] = useState({}) // cwd -> { on, ports: { port -> { state, error } } }: Auto forward ports of an SSH agent
@@ -3000,6 +2921,7 @@ function Inner({ ctx }) {
         setSshBusy(false); setSshAdding(false)
         if (d.error) return message.error(d.error)
         message.success('SSH agent added' + (d.version ? ' · Claude Code ' + d.version : ''))
+        if (d.again) againRef.current = d.cwd
         setSshDlg(false)
       }),
     ]
@@ -3064,6 +2986,7 @@ function Inner({ ctx }) {
         srvRef.current = { id: d.id, seq: d.seq, msgs: next }
         show(c)
       }),
+      ctx.ipc.on('agent-added', (d) => { if (d.again) againRef.current = d.cwd }),
       ctx.ipc.on('people', (l) => {
         setPeople(l || [])
         const c = curRef.current
@@ -3111,8 +3034,6 @@ function Inner({ ctx }) {
         if (c && c.cwd === d.cwd && (!!c.missing !== d.missing || !!c.offline !== !!d.offline)) { const n = { ...c, missing: d.missing, offline: !!d.offline }; curRef.current = n; setCur(n) }
       }),
       ctx.ipc.on('team-saved', () => setTeamDlg(null)),
-      ctx.ipc.on('term-state', (d) => setTermOpen((m) => ({ ...m, [d.cwd]: d.open }))),
-      ctx.ipc.on('term-exit', (d) => { const c = curRef.current; if (c && c.cwd === d.cwd) ctx.ipc.send('chat-load', { cwd: d.cwd }) }),
       ctx.ipc.on('phase', (d) => {
         setPhases((m) => { const cur_ = m[d.cwd]; const next = d.phase === 'idle' ? null : { phase: d.phase, detail: d.detail }; return (cur_ && next && cur_.phase === next.phase && cur_.detail === next.detail) || (!cur_ && !next) ? m : { ...m, [d.cwd]: next } })
         if (d.phase === 'reply' || d.phase === 'idle') setTimeout(() => setPhases((m) => (m[d.cwd] && m[d.cwd].phase === 'reply' ? { ...m, [d.cwd]: null } : m)), 3000)
@@ -3176,9 +3097,9 @@ function Inner({ ctx }) {
     const ro = new ResizeObserver(() => { if (stickRef.current) el.scrollTop = el.scrollHeight })
     ro.observe(el)
     return () => ro.disconnect()
-  }, [cur && cur.cwd, viewMode])
+  }, [cur && cur.cwd])
 
-  // after a reload: reopen the agent that was open (its Chat/Terminal mode is restored from viewModes)
+  // after a reload: reopen the agent that was open
   useEffect(() => {
     if (lastAgent === undefined || curRef.current || !people.length) return
     const last = people.find((x) => x.cwd === lastAgent)
@@ -3193,7 +3114,6 @@ function Inner({ ctx }) {
     if (cur && cur.cwd === p.cwd) return // already the open agent: clicking it again must not reload anything
     ctx.storage.set('lastAgent', p.cwd)
     ctx.ipc.send('check-folder', { cwd: p.cwd })
-    if (cur && cur.cwd !== p.cwd && termOpen[cur.cwd]) ctx.ipc.send('term-close', { cwd: cur.cwd })
     curRef.current = p; setCur(p); setChat([])
     setSname('Chat · ' + p.name)
     ctx.ipc.send('chat-load', { cwd: p.cwd })
@@ -3273,6 +3193,12 @@ function Inner({ ctx }) {
     ctx.ipc.send('open-url', { url: href })
   }
   const openEdit = (p) => setEdit({ cwd: p.cwd, base: p.name, name: (p.profile && p.profile.name) || '', description: (p.profile && p.profile.description) || '', avatar: genConfig(baseAvatar(p)) })
+  // One more agent on a folder that already has one: open it and ask for its name, so the two can be told apart
+  const againRef = useRef(null)
+  useEffect(() => {
+    const p = againRef.current && people.find((x) => x.cwd === againRef.current)
+    if (p) { againRef.current = null; pick(p); openEdit(p) }
+  }, [people])
   const setAv = (k, v) => setEdit((e) => ({ ...e, avatar: { ...e.avatar, [k]: v } }))
   const saveEdit = () => {
     ctx.ipc.send('set-profile', { cwd: edit.cwd, name: edit.name.trim(), description: (edit.description || '').trim(), avatar: edit.avatar })
@@ -3310,7 +3236,7 @@ function Inner({ ctx }) {
     onClick: ({ key }) => {
       if (key === 'edit') openEdit(p)
       else if (key === 'open') ctx.ipc.send('open-folder', { cwd: p.cwd })
-      else if (key === 'copy') copy(p.cwd, 'Path copied')
+      else if (key === 'copy') copy(p.dir, 'Path copied')
       else if (key === 'remove') removeFolder(p)
     },
   })
@@ -3404,8 +3330,8 @@ function Inner({ ctx }) {
     if (!cur || cur.missing || !((infoOpen && rightTab === 'files') || explorer)) return
     // refresh on entry and every few seconds while the tree is visible
     const refresh = () => {
-      ctx.ipc.send('list-dir', { path: cur.cwd })
-      if (explorerRootRef.current && explorerRootRef.current !== cur.cwd) ctx.ipc.send('list-dir', { path: explorerRootRef.current })
+      ctx.ipc.send('list-dir', { path: cur.dir })
+      if (explorerRootRef.current && explorerRootRef.current !== cur.dir) ctx.ipc.send('list-dir', { path: explorerRootRef.current })
       Object.keys(openDirsRef.current).filter((k) => openDirsRef.current[k]).forEach((k) => ctx.ipc.send('list-dir', { path: k }))
     }
     refresh()
@@ -3431,13 +3357,13 @@ function Inner({ ctx }) {
     setDiffOff((m) => (!!m[p] === !diff ? m : { ...m, [p]: !diff }))
     // a Markdown file opens on its rendered preview, except from Git changes (there the diff is what you came for)
     if (MD_RE.test(p)) setMdPreview((m) => (!!m[p] === !diff ? m : { ...m, [p]: !diff }))
-    const inProject = !!cur && p.startsWith(cur.cwd.replace(/\/$/, '') + '/')
+    const inProject = !!cur && p.startsWith(cur.dir.replace(/\/$/, '') + '/')
     if (!root && !inProject && /\/CLAUDE(\.local)?\.md$/i.test(p)) {
       setExplorer({ active: p, root: null, solo: true })
       if (!IMG_RE.test(p)) ctx.ipc.send('read-file', { path: p })
       return
     }
-    const r = root || (inProject ? cur.cwd : p.slice(0, p.lastIndexOf('/')) || '/')
+    const r = root || (inProject ? cur.dir : p.slice(0, p.lastIndexOf('/')) || '/')
     setExplorer({ active: p, root: r }) // one file at a time
     if (!IMG_RE.test(p)) ctx.ipc.send('read-file', { path: p }) // images are shown by ExplorerImage
     ctx.ipc.send('list-dir', { path: r })
@@ -3467,7 +3393,7 @@ function Inner({ ctx }) {
   }
   const [searchReveal, setSearchReveal] = useState(null) // { path, line, col, len, n }: where the editor jumps for a clicked result
   const openSearchHit = (p, line, col, len) => {
-    const root = (explorer && explorer.root) || (cur && cur.cwd)
+    const root = (explorer && explorer.root) || (cur && cur.dir)
     openFile(p, root)
     setSearchReveal((r) => ({ path: p, line, col, len, n: ((r && r.n) || 0) + 1 }))
   }
@@ -3489,7 +3415,7 @@ function Inner({ ctx }) {
   const fileMenu = (abs) => {
     const remote = /^ssh:\/\//.test(abs)
     const plain = remote ? abs.replace(/^ssh:\/\/[^/]+/, '') || '/' : abs
-    const root = cur ? cur.cwd.replace(/\/$/, '') : ''
+    const root = cur ? cur.dir.replace(/\/$/, '') : ''
     const rel = root && abs.startsWith(root + '/') ? abs.slice(root.length + 1) : null
     return {
       items: [
@@ -3532,7 +3458,7 @@ function Inner({ ctx }) {
   const openFileRef = useRef(null)
   openFileRef.current = openFile
   const startCreate = (dir) => {
-    if (cur && dir !== cur.cwd && dir !== (explorer && explorer.root)) setOpenDirs((o) => (o[dir] ? o : { ...o, [dir]: true }))
+    if (cur && dir !== cur.dir && dir !== (explorer && explorer.root)) setOpenDirs((o) => (o[dir] ? o : { ...o, [dir]: true }))
     if (!dirs[dir]) ctx.ipc.send('list-dir', { path: dir })
     setCreating({ dir, value: '' })
   }
@@ -3673,14 +3599,14 @@ function Inner({ ctx }) {
   // the project folder's name above the tree, as a heading (the tree itself is not nested under it)
   const filesEl = cur ? (
     <div style={{ margin: '0 -6px' }}>
-      <ContextMenu menu={{ items: [{ key: 'newfile', label: 'New file', icon: <Icon name="add" size={14} /> }], onClick: () => startCreate(cur.cwd) }}>
-      <div title={cur.cwd} style={{ display: 'flex', alignItems: 'center', gap: 7, margin: '0 6px 6px', padding: '5px 10px', fontSize: 12, fontFamily: MONO, color: T.mute, background: T.muted, border: '1px solid ' + T.border, borderRadius: 8 }}>
+      <ContextMenu menu={{ items: [{ key: 'newfile', label: 'New file', icon: <Icon name="add" size={14} /> }], onClick: () => startCreate(cur.dir) }}>
+      <div title={cur.dir} style={{ display: 'flex', alignItems: 'center', gap: 7, margin: '0 6px 6px', padding: '5px 10px', fontSize: 12, fontFamily: MONO, color: T.mute, background: T.muted, border: '1px solid ' + T.border, borderRadius: 8 }}>
         <FolderFill size={16} open />
         {/* a long path is cut on the left: its end (the folder name) matters most */}
-        <span style={{ ...ellipsis, flex: 1, minWidth: 0, direction: 'rtl', textAlign: 'left' }}>{'\u200E' + cur.cwd}</span>
+        <span style={{ ...ellipsis, flex: 1, minWidth: 0, direction: 'rtl', textAlign: 'left' }}>{'\u200E' + cur.dir}</span>
       </div>
       </ContextMenu>
-      <div tabIndex={0} onKeyDown={treeKeys} style={{ outline: 'none' }}>{renderDir(cur.cwd, 0)}</div>
+      <div tabIndex={0} onKeyDown={treeKeys} style={{ outline: 'none' }}>{renderDir(cur.dir, 0)}</div>
     </div>
   ) : null
   const explorerActive = explorer && explorer.active
@@ -4210,7 +4136,7 @@ function Inner({ ctx }) {
       </div>
 
       <Section title="Folder">
-        <Row k="Path" v={cur.cwd} mono onCopy={() => copy(cur.cwd, 'Path copied')} />
+        <Row k="Path" v={cur.dir} mono onCopy={() => copy(cur.dir, 'Path copied')} />
         {cur.remote ? <Row k="Host" v={cur.remote + (cur.offline ? ' (cannot connect)' : '')} mono /> : <div><Button size="small" icon={<FolderIcon size={14} />} onClick={() => ctx.ipc.send('open-folder', { cwd: cur.cwd })}>Open folder</Button></div>}
       </Section>
 
@@ -4363,7 +4289,7 @@ function Inner({ ctx }) {
             const color = (g.team && g.team.color) || '#d97757'
             return (
               <ContextMenu menu={rowMenu(p)}>
-                <div className={'ca-row' + (active ? ' on' : '')} onPointerDown={(e) => pressRow(e, p)} title={p.missing ? 'Folder no longer exists: ' + p.cwd : p.remote && p.offline ? 'Cannot connect to ' + p.remote : busyMap[p.cwd] && phases[p.cwd] ? phaseText(phases[p.cwd]) : ((p.profile && p.profile.description) || p.cwd)} style={{
+                <div className={'ca-row' + (active ? ' on' : '')} onPointerDown={(e) => pressRow(e, p)} title={p.missing ? 'Folder no longer exists: ' + p.dir : p.remote && p.offline ? 'Cannot connect to ' + p.remote : busyMap[p.cwd] && phases[p.cwd] ? phaseText(phases[p.cwd]) : ((p.profile && p.profile.description) || p.dir)} style={{
                   opacity: p.missing ? 0.5 : 1,
                   display: 'flex', alignItems: 'center', gap: 9, width: '100%', padding: '5px 8px', borderRadius: 9, cursor: 'pointer',
                   background: active ? tint(color, 0.26) : undefined,
@@ -4453,7 +4379,7 @@ function Inner({ ctx }) {
               <AgentAvatar p={cur} size={56} />
               <div style={{ fontWeight: 600, fontSize: 16 }}>{dName(cur)}</div>
               <div style={{ fontSize: 14, color: T.mute }}>{cur.remote ? 'The folder of this agent no longer exists on ' + cur.remote + ', so chat, terminal and other features are disabled.' : 'The folder of this agent was deleted or moved, so chat, terminal and other features are disabled.'}</div>
-              <div style={{ fontSize: 12, fontFamily: MONO, color: T.mute, wordBreak: 'break-all' }}>{cur.cwd}</div>
+              <div style={{ fontSize: 12, fontFamily: MONO, color: T.mute, wordBreak: 'break-all' }}>{cur.dir}</div>
               <div style={{ display: 'flex', gap: 8 }}>
                 {cur.remote ? <Button onClick={() => ctx.ipc.send('check-folder', { cwd: cur.cwd })}>Check again</Button> : null}
                 <Button danger onClick={() => removeFolder(cur)}>Remove from list</Button>
@@ -4465,22 +4391,16 @@ function Inner({ ctx }) {
           <>
             <div style={{ flexShrink: 0, padding: '12px 16px', display: 'flex', alignItems: 'center', gap: 12, borderBottom: '1px solid ' + T.border }}>
               <Tooltip title="Edit name, description & avatar"><span style={{ display: 'flex' }}><AgentAvatar p={cur} size={38} onClick={() => openEdit(cur)} /></span></Tooltip>
-              <div style={{ minWidth: 140, flex: '1 1 0' }} title={cur.cwd + (cur.bound ? '\nSession: ' + cur.bound.name : '') + (cur.profile && cur.profile.description ? '\n' + cur.profile.description : '')}>
+              <div style={{ minWidth: 140, flex: '1 1 0' }} title={cur.dir + (cur.bound ? '\nSession: ' + cur.bound.name : '') + (cur.profile && cur.profile.description ? '\n' + cur.profile.description : '')}>
                 <div style={{ ...ellipsis, fontWeight: 600 }}>{dName(cur)}</div>
-                <div style={{ ...ellipsis, fontSize: 12, color: T.mute, fontFamily: 'ui-monospace, Menlo, monospace', direction: 'rtl', textAlign: 'left' }}>{'\u200e' + cur.cwd.replace(/^\/Users\/[^/]+/, '~')}</div>
+                <div style={{ ...ellipsis, fontSize: 12, color: T.mute, fontFamily: 'ui-monospace, Menlo, monospace', direction: 'rtl', textAlign: 'left' }}>{'\u200e' + cur.dir.replace(/^\/Users\/[^/]+/, '~')}</div>
               </div>
               {hasDev ? <DevPopover open={devOpen} setOpen={setDevOpen} running={devRunning}>{devEl}</DevPopover> : null}
-              {cur.remote ? null : <div style={{ flexShrink: 0, minWidth: 0, maxWidth: '100%' }}><Tabs variant="pill" activeKey={viewMode} onChange={(v) => { if (v === 'chat' && termOpen[cur.cwd]) ctx.ipc.send('term-close', { cwd: cur.cwd }); setViewMode(v) }} items={[{ key: 'chat', label: 'Chat' }, { key: 'terminal', label: 'Terminal' }]} /></div>}
               <Tooltip title={infoOpen ? 'Hide session info' : 'Session info'}>
                 <Button type={infoOpen ? 'default' : 'icon'} aria-label="Session info" icon={<PanelRightIcon size={17} />} onClick={toggleInfo} />
               </Tooltip>
             </div>
 
-            {viewMode === 'terminal' ? (
-              <div style={{ flex: 1, minHeight: 0, display: 'flex' }}>
-                <TermView key={cur.cwd} ctx={ctx} cwd={cur.cwd} light={termLight} onExit={() => ctx.ipc.send('chat-load', { cwd: cur.cwd })} />
-              </div>
-            ) : <>
             <div style={{ position: 'relative', flex: 1, minHeight: 0, display: 'flex' }}>
             <div ref={scrollRef} onScroll={onChatScroll} style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '16px 24px 120px' }} onClickCapture={onLinkClick}>
               {/* the message column is always a little narrower than the input (700 vs 764, and 32px less on small widths); wide tables / code scroll inside it */}
@@ -4518,21 +4438,19 @@ function Inner({ ctx }) {
                 )
               })()}
               <div style={{ maxWidth: 764, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 8 }}>
-                {termOpen[cur.cwd] ? <div style={{ margin: '0 16px', fontSize: 12, color: T.mute }}>Closing Terminal…</div> : null}
                 <ActivityDock key={cur.cwd} bg={bgTasks[cur.cwd] || []} outputs={bgOut}
                   onPoll={(taskId) => ctx.ipc.send('bg-output', { cwd: cur.cwd, taskId })} onStop={(taskId) => ctx.ipc.send('bg-stop', { cwd: cur.cwd, taskId })} />
                 <div style={{ position: 'relative', zIndex: 1 }}
                   onPasteCapture={(e) => { const fs_ = e.clipboardData && e.clipboardData.files; if (fs_ && fs_.length && addImages(fs_)) e.preventDefault() }}
                   onDragOver={(e) => { if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) e.preventDefault() }}
                   onDrop={(e) => { if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length && addImages(e.dataTransfer.files)) e.preventDefault() }}>
-                  <Composer draftKey={cur.cwd} commands={commands} busy={busy} disabled={!!termOpen[cur.cwd]}
+                  <Composer draftKey={cur.cwd} commands={commands} busy={busy}
                     placeholder={attach.length ? 'Add a message for the image…' : 'Message Claude… (/ for commands)'}
                     toolbar={toolbar} attach={attach} onRemoveAttach={composerRemoveAttach} onPickFiles={composerPick}
                     onSend={composerSend} onStop={composerStop} restore={restoreDraft} />
                 </div>
               </div>
             </div>
-            </>}
           </>
         )}
         {cur && !cur.missing && docks[cur.cwd] && docks[cur.cwd].tabs.length ? (
@@ -4719,7 +4637,7 @@ function Inner({ ctx }) {
         {flowBig && anat ? <div style={{ height: 'calc(100vh - 170px)', display: 'flex', flexDirection: 'column', gap: 8 }}><div style={{ flex: 1, minHeight: 0, position: 'relative', overflow: 'hidden' }}><AnatomyFlow anat={anat} off={cur ? cur.disabledTools : null} name={cur ? dName(cur) : 'Claude'} sub={labelOf(ALL_MODELS, model) + ' · ' + labelOf(EFFORTS, effort)} big phase={cur ? phases[cur.cwd] : null} onSelect={(l, a) => setFlowSel(l ? { ...l, anchor: a } : null)} selected={flowSel && flowSel.key} onPick={(k) => { setFlowBig(false); setAnatSub(k) }} />{selPanel}</div></div> : null}
       </Modal>
 
-      <Modal open={!!explorer} footer={null} maskClosable={false} width="100vw" onCancel={closeExplorer} title={cur ? (() => { const rt = explorer && explorer.solo ? explorer.active.slice(0, explorer.active.lastIndexOf('/')).replace(/^\/Users\/[^/]+/, '~') : !explorer || !explorer.root || explorer.root === cur.cwd ? dName(cur) : explorer.root.replace(/^\/Users\/[^/]+/, '~'); return (
+      <Modal open={!!explorer} footer={null} maskClosable={false} width="100vw" onCancel={closeExplorer} title={cur ? (() => { const rt = explorer && explorer.solo ? explorer.active.slice(0, explorer.active.lastIndexOf('/')).replace(/^\/Users\/[^/]+/, '~') : !explorer || !explorer.root || explorer.root === cur.dir ? dName(cur) : explorer.root.replace(/^\/Users\/[^/]+/, '~'); return (
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10, userSelect: 'none' }}>
             <FolderFill size={20} name={rt} open />
             <span style={{ fontSize: 15, fontWeight: 600, letterSpacing: '-.01em' }}>{rt}</span>
@@ -4735,12 +4653,12 @@ function Inner({ ctx }) {
               <div style={{ position: 'sticky', top: 0, zIndex: 2, margin: '0 -4px 6px', padding: '8px 8px 6px', background: 'color-mix(in srgb, var(--muted) 45%, var(--background))' }}>
                 <Tabs variant="pill" activeKey={explorerView} onChange={setExplorerView} items={[{ key: 'files', label: 'Files' }, { key: 'search', label: 'Search' }]} />
               </div>
-              {explorerView === 'search' ? null : <div style={{ padding: '0 10px 6px', fontSize: 11, fontWeight: 600, color: T.mute, letterSpacing: '.04em', textTransform: 'uppercase' }}>{!explorer.root || explorer.root === cur.cwd ? dName(cur) : explorer.root.split('/').pop()}</div>}
+              {explorerView === 'search' ? null : <div style={{ padding: '0 10px 6px', fontSize: 11, fontWeight: 600, color: T.mute, letterSpacing: '.04em', textTransform: 'uppercase' }}>{!explorer.root || explorer.root === cur.dir ? dName(cur) : explorer.root.split('/').pop()}</div>}
               {/* kept mounted while on Files, so the query and results are still there when you come back */}
               <div style={{ display: explorerView === 'search' ? 'block' : 'none' }}>
-                <SearchPanel ctx={ctx} root={explorer.root || cur.cwd} active={searchReveal && searchReveal.path === explorer.active ? searchReveal : null} onOpen={openSearchHit} />
+                <SearchPanel ctx={ctx} root={explorer.root || cur.dir} active={searchReveal && searchReveal.path === explorer.active ? searchReveal : null} onOpen={openSearchHit} />
               </div>
-              {explorerView === 'search' ? null : <div tabIndex={0} onKeyDown={treeKeys} style={{ outline: 'none' }}>{renderDir(explorer.root || cur.cwd, 0, (f) => openFile(f, explorer.root || cur.cwd), explorer.active)}</div>}
+              {explorerView === 'search' ? null : <div tabIndex={0} onKeyDown={treeKeys} style={{ outline: 'none' }}>{renderDir(explorer.root || cur.dir, 0, (f) => openFile(f, explorer.root || cur.dir), explorer.active)}</div>}
             </div>
             <div role="separator" aria-orientation="vertical" aria-label="Resize sidebar" title="Drag to resize" onMouseDown={dragExplorer} className="ad-ex-resize"
               style={{ width: 7, margin: '0 -4px 0 -3px', flexShrink: 0, cursor: 'col-resize', position: 'relative', zIndex: 3 }} />
@@ -4838,7 +4756,7 @@ function Inner({ ctx }) {
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               <span style={{ fontSize: 13, fontWeight: 500 }}>Team brief</span>
               <TextArea rows={12} value={teamDlg.brief} placeholder={'Like a CLAUDE.md for the whole team, for example:\n- The team builds a web app in TypeScript + Bun.\n- Keep answers short.\n- Never deploy to production without asking.'} onChange={(e) => setTeamDlg({ ...teamDlg, brief: e.target.value })} />
-              <span style={{ fontSize: 12, color: T.mute }}>Stored in this mini app. Every agent in the team receives this on each turn (Chat and Terminal), along with the member list, the same way CLAUDE.md is always loaded.</span>
+              <span style={{ fontSize: 12, color: T.mute }}>Stored in this mini app. Every agent in the team receives this on each turn, along with the member list, the same way CLAUDE.md is always loaded.</span>
             </div>
           </div>
         ) : null}

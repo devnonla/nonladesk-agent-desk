@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.20.0] - 2026-12-25
+
+- **Several agents on one folder**: pick a folder that is already in the list in **Add agent** (or **Add SSH agent**) and you get another agent on it, with its own session, name, model and context. They can work at the same time. They share the folder's files, so two agents editing the same file can overwrite each other.
+- Fixed: when two agents saved something at the same moment, such as both starting their first session, one of the changes could be lost.
+- The **Chat / Terminal** switch above the conversation is gone: an agent is always the chat. The terminal dock below the chat (`` Ctrl+` ``) stays.
+
 ## [1.19.0] - 2026-12-23
 
 - Sidebar drag and drop: the row you drag stays under the pointer, and a click with a slightly shaky hand is no longer lost. **Move to team** is gone from the right-click menu: drag the agent instead. A **No team** box appears while you drag.

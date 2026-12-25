@@ -38,7 +38,7 @@
 
 Running Claude Code in five projects means five terminal tabs, and losing track of which one is waiting for you. Agent Desk turns each project folder into an **agent** with a name, a face and its own Claude Code session. They sit in one sidebar, grouped in teams, and a dot tells you who is busy. Click one and its conversation, files, git changes and terminal are right there.
 
-- 🧑‍💻 **One agent per folder**: a local folder, or a folder on a server over SSH.
+- 🧑‍💻 **An agent is a folder and a session**: a local folder, or a folder on a server over SSH. Add the same folder again for another agent with its own session.
 - 💬 **A real chat, not a log**: tool calls, thinking and replies stream in; queue a message or send it right away.
 - 🗂️ **Everything next to the conversation**: files with a diff against `HEAD`, git changes, a terminal.
 - 🌐 **A browser for your agents**: Chrome profiles with their own logins, driven by the agent, managed on one page.
@@ -77,7 +77,7 @@ Want to read the code first? `nonladesk show devnonla/nonladesk-agent-desk` down
     <td width="50%" valign="top">
       <img src="docs/images/terminal.webp" alt="The chat with the terminal dock open below it, several shell tabs (illustration)"><br>
       <strong>Terminal dock</strong><br>
-      Shell tabs right under the chat (<code>Ctrl+`</code>), for local and SSH agents. Or switch the whole view to an interactive <code>claude</code> in an embedded terminal.
+      Shell tabs right under the chat (<code>Ctrl+`</code>), for local and SSH agents.
     </td>
     <td width="50%" valign="top">
       <img src="docs/images/ssh.webp" alt="The Add SSH agent dialog with a list of hosts (illustration)"><br>
@@ -90,11 +90,11 @@ Want to read the code first? `nonladesk show devnonla/nonladesk-agent-desk` down
 | | |
 |---|---|
 | 🖧 **SSH hosts** | In **Add SSH agent**: add a server (address, user, port, key), test the connection, trust a new server after checking its fingerprint, copy your public key or the `ssh-copy-id` command. Hosts from Claude Desktop are listed too. |
-| 🧑‍💻 **Agents per folder** | Local or SSH. Each keeps its Claude Code session, name, avatar and team. |
+| 🧑‍💻 **Agents per folder** | Local or SSH, one or several on the same folder. Each keeps its own Claude Code session, name, avatar, model and team, and they can work at the same time. They share the files, so give them different parts of the work. |
 | 💬 **Chat** | Tool calls, thinking and replies as they stream. Stop a run, clear the conversation, queue a message while it is busy (it waits in the chat, with Send now and Cancel) or send it right away (Claude reads it mid-turn). Model and effort are picked per agent. |
 | ✅ **Task list** | Claude Code's to-dos show as a card in the chat, ticking off as it works. |
 | ⏳ **Background work** | Background commands and agents never hold the chat: they sit above the input with their live output and a Stop button. |
-| 🖥️ **Terminal** | Interactive `claude` in an embedded terminal (local agents), and a dock of shell tabs below the chat (`` Ctrl+` ``) for local and SSH agents. |
+| 🖥️ **Terminal** | A dock of shell tabs below the chat (`` Ctrl+` ``), for local and SSH agents. |
 | 📝 **Files** | Browse, open in Monaco, edit and save (`⌘S`), with a diff against `HEAD` for changed files. Select a row and press Enter to rename it, or Delete to move it to the Trash (after a confirm). A Search tab finds text in every file (match case, whole word, regex) and opens a result at its line. |
 | 🌿 **Git changes** | Modified, added and untracked files of every repo in the folder. |
 | 📊 **Info** | Session stats: tokens, models and tool calls, and a **Remote Control** switch to drive the session from the Claude app on your phone. |
@@ -143,7 +143,7 @@ Your agent learns how mini apps work from `nonladesk guide`, then checks and rel
 
 - Nonla Desk 0.7.0 or later.
 - [Claude Code](https://claude.com/claude-code) (`claude`) installed and logged in on this Mac (looked up in the usual install places and on your login shell's `PATH`). If it is missing or not signed in, a banner at the top of the app says so and offers **Install** (Anthropic's own installer, `curl -fsSL https://claude.ai/install.sh | bash`) or **Sign in** (`claude auth login`).
-- `python3` on this Mac, for the embedded terminal and the **Sign in** button (it provides the PTY).
+- `python3` on this Mac, for the terminal dock and the **Sign in** button (it provides the PTY).
 - Optional, for **Browsers**: a recent Google Chrome on this Mac. Chromium, Edge and Brave are picked up when Chrome is missing, but are not tested.
 - For SSH agents: `ssh` access with keys or your SSH agent (no password prompts; `BatchMode`). A host without Claude Code gets it installed when you add the agent, with the official installer (`curl -fsSL https://claude.ai/install.sh | bash`, so the host needs `curl` and internet access). SSH agents log in to Claude with a token made by `claude setup-token`, which you paste once in **Add SSH agent → Claude login**; it is kept in the app's local storage and sent to the host only through ssh stdin.
 

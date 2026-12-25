@@ -134,7 +134,11 @@ module.exports = async function setup(ctx) {
   // ControlMaster connection per host so the 1.5s session polling stays cheap. Auth = the user's keys / agent / ssh config (BatchMode).
   const SSH_RE = /^ssh:\/\/([^/]+)(\/.*)?$/
   const DEST_RE = /^[A-Za-z0-9_][A-Za-z0-9_.@-]*(:\d{1,5})?$/
-  const remoteOf = (p) => { const m = SSH_RE.exec(String(p || '')); return m && DEST_RE.test(m[1]) ? { dest: m[1], path: m[2] || '/' } : null }
+  // An agent's id (called `cwd` everywhere) is its folder. More agents on the same folder have the id "<folder>//@<id>", so `cwd` must go
+  // through dirOf (or remoteOf / enc, which do it) wherever a real path is needed. A path never has "//@" in it by itself.
+  const AGENT_ID = /\/\/@[a-z0-9]+$/
+  const dirOf = (cwd) => String(cwd || '').replace(AGENT_ID, '')
+  const remoteOf = (p) => { const m = SSH_RE.exec(dirOf(p)); return m && DEST_RE.test(m[1]) ? { dest: m[1], path: m[2] || '/' } : null }
   const sshDir = path.join(ctx.homePath, '.nonla-desk', 'agent-desk', 'ssh')
   try { fs.mkdirSync(sshDir, { recursive: true, mode: 0o700 }) } catch (e) {}
   const q = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'"
@@ -481,7 +485,7 @@ module.exports = async function setup(ctx) {
   // background command (Bash run_in_background, a background agent) no longer holds the chat: it keeps running inside the process,
   // its state arrives as background_tasks_changed events, and when it finishes Claude starts a turn by itself to look at the result.
   // A message written while a turn is in progress is taken in mid-turn ("Send now"); Claude Code saves it as a queued_command attachment.
-  const running = new Set() // sessions with a claude process (chat or terminal): never a second process on the same session
+  const running = new Set() // sessions with a claude process: never a second process on the same session
   const busy = new Set() // chat sessions whose turn is in progress
   const runCwd = {} // session id -> cwd of its process
   const runProc = {} // session id -> child process (or {pid} of an adopted one)
@@ -528,7 +532,7 @@ module.exports = async function setup(ctx) {
     ctx.ipc.send('plan-usage', { by })
   }
   ctx.ipc.on('plan-usage', () => { sendPlanUsage(); Promise.all(['default', ...cfgProfiles.map((p) => p.id)].map(loadPlanName)).then(sendPlanUsage) })
-  const enc = (cwd) => cwd.replace(/[^a-zA-Z0-9]/g, '-')
+  const enc = (cwd) => dirOf(cwd).replace(/[^a-zA-Z0-9]/g, '-')
   const MODES = ['bypassPermissions', 'acceptEdits', 'auto', 'plan']
   // the aliases mean the newest of each family; the full ids are the older models under "More models"
   const MODELS = ['opus', 'fable', 'sonnet', 'haiku', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-fable-5-1', 'claude-haiku-4-5', 'claude-sonnet-5', 'claude-opus-5', 'claude-fable-5', 'claude-opus-4-8', 'claude-opus-4-7', 'claude-opus-4-6']
@@ -615,7 +619,7 @@ module.exports = async function setup(ctx) {
     const p = r
       ? sshSpawn(r.dest, RTOKEN + 'export CLAUDE_CODE_ENABLE_TODO_TOOLS=1; cd ' + q(r.path) + ' || exit 3; PM=bypassPermissions; [ "$(id -u)" = 0 ] && [ -z "$IS_SANDBOX" ] && PM=auto; ' + RCLAUDE_RUN + rargs)
       : ctx.childProcess.spawn(bin, args, {
-        cwd: fs.existsSync(cwd) ? cwd : ctx.homePath,
+        cwd: fs.existsSync(dirOf(cwd)) ? dirOf(cwd) : ctx.homePath,
         // print mode leaves out the task list tools (TaskCreate / TaskUpdate…) the interactive CLI has; the chat shows that list as a card
         env: claudeEnv({ CLAUDE_CODE_ENABLE_TODO_TOOLS: '1', ...cfgEnv(cwd) }),
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -915,12 +919,17 @@ module.exports = async function setup(ctx) {
   })
   ctx.ipc.on('send', ({ project, id, cwd, text }) => { if (text && (!running.has(id) || live[id])) run({ id, cwd, text }) })
 
+  // One object for everybody: change it, then save it. With a copy per caller, two agents saving at the same time lost one of the changes.
+  let people = null
   const getPeople = async () => {
     await Promise.all([hostsLoaded, windowLoaded]) // every launch of claude or ssh reads the agents first
-    let store = {}
-    try { store = JSON.parse((await ctx.storage.get('people')) || '{}') } catch (e) {}
+    if (people) return people
+    let store = {}, read = false
+    try { store = JSON.parse((await ctx.storage.get('people')) || '{}'); read = true } catch (e) {}
+    if (people) return people // another caller read them meanwhile
     // drop agents left over from the old, removed SSH feature (current SSH agents carry `ssh: 1`)
     for (const k of Object.keys(store)) if (k.startsWith('ssh://') && !(store[k] && store[k].ssh && remoteOf(k))) delete store[k]
+    if (read) people = store
     return store
   }
   const preview = (cwd, id) => {
@@ -978,13 +987,25 @@ module.exports = async function setup(ctx) {
       }, () => { ri.busy = false })
     }
   }
+  // the name of an agent without one of its own: its folder, numbered from the second agent on that folder
+  const folderName = (cwd, s) => { const r = remoteOf(cwd); return (r ? path.basename(r.path) || r.dest : path.basename(dirOf(cwd))) + (s && s.n ? ' ' + s.n : '') }
+  // A folder can have any number of agents, each with its own session. The first one has the folder as its id.
+  const newAgent = (store, dir, more) => {
+    if (!store[dir]) { store[dir] = { sessionId: null, name: null, ...more }; return { cwd: dir, again: false } }
+    const used = new Set(Object.keys(store).filter((k) => dirOf(k) === dir).map((k) => store[k].n || 1))
+    let n = 2
+    while (used.has(n)) n++
+    const cwd = dir.replace(/(.)\/+$/, '$1') + '//@' + ctx.crypto.randomUUID().replace(/-/g, '').slice(0, 10)
+    store[cwd] = { sessionId: null, name: null, ...more, n }
+    return { cwd, again: true }
+  }
   const pushPeople = async (noProbe) => {
     const store = await getPeople()
     const list = Object.keys(store).map((cwd) => {
       const s = store[cwd] || {}
       const bound = s.sessionId ? s : null
       const r = remoteOf(cwd), ri = remoteInfo[cwd] || {}
-      return { cwd, name: r ? (path.basename(r.path) || r.dest) : path.basename(cwd), remote: r ? r.dest : null, rpath: r ? r.path : null, offline: !!ri.offline, disabledTools: Array.isArray(s.disabledTools) ? s.disabledTools : [], browsers: Array.isArray(s.browsers) ? s.browsers : [], profile: s.profile || null, missing: r ? !!ri.missing : !fs.existsSync(cwd), team: s.team || null, order: typeof s.order === 'number' ? s.order : null, last: 0, bound, preview: bound ? (r ? ri.preview || null : preview(cwd, s.sessionId)) : null }
+      return { cwd, dir: dirOf(cwd), name: folderName(cwd, s), remote: r ? r.dest : null, rpath: r ? r.path : null, offline: !!ri.offline, disabledTools: Array.isArray(s.disabledTools) ? s.disabledTools : [], browsers: Array.isArray(s.browsers) ? s.browsers : [], profile: s.profile || null, missing: r ? !!ri.missing : !fs.existsSync(dirOf(cwd)), team: s.team || null, order: typeof s.order === 'number' ? s.order : null, last: 0, bound, preview: bound ? (r ? ri.preview || null : preview(cwd, s.sessionId)) : null }
     })
     ctx.ipc.send('people', list)
     if (noProbe !== true) refreshRemote(store)
@@ -992,7 +1013,7 @@ module.exports = async function setup(ctx) {
   // ── Teams: group agents; every member gets the team's shared info in its system prompt ──
   const getTeams = async () => { try { return JSON.parse((await ctx.storage.get('teams')) || '{}') } catch (e) { return {} } }
   const pushTeams = async () => ctx.ipc.send('teams', await getTeams())
-  const agentName = (cwd, s) => (s && s.profile && s.profile.name) || path.basename(cwd)
+  const agentName = (cwd, s) => (s && s.profile && s.profile.name) || folderName(cwd, s)
   const teamArgs = async (cwd) => {
     const store = await getPeople()
     const me = store[cwd]
@@ -1002,7 +1023,7 @@ module.exports = async function setup(ctx) {
     const text = [
       '# Team "' + team.name + '"',
       'You are the agent "' + agentName(cwd, me) + '"' + (me.profile && me.profile.description ? ' (' + me.profile.description + ')' : '') + ', a member of the team "' + team.name + '".',
-      mates.length ? 'Other members of the team:\n' + mates.map((k) => '- ' + agentName(k, store[k]) + (store[k].profile && store[k].profile.description ? ' — ' + store[k].profile.description : '') + ' (folder: ' + k + ')').join('\n') : 'You are currently the only member of the team.',
+      mates.length ? 'Other members of the team:\n' + mates.map((k) => '- ' + agentName(k, store[k]) + (store[k].profile && store[k].profile.description ? ' — ' + store[k].profile.description : '') + ' (folder: ' + dirOf(k) + ')').join('\n') : 'You are currently the only member of the team.',
       team.brief ? '\n## Team brief\n' + team.brief : '',
     ].filter(Boolean).join('\n')
     // snapshot off: otherwise Claude Code freezes the prompt at the session's first request and later team edits never arrive
@@ -1049,7 +1070,7 @@ module.exports = async function setup(ctx) {
     await ctx.storage.set('people', JSON.stringify(store))
     pushTeams(); pushPeople()
   })
-  // Tools the user switched off for this agent: passed as --disallowedTools on every run (chat, terminal, SSH)
+  // Tools the user switched off for this agent: passed as --disallowedTools on every run (local and SSH)
   const offArgs = (s) => (s && Array.isArray(s.disabledTools) && s.disabledTools.length ? ['--disallowedTools', s.disabledTools.join(',')] : [])
   // "Auto-compact at" (tokens): the default from Settings, unless the agent's current session has its own (store[cwd].compactWindow:
   // a number, or 'auto'; /clear drops it). Auto = no flag, Claude Code's own window for the model.
@@ -1086,7 +1107,7 @@ module.exports = async function setup(ctx) {
   ctx.ipc.on('load-people', pushPeople)
   // checked when an agent is opened (no polling)
   ctx.ipc.on('check-folder', async ({ cwd }) => {
-    if (!remoteOf(cwd)) return ctx.ipc.send('folder-state', { cwd, missing: !fs.existsSync(cwd) })
+    if (!remoteOf(cwd)) return ctx.ipc.send('folder-state', { cwd, missing: !fs.existsSync(dirOf(cwd)) })
     const store = await getPeople()
     const v = await probeRemote(cwd, store[cwd] && store[cwd].sessionId)
     Object.assign(remoteInfo[cwd] || (remoteInfo[cwd] = {}), v, { at: Date.now() })
@@ -1375,7 +1396,7 @@ module.exports = async function setup(ctx) {
     pushCfgProfiles(false); sendPlanUsage(); sendClaudeStatus('default')
   })
   // Makes a profile the active one: every local agent runs under it from its next message (an idle process is replaced, a working one
-  // finishes its turn first; an open Terminal keeps its login until it is reopened)
+  // finishes its turn first)
   ctx.ipc.on('claude-profile-use', async ({ id }) => {
     const pid = profileId(id)
     cfgActive = pid
@@ -1462,12 +1483,12 @@ module.exports = async function setup(ctx) {
       if (got.error) return ctx.ipc.send('ssh-added', { error: got.error })
       lines[1] = got.version
     }
-    const cwd = 'ssh://' + d + lines[0]
+    const dir_ = 'ssh://' + d + lines[0]
     const store = await getPeople()
-    store[cwd] = { ...(store[cwd] || { sessionId: null, name: null }), ssh: 1 }
+    const { cwd, again } = newAgent(store, dir_, { ssh: 1 })
     await ctx.storage.set('people', JSON.stringify(store))
     delete remoteInfo[cwd]
-    ctx.ipc.send('ssh-added', { cwd, version: lines[1] })
+    ctx.ipc.send('ssh-added', { cwd, again, version: lines[1] })
     remember(d).catch(() => {})
     pushPeople()
   })
@@ -1475,8 +1496,9 @@ module.exports = async function setup(ctx) {
     const r = await ctx.dialog.showOpenDialog({ properties: ['openDirectory'] })
     if (r.canceled || !r.filePaths[0]) return
     const store = await getPeople()
-    if (!store[r.filePaths[0]]) store[r.filePaths[0]] = { sessionId: null, name: null }
+    const added = newAgent(store, r.filePaths[0])
     await ctx.storage.set('people', JSON.stringify(store))
+    ctx.ipc.send('agent-added', added)
     pushPeople()
   })
   // Pasted / dropped images: written to a folder outside the repos and attached with "@path" (Claude Code reads it as an image)
@@ -1549,19 +1571,19 @@ module.exports = async function setup(ctx) {
     }
     const files = fromQueue ? [] : r ? await saveImagesRemote(r.dest, images) : saveImages(images)
     if (files.length) text = text + '\n\n' + files.map((f) => '@' + f).join(' ')
-    if (!r && !fs.existsSync(cwd)) return fail('The folder of this agent no longer exists')
+    if (!r && !fs.existsSync(dirOf(cwd))) return fail('The folder of this agent no longer exists')
     const store = await getPeople()
     let b = store[cwd]
     let create = false
     if (!b || !b.sessionId) {
       create = true
-      b = { sessionId: ctx.crypto.randomUUID(), name: (name || '').trim() || 'Chat · ' + path.basename(cwd) }
+      b = { sessionId: ctx.crypto.randomUUID(), name: (name || '').trim() || 'Chat · ' + folderName(cwd, store[cwd]) }
       store[cwd] = { ...(store[cwd] || {}), ...b }
       await ctx.storage.set('people', JSON.stringify(store))
       pushPeople()
     }
-    if (running.has(b.sessionId) && !live[b.sessionId]) { queued[b.sessionId] = { cwd, text, name, mode, model, effort }; return ctx.ipc.send('notice', 'This session is still running from before a reload (or in Terminal). Your message will be sent as soon as it finishes.') }
-    // the id is stored but Claude Code never wrote its file (empty terminal session, failed first run…): --resume would fail with
+    if (running.has(b.sessionId) && !live[b.sessionId]) { queued[b.sessionId] = { cwd, text, name, mode, model, effort }; return ctx.ipc.send('notice', 'This session is still running from before a reload. Your message will be sent as soon as it finishes.') }
+    // the id is stored but Claude Code never wrote its file (failed first run…): --resume would fail with
     // "No conversation found", so start it again under the same id instead
     if (!create && !(r ? /F/.test(rstate) : fs.existsSync(path.join(proj, enc(cwd), b.sessionId + '.jsonl')))) create = true
     await run({ id: b.sessionId, cwd, text, create: create && !live[b.sessionId], name: b.name, mode, model, effort, extra: [...(await teamArgs(cwd)), ...offArgs(store[cwd]), ...windowArgs(store[cwd]), ...(await browsers.mcpArgs(cwd, store))] })
@@ -1584,7 +1606,7 @@ module.exports = async function setup(ctx) {
       if (L && L.rc) return done({ on: true, url: L.rc.url })
       let started = false
       if (!L) {
-        if (running.has(id)) return done({ on: false, error: 'This session is running in Terminal or from before a reload. Try again when it has finished.' })
+        if (running.has(id)) return done({ on: false, error: 'This session is still running from before a reload. Try again when it has finished.' })
         const r = remoteOf(cwd)
         if (!r && !fs.existsSync(path.join(proj, enc(cwd), id + '.jsonl'))) return done({ on: false, error: 'Send the first message first: Remote Control needs a started session.' })
         const extra = [...(await teamArgs(cwd)), ...offArgs(store[cwd]), ...windowArgs(store[cwd]), ...(await browsers.mcpArgs(cwd, store))]
@@ -1693,7 +1715,7 @@ module.exports = async function setup(ctx) {
     const iargs = ['-p', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--model', 'haiku', '--max-turns', '1', ...(extra || []), '--', '.']
     const p = own(r
       ? sshSpawn(r.dest, RTOKEN + 'cd ' + q(r.path) + ' || exit 3; ' + RCLAUDE_RUN + iargs.map(qa).join(' ') + ' </dev/null')
-      : ctx.childProcess.spawn(bin, iargs, { cwd, env: claudeEnv(cfgEnv(cwd)) }))
+      : ctx.childProcess.spawn(bin, iargs, { cwd: dirOf(cwd), env: claudeEnv(cfgEnv(cwd)) }))
     if (r) pushToken(p)
     p.stdout.on('data', (chunk) => {
       buf += chunk.toString()
@@ -1728,7 +1750,7 @@ module.exports = async function setup(ctx) {
     const c = initCache[cwd]
     if (c && c.list) ctx.ipc.send('commands', { cwd, list: c.list })
     const init = await claudeInit(cwd)
-    let list = init && init.slash_commands ? init.slash_commands : remoteOf(cwd) ? [] : scanCommands(cwd)
+    let list = init && init.slash_commands ? init.slash_commands : remoteOf(cwd) ? [] : scanCommands(dirOf(cwd))
     list = [...new Set(list.filter((n) => n && !n.startsWith('_')))].sort((x, y) => x.localeCompare(y))
     if (initCache[cwd]) initCache[cwd].list = list
     ctx.ipc.send('commands', { cwd, list })
@@ -1818,10 +1840,11 @@ module.exports = async function setup(ctx) {
         plugins: ((init && init.plugins) || []).map((p) => ({ name: p.name, version: p.version, source: p.source })),
       })
     }
+    const dir = dirOf(cwd)
     const home = path.join(ctx.homePath, '.claude')
     const plugins = (init && init.plugins) || []
     const roots = [
-      { dir: path.join(cwd, '.claude'), source: 'project', prefix: '' },
+      { dir: path.join(dir, '.claude'), source: 'project', prefix: '' },
       { dir: home, source: 'user', prefix: '' },
       ...plugins.map((p) => ({ dir: p.path, source: p.name, prefix: p.name + ':' })),
     ]
@@ -1857,14 +1880,14 @@ module.exports = async function setup(ctx) {
     const scriptOf = (cmd, pluginRoot) => {
       if (!cmd) return null
       const expanded = String(cmd)
-        .replace(/\$\{?CLAUDE_PROJECT_DIR\}?/g, cwd)
+        .replace(/\$\{?CLAUDE_PROJECT_DIR\}?/g, dir)
         .replace(/\$\{?CLAUDE_PLUGIN_ROOT\}?/g, pluginRoot || '')
         .replace(/\$\{?HOME\}?/g, ctx.homePath)
       const tokens = expanded.match(/"[^"]+"|'[^']+'|\S+/g) || []
       for (let t of tokens) {
         t = t.replace(/^["']|["']$/g, '').replace(/^~(?=\/)/, ctx.homePath)
         if (!t.includes('/') || t.startsWith('-')) continue
-        const abs = path.isAbsolute(t) ? t : path.join(cwd, t)
+        const abs = path.isAbsolute(t) ? t : path.join(dir, t)
         try { if (fs.statSync(abs).isFile()) return abs } catch (e) {}
       }
       return null
@@ -1876,7 +1899,7 @@ module.exports = async function setup(ctx) {
         hooks.push({ event: ev, matcher: g.matcher || '', type: x.type || 'command', command: x.command || x.url || x.prompt || '', source, file, script: x.type && x.type !== 'command' ? null : scriptOf(x.command, pluginRoot) })
       }
     }
-    for (const [f, src] of [[path.join(home, 'settings.json'), 'user'], [path.join(cwd, '.claude', 'settings.json'), 'project'], [path.join(cwd, '.claude', 'settings.local.json'), 'local']]) addHooks(readJson(f), src, f)
+    for (const [f, src] of [[path.join(home, 'settings.json'), 'user'], [path.join(dir, '.claude', 'settings.json'), 'project'], [path.join(dir, '.claude', 'settings.local.json'), 'local']]) addHooks(readJson(f), src, f)
     for (const p of plugins) { const f = path.join(p.path, 'hooks', 'hooks.json'); addHooks(readJson(f), p.name, f, p.path) }
 
     // Memory: CLAUDE.md chain + auto memory
@@ -1884,9 +1907,9 @@ module.exports = async function setup(ctx) {
     const addMem = (f, scope) => { try { const st = fs.statSync(f); if (st.isFile()) memory.push({ path: f, scope, size: st.size, mtime: st.mtimeMs }) } catch (e) {} }
     addMem(path.join(home, 'CLAUDE.md'), 'user')
     const chain = []
-    for (let d = cwd; d && d !== path.dirname(d); d = path.dirname(d)) { chain.unshift(d); if (d === ctx.homePath) break }
+    for (let d = dir; d && d !== path.dirname(d); d = path.dirname(d)) { chain.unshift(d); if (d === ctx.homePath) break }
     for (const d of chain) {
-      const scope = d === cwd ? 'project' : 'parent'
+      const scope = d === dir ? 'project' : 'parent'
       addMem(path.join(d, 'CLAUDE.md'), scope); addMem(path.join(d, '.claude', 'CLAUDE.md'), scope); addMem(path.join(d, 'CLAUDE.local.md'), scope + ' (local)')
     }
     const auto = init && init.memory_paths && init.memory_paths.auto
@@ -2236,7 +2259,7 @@ module.exports = async function setup(ctx) {
         }
         return ctx.ipc.send('git-changes', { cwd, repos })
       }
-      const tops = await findRepos(cwd)
+      const tops = await findRepos(dirOf(cwd))
       if (wantFetch) {
         const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: 'ssh -o BatchMode=yes -o ConnectTimeout=8' }
         await Promise.all(tops.filter((t) => !(fetchedAt[t] > Date.now() - 15000)).map((t) => new Promise((resolve) => {
@@ -2247,7 +2270,7 @@ module.exports = async function setup(ctx) {
       for (const top of tops) {
         const r = await gitRun(top, ['status', '-b', '--porcelain=v1', '-z', '-uall'])
         if (r.err) continue
-        repos.push({ top, name: path.basename(top), rel: path.relative(cwd, top), ...parseStatus(r.out) })
+        repos.push({ top, name: path.basename(top), rel: path.relative(dirOf(cwd), top), ...parseStatus(r.out) })
       }
       ctx.ipc.send('git-changes', { cwd, repos })
     } catch (e) {
@@ -2302,7 +2325,7 @@ module.exports = async function setup(ctx) {
     args.push(...(await teamArgs(cwd)), ...offArgs(s), ...windowArgs(s), ...(await browsers.mcpArgs(cwd, store)))
     const p = own(r
       ? sshSpawn(r.dest, RTOKEN + 'cd ' + q(r.path) + ' || exit 3; ' + RCLAUDE_RUN + args.map(qa).join(' '))
-      : ctx.childProcess.spawn(claudeBin(), args, { cwd: fs.existsSync(cwd) ? cwd : ctx.homePath, env: claudeEnv({ CLAUDE_CODE_ENABLE_TODO_TOOLS: '1', ...cfgEnv(cwd) }), stdio: ['pipe', 'pipe', 'pipe'] }))
+      : ctx.childProcess.spawn(claudeBin(), args, { cwd: fs.existsSync(dirOf(cwd)) ? dirOf(cwd) : ctx.homePath, env: claudeEnv({ CLAUDE_CODE_ENABLE_TODO_TOOLS: '1', ...cfgEnv(cwd) }), stdio: ['pipe', 'pipe', 'pipe'] }))
     const resp = await new Promise((resolve) => {
       let buf = '', err = '', over = false
       const end = (v, e) => { if (over) return; over = true; clearTimeout(t); resolve(v ? { v } : { e: e || err.trim().split('\n').pop() || 'Claude Code did not report the context' }) }
@@ -2326,7 +2349,7 @@ module.exports = async function setup(ctx) {
     if (!(resp.v && resp.v.categories)) sendContext(cwd, { error: resp.e || 'Claude Code did not report the context' })
     else keepContext(ctxKey(cwd, s), cwd, resp.v, model, effWindow(s))
   })().catch((e) => sendContext(cwd, { error: String((e && e.message) || e) })).finally(() => { delete probing[cwd] }))
-  // the kept numbers still hold unless the model or the window changed, or the session was written to since (Terminal mode, another app)
+  // the kept numbers still hold unless the model or the window changed, or the session was written to since (another app)
   const contextStale = (cwd, s, model) => {
     const c = ctxCache[ctxKey(cwd, s)]
     if (!c || !c.data || c.window !== effWindow(s) || c.model !== (model || '')) return true
@@ -2427,7 +2450,7 @@ module.exports = async function setup(ctx) {
     ctx.ipc.send('session-info', info)
   })
 
-  // ── Embedded terminal: interactive `claude` in a PTY (python3 pty helper; Bun has no PTY) ──
+  // ── PTY helper (python3; Bun has no PTY): the shell dock, dev servers, and signing in to Claude ──
   const PTY_PY = [
     'import os, sys, pty, select, struct, fcntl, termios, signal',
     'cwd = sys.argv[1]; cmd = sys.argv[2:]',
@@ -2474,8 +2497,6 @@ module.exports = async function setup(ctx) {
   ].join('\n')
   const ptyFile = path.join(ctx.tmpPath || ctx.os.tmpdir(), 'nonla-agent-desk-pty.py')
   try { fs.writeFileSync(ptyFile, PTY_PY) } catch (e) { ctx.log('pty helper write failed', e.message) }
-  const terms = {} // cwd -> { p, buf: Buffer[], size, rid, closing, exited }
-  let termSeq = 0
   const frame = (type, payload) => {
     const body = Buffer.isBuffer(payload) ? payload : Buffer.from(payload)
     const head = Buffer.alloc(5)
@@ -2483,71 +2504,6 @@ module.exports = async function setup(ctx) {
     return Buffer.concat([head, body])
   }
   const TERM_KEEP = 400 * 1024
-  ctx.ipc.on('term-open', async ({ cwd, cols, rows, light }) => {
-    if (!cwd) return
-    if (remoteOf(cwd)) return ctx.ipc.send('term-exit', { cwd, error: 'SSH agents have no Terminal mode, use Chat' })
-    if (!fs.existsSync(cwd)) return ctx.ipc.send('term-exit', { cwd, error: 'The folder of this agent no longer exists' })
-    let t = terms[cwd]
-    if (t && t.closing) { // being closed (user left the tab): wait for it to exit, then start a fresh one
-      await t.exited
-      t = terms[cwd]
-    }
-    if (t) { // already running: replay what it printed so far
-      ctx.ipc.send('term-state', { cwd, open: true, rid: t.rid })
-      ctx.ipc.send('term-data', { cwd, reset: true, b64: Buffer.concat(t.buf).toString('base64') })
-      if (cols && rows) t.p.stdin.write(frame('r', Buffer.from([rows >> 8, rows & 255, cols >> 8, cols & 255])))
-      return
-    }
-    const store = await getPeople()
-    let b = store[cwd]
-    const args = []
-    const hasFile = !!(b && b.sessionId && fs.existsSync(path.join(proj, enc(cwd), b.sessionId + '.jsonl')))
-    if (b && b.sessionId && hasFile) args.push('--resume', b.sessionId)
-    else if (b && b.sessionId) args.push('--session-id', b.sessionId, '--name', b.name || ('Terminal · ' + path.basename(cwd)))
-    else {
-      b = { sessionId: ctx.crypto.randomUUID(), name: 'Terminal · ' + path.basename(cwd) }
-      store[cwd] = { ...(store[cwd] || {}), ...b }
-      await ctx.storage.set('people', JSON.stringify(store))
-      args.push('--session-id', b.sessionId, '--name', b.name)
-      pushPeople()
-    }
-    if (live[b.sessionId] && !busy.has(b.sessionId) && !live[b.sessionId].tasks.length) await closeLive(b.sessionId)
-    if (running.has(b.sessionId)) return ctx.ipc.send('term-exit', { cwd, error: live[b.sessionId] && !busy.has(b.sessionId) ? 'A background task of this session is still running in chat mode: stop it first, then open Terminal' : 'The session is running in chat mode, wait for the reply to finish, then open Terminal' })
-    const bin = claudeBin()
-    args.push(...(await teamArgs(cwd)), ...offArgs(store[cwd]), ...windowArgs(store[cwd]), ...(await browsers.mcpArgs(cwd, store)))
-    const p = ctx.childProcess.spawn('python3', [ptyFile, fs.existsSync(cwd) ? cwd : ctx.homePath, bin, ...args], {
-      env: claudeEnv({ ...cfgEnv(cwd), TERM: 'xterm-256color', COLORTERM: 'truecolor', COLORFGBG: light ? '0;15' : '15;0', PTY_COLS: String(cols || 100), PTY_ROWS: String(rows || 30) }),
-      stdio: ['pipe', 'pipe', 'pipe'],
-    })
-    const rec = { p, buf: [], size: 0, sessionId: b.sessionId, rid: ++termSeq, closing: false }
-    rec.exited = new Promise((resolve) => { rec.done = resolve })
-    terms[cwd] = rec
-    running.add(b.sessionId)
-    ctx.ipc.send('term-state', { cwd, open: true, rid: rec.rid })
-    const onOut = (chunk) => {
-      rec.buf.push(chunk); rec.size += chunk.length
-      while (rec.size > TERM_KEEP && rec.buf.length > 1) rec.size -= rec.buf.shift().length
-      ctx.ipc.send('term-data', { cwd, b64: chunk.toString('base64') })
-    }
-    p.stdout.on('data', onOut)
-    p.stderr.on('data', onOut)
-    p.on('close', (code) => {
-      if (terms[cwd] === rec) delete terms[cwd]
-      running.delete(rec.sessionId)
-      ctx.ipc.send('term-exit', { cwd, code, rid: rec.rid })
-      ctx.ipc.send('term-state', { cwd, open: false, rid: rec.rid })
-      rec.done()
-      pushPeople()
-    })
-    p.on('error', (e) => ctx.ipc.send('term-exit', { cwd, error: 'Could not run python3: ' + e.message }))
-  })
-  ctx.ipc.on('term-input', ({ cwd, data }) => { const t = terms[cwd]; if (t && data) t.p.stdin.write(frame('d', Buffer.from(data, 'utf8'))) })
-  ctx.ipc.on('term-resize', ({ cwd, cols, rows }) => {
-    const t = terms[cwd]
-    if (t && cols > 0 && rows > 0) t.p.stdin.write(frame('r', Buffer.from([rows >> 8, rows & 255, cols >> 8, cols & 255])))
-  })
-  ctx.ipc.on('term-close', ({ cwd }) => { const t = terms[cwd]; if (t) { t.closing = true; try { t.p.stdin.end() } catch (e) {} ; ctx.setTimeout(() => { try { t.p.kill() } catch (e) {} }, 1500) } })
-  ctx.ipc.on('term-list', () => ctx.ipc.send('term-list', Object.keys(terms)))
 
   // ── Dev servers: .claude/launch.json in the agent's folder (the same file Claude Code's preview uses) ──
   // { version, configurations: [{ name, runtimeExecutable, runtimeArgs, port, url?, cwd?, env? }] }. Comments and trailing commas are allowed.
@@ -2588,7 +2544,7 @@ module.exports = async function setup(ctx) {
         const o = res.out.toString()
         if (res.code === 0 && o.trim()) text = o
       } else {
-        const f = path.join(cwd, '.claude', 'launch.json')
+        const f = path.join(dirOf(cwd), '.claude', 'launch.json')
         if (fs.existsSync(f)) text = fs.readFileSync(f, 'utf8')
       }
     } catch (e) { error = e.message }
@@ -2600,7 +2556,7 @@ module.exports = async function setup(ctx) {
     const own = Object.keys(shells).filter((id) => shells[id].run && !shells[id].done && shells[id].cwd === cwd).map((id) => ({ id, name: shells[id].server, script: shells[id].script, url: shells[id].url }))
     const ports = [...new Set(configs.map((c) => c.port).filter(Boolean))]
     const listen = ports.length ? await portOwners(cwd, ports) : {}
-    ctx.ipc.send('dev-servers', { cwd, exists: true, file: cwd.replace(/\/$/, '') + '/.claude/launch.json', configs, error, own, listen })
+    ctx.ipc.send('dev-servers', { cwd, exists: true, file: dirOf(cwd).replace(/\/$/, '') + '/.claude/launch.json', configs, error, own, listen })
   }
   ctx.ipc.on('dev-servers', devServers)
   // port -> [{ pid, cmd }] of the processes listening on it. Local (macOS): lsof, always there. Remote: /proc/net/tcp{,6} + /proc/*/fd
@@ -2609,7 +2565,7 @@ module.exports = async function setup(ctx) {
     const r = remoteOf(cwd)
     const out = {}
     // dir: the process's working folder, so a server of another project on the same port is told apart from this agent's own
-    const root = (r ? r.path : cwd).replace(/\/+$/, '')
+    const root = (r ? r.path : dirOf(cwd)).replace(/\/+$/, '')
     const add = (port, pid, cmd, dir) => { dir = (dir || '').trim(); (out[port] = out[port] || []).push({ pid: Number(pid), cmd: (cmd || '').trim(), dir, mine: !!dir && (dir === root || dir.startsWith(root + '/')) }) }
     if (!r) {
       for (const port of ports) {
@@ -2774,7 +2730,7 @@ module.exports = async function setup(ctx) {
     const list = (pids || []).map(Number).filter((n) => n > 1)
     if (!cwd || !list.length) return
     const r = remoteOf(cwd)
-    const root = (r ? r.path : cwd).replace(/\/+$/, '') || '/'
+    const root = (r ? r.path : dirOf(cwd)).replace(/\/+$/, '') || '/'
     // the folder as the processes see it (/proc/<pid>/cwd and lsof give the real path: ~ expanded, symlinks resolved)
     const script = 'R=$(cd ' + rq(root) + ' 2>/dev/null && pwd -P) || R=' + q(root) + '; PIDS=' + q(list.join(' ')) + '; ' + TREE_KILL
     try {
@@ -2827,14 +2783,14 @@ module.exports = async function setup(ctx) {
       return
     }
     const r = remoteOf(cwd)
-    if (!r && !fs.existsSync(cwd)) return ctx.ipc.send('sh-exit', { id, error: 'The folder of this agent no longer exists', run: !!run })
+    if (!r && !fs.existsSync(dirOf(cwd))) return ctx.ipc.send('sh-exit', { id, error: 'The folder of this agent no longer exists', run: !!run })
     // SSH agent: a real remote login shell in the agent's folder, over ssh in the PTY (reuses the agent's shared connection when it is up).
     // run: a dev server from .claude/launch.json, run by the user's login + interactive shell (so nvm, volta… from the rc files are on PATH)
     const cmd = r
       ? ['ssh', ...sshArgs(r.dest, true, false), run ? 'cd ' + rq(r.path) + ' 2>/dev/null || cd; exec "${SHELL:-/bin/sh}" -lic ' + q(run) : rShellCmd(r.path)]
       : run ? [process.env.SHELL || '/bin/zsh', '-l', '-i', '-c', run] : [process.env.SHELL || '/bin/zsh', '-l']
     const isZsh = !r && !run && /zsh$/.test(cmd[0])
-    const p = ctx.childProcess.spawn('python3', [ptyFile, r ? ctx.homePath : cwd, ...cmd], {
+    const p = ctx.childProcess.spawn('python3', [ptyFile, r ? ctx.homePath : dirOf(cwd), ...cmd], {
       env: { CLICOLOR: '1', LSCOLORS: 'exfxcxdxbxegedabagexex', LANG: 'en_US.UTF-8', ...process.env, ...(isZsh ? { ZDOTDIR: zdot } : {}), TERM: 'xterm-256color', COLORTERM: 'truecolor', PTY_COLS: String(cols || 100), PTY_ROWS: String(rows || 12) },
       stdio: ['pipe', 'pipe', 'pipe'],
     })
@@ -2890,7 +2846,7 @@ module.exports = async function setup(ctx) {
     if (!path.isAbsolute(p) || !fs.existsSync(p)) return ctx.ipc.send('notice', 'Not found: ' + p)
     ctx.childProcess.execFile('open', ['-R', p], (e) => { if (e) ctx.ipc.send('error', 'Could not open Finder: ' + e.message) })
   })
-  ctx.ipc.on('open-folder', ({ cwd }) => { if (remoteOf(cwd)) return remoteNotice(cwd); ctx.shell.openPath(cwd) })
+  ctx.ipc.on('open-folder', ({ cwd }) => { if (remoteOf(cwd)) return remoteNotice(cwd); ctx.shell.openPath(dirOf(cwd)) })
   ctx.ipc.on('copy', ({ text }) => ctx.clipboard.writeText(text))
 
   ctx.ipc.on('save', (a) => {
@@ -2975,7 +2931,7 @@ module.exports = async function setup(ctx) {
   const browsers = setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf, claudeEnv, killHard, sshExec })
   adoptOrphans().catch((e) => ctx.log('adopt failed', e.message))
   ctx.log('Agent Desk backend ready:', dir)
-  return () => { browsers.close(); if (setupProc) { try { setupProc.kill() } catch (e) {} } ; for (const k of Object.keys(terms)) { try { terms[k].p.kill() } catch (e) {} } ; for (const k of Object.keys(shells)) { try { shells[k].p.kill() } catch (e) {} } ; for (const p of kids) { try { p.kill('SIGKILL') } catch (e) {} } ; fwdCleanup(); ctx.log('cleanup') }
+  return () => { browsers.close(); if (setupProc) { try { setupProc.kill() } catch (e) {} } ; for (const k of Object.keys(shells)) { try { shells[k].p.kill() } catch (e) {} } ; for (const p of kids) { try { p.kill('SIGKILL') } catch (e) {} } ; fwdCleanup(); ctx.log('cleanup') }
 }
 
 // ── Browsers: Chrome profiles that agents drive through Agent Desk's own MCP server ──
