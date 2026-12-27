@@ -1337,7 +1337,7 @@ const HOOK_GROUP = {
   Notification: 'other', CwdChanged: 'other', DirectoryAdded: 'other', FileChanged: 'other', WorktreeCreate: 'other', WorktreeRemove: 'other',
 }
 const HOOK_ORDER = Object.keys(HOOK_GROUP)
-const PHASE_LABEL = { session: 'Starting session', claude: 'Claude is working', tools: 'Running tool', skills: 'Using skill', agents: 'Delegating to subagent', mcp: 'Calling MCP', stop: 'Turn finished', reply: 'Replied' }
+const PHASE_LABEL = { session: 'Starting session', claude: 'Claude is working', compact: 'Compacting the conversation', tools: 'Running tool', skills: 'Using skill', agents: 'Delegating to subagent', mcp: 'Calling MCP', stop: 'Turn finished', reply: 'Replied' }
 const phaseText = (ph) => !ph ? '' : (ph.phase.startsWith('hook:') ? 'Hook ' + ph.phase.slice(5) : PHASE_LABEL[ph.phase] || ph.phase) + (ph.detail ? ' · ' + ph.detail : '')
 
 // Line icons, 24×24, stroke = currentColor
@@ -1646,7 +1646,7 @@ const AnatomyFlow = memo(function AnatomyFlow({ anat, name, sub, big, onPick, on
     const add = (...ids) => ids.forEach((id) => live.add(id))
     if (p === 'session') add('start')
     else if (p.startsWith('hook:')) { add('h-' + p.slice(5)); if (HOOK_GROUP[p.slice(5)] === 'tools') add('s-tools') }
-    else if (p === 'claude') add('claude')
+    else if (p === 'claude' || p === 'compact') add('claude')
     else if (p === 'tools') add('claude', 's-tools')
     else if (p === 'mcp') { add('claude', 's-mcp'); const m = mcps.find((x) => (phase.detail || '').startsWith('mcp__' + mcpKey(x.name) + '__')); if (m) add('m-' + m.name) }
     else if (p === 'skills') add('claude', 's-skills')
@@ -1952,6 +1952,7 @@ function StatusLine({ ctx, cwd, chat, phase }) {
         : n === 'Skill' ? 'Using a skill' : (n === 'Agent' || n === 'Task') ? 'Running a subagent' : n.startsWith('mcp__') ? 'Calling ' + n.split('__')[1] : 'Running ' + n
   } else if (phase && /^hook:/.test(phase.phase)) text = 'Running a hook'
   else if (phase && phase.detail === 'writing reply') text = 'Writing'
+  else if (phase && phase.phase === 'compact') text = 'Compacting the conversation'
   else if (phase && phase.phase === 'session') text = 'Starting'
   // the timer counts the current step (this tool call, this thinking / writing stretch), not the whole turn:
   // a tool call counts from its own timestamp, anything else from when the words last changed
@@ -2065,6 +2066,26 @@ function BgNote({ m }) {
   )
 }
 const WRAP = { flexShrink: 0, minWidth: 0, maxWidth: '100%' }
+// Claude Code compacted the conversation: a quiet divider like Claude Desktop's, the summary Claude continues from one click away
+function CompactNote({ m }) {
+  const [open, setOpen] = useStateR(false)
+  const rule = <span style={{ flex: 1, height: 1, background: 'var(--border)' }} />
+  return (
+    <div style={{ ...WRAP, margin: '6px 0' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 12, fontSize: 13, color: 'var(--muted-foreground)' }}>
+        {rule}
+        <button type="button" disabled={!m.text} aria-expanded={open} onClick={() => setOpen(!open)} title={m.text ? (open ? 'Hide the summary' : 'Show the summary Claude continues from') : undefined}
+          style={{ display: 'inline-flex', alignItems: 'center', gap: 6, border: 0, padding: '2px 0', background: 'none', font: 'inherit', color: 'inherit', cursor: m.text ? 'pointer' : 'default' }}>
+          <span>{m.auto ? 'Conversation compacted automatically' : 'Conversation compacted'}</span>
+          {m.pre && m.post ? <span style={{ opacity: 0.8, fontVariantNumeric: 'tabular-nums' }}>· {fmtTok(m.pre)} → {fmtTok(m.post)} tokens</span> : null}
+          {m.text ? <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ transform: open ? 'rotate(180deg)' : 'none' }}><path d="m6 9 6 6 6-6" /></svg> : null}
+        </button>
+        {rule}
+      </div>
+      {open ? <div style={{ marginTop: 8, padding: '10px 14px', maxHeight: 360, overflow: 'auto', border: '1px solid var(--border)', borderRadius: 10 }}><ChatMarkdown content={m.text} /></div> : null}
+    </div>
+  )
+}
 // The task list (Claude Code's TaskCreate / TaskUpdate) as a card in the chat, right under the last message and above the "working" line,
 // like Claude Desktop: no header, the task in progress has a half-filled circle, done ones fade.
 function TaskCard({ tasks }) {
@@ -2085,7 +2106,7 @@ function TaskCard({ tasks }) {
 // ── Background dock: pinned on top of the input, like a tray behind it. One line when folded (what runs, how long); opened it lists the
 // background tasks of the agent's live claude process (Bash run_in_background, background agents), each with what it runs, its live output
 // and a Stop button. They never hold the chat: Claude is told when one finishes.
-function ActivityDock({ bg, outputs, onPoll, onStop }) {
+function ActivityDock({ bg, subs, outputs, onPoll, onStop, onView }) {
   const [open, setOpen] = useStateR(false)
   const [outFor, setOutFor] = useStateR(null)
   const [askStop, setAskStop] = useStateR(null) // task id whose Stop waits for a second click (a stray click must not kill a dev server)
@@ -2125,13 +2146,16 @@ function ActivityDock({ bg, outputs, onPoll, onStop }) {
             <div className="ca-rise" style={{ maxHeight: 360, overflowY: 'auto', padding: '10px 14px 8px', borderTop: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 4 }}>
               {bg.map((t) => {
                 const [kind, kc] = BG_KIND(t)
+                const sub = subs.find((s) => s.id === t.id) // a subagent has a conversation, not an output: Claude Code only hands out the output of commands
                 return (
                   <div key={t.id}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
                       <span style={{ fontSize: 10.5, fontWeight: 600, color: kc, background: kc + '14', padding: '1px 6px', borderRadius: 5, flexShrink: 0 }}>{kind}</span>
                       <span title={t.command || t.description} style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--foreground)' }}>{t.description || t.command || t.id}</span>
                       <span style={{ color: 'var(--muted-foreground)', fontVariantNumeric: 'tabular-nums', fontSize: 12, flexShrink: 0 }}>{age(t)}</span>
-                      <button type="button" className="ca-db" style={btn} onClick={() => setOutFor(outFor === t.id ? null : t.id)} title="See what it runs and its output">{outFor === t.id ? 'Hide' : 'Output'}</button>
+                      {sub ? <button type="button" className="ca-db" style={btn} onClick={() => onView(sub)} title="Open this subagent's conversation">View</button>
+                        : t.type === 'local_agent' ? null
+                        : <button type="button" className="ca-db" style={btn} onClick={() => setOutFor(outFor === t.id ? null : t.id)} title="See what it runs and its output">{outFor === t.id ? 'Hide' : 'Output'}</button>}
                       {askStop === t.id ? (
                         <>
                           <span style={{ fontSize: 12, color: 'var(--foreground)', flexShrink: 0 }}>Stop it?</span>
@@ -2199,6 +2223,59 @@ const ChatList = memo(function ChatList({ chat: all, limit, onMore }) {
   }
   return <>{out}</>
 })
+
+// One subagent's own conversation, laid over its agent's chat (which stays mounted underneath, so its draft and scroll position are kept).
+// It is read from the subagent's transcript like a session; read only: a subagent takes its orders from the agent.
+function SubagentView({ ctx, p, sub, running, onBack, onLinkClick }) {
+  const [msgs, setMsgs] = useStateR(null)
+  const [limit, setLimit] = useStateR(80)
+  const box = useRefR(null), scr = useRefR(null), stick = useRefR(true)
+  useEffectR(() => { if (box.current) box.current.focus() }, [sub.sid])
+  useEffectR(() => {
+    let sv = { seq: 0, msgs: [] }
+    const ask = (force) => ctx.ipc.send('load-session', { cwd: p.cwd, id: sub.sid, force })
+    const offs = [
+      ctx.ipc.on('session', (d) => { if (d.id !== sub.sid) return; sv = { seq: d.seq || 0, msgs: d.msgs || [] }; setMsgs(sv.msgs) }),
+      ctx.ipc.on('session-delta', (d) => {
+        if (d.id !== sub.sid) return
+        if (sv.seq !== d.prev) return ask(true) // out of sync: ask for all of it
+        const next = sv.msgs.slice()
+        for (const [i, m] of d.changed) next[i] = m
+        next.length = d.total
+        sv = { seq: d.seq, msgs: next }
+        setMsgs(next)
+      }),
+    ]
+    ask(true)
+    const t = running ? setInterval(() => ask(false), 1500) : null
+    return () => { clearInterval(t); offs.forEach((f) => f && f()) }
+  }, [sub.sid, running])
+  useEffectR(() => { const el = scr.current; if (el && stick.current) el.scrollTop = el.scrollHeight }, [msgs])
+  const stats = [sub.tools ? pl(sub.tools, 'tool call', 'tool calls') : null, sub.tokens ? fmtTok(sub.tokens) + ' tokens' : null].filter(Boolean).join(' · ')
+  const color = running ? '#2563eb' : '#15803d'
+  return (
+    <div ref={box} tabIndex={-1} onKeyDown={(e) => { if (e.key === 'Escape' && !e.defaultPrevented) { e.stopPropagation(); onBack() } }}
+      style={{ position: 'absolute', inset: 0, zIndex: 20, display: 'flex', flexDirection: 'column', background: 'var(--card, #fff)', outline: 'none' }}>
+      <div style={{ flexShrink: 0, padding: '12px 16px', display: 'flex', alignItems: 'center', gap: 12, borderBottom: '1px solid var(--border)' }}>
+        <Button type="icon" aria-label={'Back to ' + dName(p)} title={'Back to ' + dName(p) + ' · Esc'} onClick={onBack}
+          icon={<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m15 18-6-6 6-6" /></svg>} />
+        <PixelBot name={sub.type} size={34} />
+        <div style={{ minWidth: 0, flex: 1 }}>
+          <div style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={sub.description}>{sub.description || sub.type}</div>
+          <div style={{ fontSize: 12, color: 'var(--muted-foreground)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{sub.type} · subagent of {dName(p)}{stats ? ' · ' + stats : ''}</div>
+        </div>
+        <span style={{ fontSize: 11, fontWeight: 600, padding: '1px 8px', borderRadius: 999, background: color + '1f', color, flexShrink: 0 }}>{running ? 'Working' : 'Finished'}</span>
+      </div>
+      <div ref={scr} onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80 }} onClickCapture={onLinkClick} style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '16px 24px 40px' }}>
+        <div className="ca-msgs" style={{ maxWidth: 700, width: 'calc(100% - 32px)', minWidth: 0, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 12 }}>
+          {msgs && msgs.length ? <ChatList chat={msgs} limit={limit} onMore={() => { stick.current = false; setLimit((n) => n + 80) }} />
+            : <div style={{ fontSize: 13, color: 'var(--muted-foreground)', textAlign: 'center', padding: 24 }}>{!msgs ? 'Loading…' : running ? 'The subagent is starting…' : 'No transcript found for this subagent.'}</div>}
+          {running && msgs && msgs.length ? <StatusLine ctx={null} cwd={sub.sid} chat={msgs} phase={null} /> : null}
+        </div>
+      </div>
+    </div>
+  )
+}
 
 // Markdown file preview (devnonla-ui MarkdownViewer, which renders README-style HTML too). Images with a relative path
 // (docs/shot.png) point at files next to the .md: once drawn, each is read through the backend and swapped in as a data URL.
@@ -2351,6 +2428,7 @@ const Item = memo(function Item({ m, generating }) {
   }
   if (m.kind === 'thinking') return <ChatThinking thinking={m.text} />
   if (m.kind === 'bgnote') return <BgNote m={m} />
+  if (m.kind === 'compact') return <CompactNote m={m} />
   if (m.role === 'user' && /<command-name>|<local-command-stdout>/.test(m.text || '')) {
     // Claude Code's own slash commands come back from the session as tagged text (<command-name>…, <local-command-stdout>…):
     // a command shows as the line the user typed, its result as one quiet line. /model has no line of its own, its result says it all.
@@ -2417,13 +2495,13 @@ function SettingsPage({ ctx, settings, cc, run }) {
           </select>
         </div>
         <h2 style={{ ...head, marginTop: 16 }}>Claude Code</h2>
-        <ClaudeCodeSection ctx={ctx} cc={cc} run={run} />
+        <ClaudeCodeSection ctx={ctx} cc={cc} run={run} auto={!settings || settings.autoUpdate !== false} />
       </div>
     </div>
   )
 }
 // the installed version, whether a newer one is out, and an Update button (`claude update`)
-function ClaudeCodeSection({ ctx, cc, run }) {
+function ClaudeCodeSection({ ctx, cc, run, auto }) {
   const [more, setMore] = useStateR(false)
   const upd = !!(run && run.running) || !!(cc && cc.updating)
   const state = !cc || (cc.checking && !cc.current) ? 'checking' : !cc.current ? 'missing' : cc.available ? 'available' : cc.error ? 'error' : 'current'
@@ -2464,6 +2542,7 @@ function ClaudeCodeSection({ ctx, cc, run }) {
           {run && run.done ? <div role="status" style={{ borderTop: '1px solid ' + T.border, paddingTop: 14, fontSize: 13.5, color: T.mute }}>Updated to {run.version}. Agents that are already running switch to it when they restart.</div> : null}
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap', fontSize: 12.5, color: T.mute }}>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}><input type="checkbox" checked={!!auto} onChange={(e) => ctx.ipc.send('settings-set', { autoUpdate: e.target.checked })} />Update automatically when no agent is replying</label>
           {cc && cc.checkedAt ? <span>Checked {ago(cc.checkedAt) === 'just now' ? 'just now' : ago(cc.checkedAt) + ' ago'}</span> : null}
           <button type="button" className="ca-link" onClick={() => ctx.ipc.send('open-url', { url: 'https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md' })} style={{ padding: 0, border: 0, background: 'none', cursor: 'pointer', color: T.mute, font: 'inherit' }}>Release notes</button>
         </div>
@@ -2758,6 +2837,8 @@ function Inner({ ctx }) {
   const [anat, setAnat] = useState(null)
   const [sysp, setSysp] = useState(null)
   const [phases, setPhases] = useState({})
+  const [subs, setSubs] = useState({}) // cwd -> subagents at work in its live claude process
+  const [subOpen, setSubOpen] = useState(null) // { cwd, sub }: the subagent whose conversation covers its agent's chat
   const [bgTasks, setBgTasks] = useState({}) // cwd -> background tasks of its live claude process
   const [bgOut, setBgOut] = useState({}) // task id -> { output, total, truncated, error } while its output is open
   const [lastAgent, setLastAgent] = useState(undefined) // undefined = not read yet, null = none
@@ -3051,6 +3132,11 @@ function Inner({ ctx }) {
       ctx.ipc.on('remote-control', (d) => setRcMap((m) => ({ ...m, [d.cwd]: { on: !!d.on, url: d.url || '', error: d.error || '' } }))),
       ctx.ipc.on('turn-start', (d) => setBusyMap((b) => (b[d.cwd] ? b : { ...b, [d.cwd]: true }))), // also a turn Claude starts by itself (a background task finished)
       ctx.ipc.on('bg-output', (d) => setBgOut((m) => { const o = m[d.taskId]; return o && o.output === d.output && o.error === d.error ? m : { ...m, [d.taskId]: d } })),
+      ctx.ipc.on('subagents', (d) => {
+        const list = d.list || []
+        setSubs((m) => ((m[d.cwd] || []).length === 0 && !list.length ? m : { ...m, [d.cwd]: list }))
+        setSubOpen((o) => { const s = o && o.cwd === d.cwd && list.find((x) => x.id === o.sub.id); return s ? { ...o, sub: s } : o }) // keeps its last numbers once it is finished
+      }),
       ctx.ipc.on('bg-tasks', (d) => setBgTasks((m) => ((m[d.cwd] || []).length === 0 && !(d.tasks || []).length ? m : { ...m, [d.cwd]: d.tasks || [] }))),
       ctx.ipc.on('send-done', (d) => {
         ctx.ipc.send('session-info', { cwd: d.cwd })
@@ -3108,6 +3194,7 @@ function Inner({ ctx }) {
   }, [lastAgent, people])
 
   const pick = (p) => {
+    setSubOpen(null)
     setBrOpen(false)
     setAccOpen(false)
     setCcOpen(false)
@@ -3118,6 +3205,7 @@ function Inner({ ctx }) {
     setSname('Chat · ' + p.name)
     ctx.ipc.send('chat-load', { cwd: p.cwd })
   }
+  const openSub = (p, sub) => { pick(p); setSubOpen({ cwd: p.cwd, sub }) }
   // Typing is never locked: while Claude is busy, what you send waits in a queue (like Claude Code) and goes out one by one
   const [queues, setQueues] = useState({})
   const queuesRef = useRef({})
@@ -4228,7 +4316,7 @@ function Inner({ ctx }) {
   const openSettings = () => { setBrOpen(false); setAccOpen(false); setCcOpen(true); ctx.ipc.send('claude-update-check', {}) }
   const sidebarEl = (
     <div style={{ height: '100%', display: 'flex', flexDirection: 'column', minHeight: 0, background: 'color-mix(in srgb, var(--muted) 45%, var(--background))' }}>
-      <style>{`.ca-tree,.ca-tree *,.ca-row,.ca-row *{user-select:none;-webkit-user-select:none}.ca-row{transition:background .12s}.ca-row:hover{background:var(--muted)}.ca-row.on:hover{filter:brightness(.98)}.ca-tree .ps-4{padding-inline-start:8px!important;padding-inline-end:8px!important;padding-block:8px!important}.ca-tree>div>.flex-col{gap:28px!important}.ca-tree>div>.flex-col>.relative{padding:0 0 8px 0;border:1.5px solid var(--border);border-radius:12px;overflow:hidden}.ca-tree .ps-4>.flex-col{gap:6px!important}.ca-tree>div>.flex-col>.relative>div>[data-tree-face]{padding:0!important}.ca-tree .min-h-8,[data-sortable-overlay] .min-h-8{padding:0!important}[data-sortable-overlay] .ps-4{padding:8px!important;display:flex;flex-direction:column;gap:6px}[data-sortable-overlay]>div:has(.ca-grp){padding:0 0 8px 0;border:1.5px solid var(--border);border-radius:12px;overflow:hidden}@keyframes ca-blink{50%{opacity:.25}}.ca-busy{animation:ca-blink 1.2s ease-in-out infinite}.ca-grp .ca-grp-edit{opacity:0}.ca-grp:hover .ca-grp-edit{opacity:.7}.ca-grp-edit:hover{background:var(--muted)}.ca-side-scroll{scrollbar-width:thin;scrollbar-color:transparent transparent}.ca-side-scroll:hover{scrollbar-color:color-mix(in srgb, var(--muted-foreground) 45%, transparent) transparent}`}</style>
+      <style>{`.ca-tree,.ca-tree *,.ca-row,.ca-row *{user-select:none;-webkit-user-select:none}.ca-row{transition:background .12s}.ca-row:hover{background:var(--muted)}.ca-row.on:hover{filter:brightness(.98)}.ca-tree .ps-4{padding-inline-start:8px!important;padding-inline-end:8px!important;padding-block:8px!important}.ca-tree>div>.flex-col{gap:28px!important}.ca-tree>div>.flex-col>.relative{padding:0 0 8px 0;border:1.5px solid var(--border);border-radius:12px;overflow:hidden}.ca-tree .ps-4>.flex-col{gap:6px!important}.ca-tree>div>.flex-col>.relative>div>[data-tree-face]{padding:0!important}.ca-tree .min-h-8,[data-sortable-overlay] .min-h-8{padding:0!important}[data-sortable-overlay] .ps-4{padding:8px!important;display:flex;flex-direction:column;gap:6px}[data-sortable-overlay]>div:has(.ca-grp){padding:0 0 8px 0;border:1.5px solid var(--border);border-radius:12px;overflow:hidden}.ca-tree [data-tree-face]:has(.ca-sub):hover{background:transparent!important}.ca-sub:focus-visible{outline:2px solid #2563eb;outline-offset:-2px}@keyframes ca-blink{50%{opacity:.25}}.ca-busy{animation:ca-blink 1.2s ease-in-out infinite}.ca-grp .ca-grp-edit{opacity:0}.ca-grp:hover .ca-grp-edit{opacity:.7}.ca-grp-edit:hover{background:var(--muted)}.ca-side-scroll{scrollbar-width:thin;scrollbar-color:transparent transparent}.ca-side-scroll:hover{scrollbar-color:color-mix(in srgb, var(--muted-foreground) 45%, transparent) transparent}`}</style>
       <div style={{ flexShrink: 0, padding: '12px 10px 8px', display: 'flex', flexDirection: 'column', gap: 2, background: 'var(--background)', borderBottom: '1px solid var(--border)' }}>
         <div className="ca-row" onClick={() => ctx.ipc.send('add-folder', {})} style={navRow}>
           <Icon name="add" size={18} /><span>Add agent</span>
@@ -4285,9 +4373,15 @@ function Inner({ ctx }) {
             )
           }
           const renderAgent = (p, g) => {
-            const active = cur && cur.cwd === p.cwd && !brOpen && !accOpen && !ccOpen
+            const here = cur && cur.cwd === p.cwd && !brOpen && !accOpen && !ccOpen
+            const shown = here && subOpen && subOpen.cwd === p.cwd ? subOpen.sub : null
+            const active = here && !shown
+            // the subagent on screen keeps its row after it finished, until you leave it
+            const work = subs[p.cwd] || []
+            const rows = shown && !work.some((s) => s.id === shown.id) ? work.concat([{ ...shown, over: true }]) : work
             const color = (g.team && g.team.color) || '#d97757'
             return (
+              <div style={{ width: '100%', minWidth: 0 }}>
               <ContextMenu menu={rowMenu(p)}>
                 <div className={'ca-row' + (active ? ' on' : '')} onPointerDown={(e) => pressRow(e, p)} title={p.missing ? 'Folder no longer exists: ' + p.dir : p.remote && p.offline ? 'Cannot connect to ' + p.remote : busyMap[p.cwd] && phases[p.cwd] ? phaseText(phases[p.cwd]) : ((p.profile && p.profile.description) || p.dir)} style={{
                   opacity: p.missing ? 0.5 : 1,
@@ -4301,6 +4395,20 @@ function Inner({ ctx }) {
                   {busyMap[p.cwd] ? <span className="ca-busy" title="Replying" style={{ width: 7, height: 7, borderRadius: 4, background: '#2563eb', flexShrink: 0 }} /> : (bgTasks[p.cwd] || []).length ? <span title={(bgTasks[p.cwd] || []).length + ' running in background'} style={{ width: 7, height: 7, borderRadius: 4, background: '#a16207', flexShrink: 0 }} /> : null}
                 </div>
               </ContextMenu>
+              {rows.map((s) => {
+                const on = !!shown && shown.id === s.id
+                return (
+                  // its own press, not a drag of the agent above
+                  <button type="button" key={s.id} className={'ca-row ca-sub' + (on ? ' on' : '')} onPointerDown={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()} onClick={(e) => { e.stopPropagation(); openSub(p, s) }}
+                    title={s.type + (s.description ? ' · ' + s.description : '') + (s.over ? '\nFinished' : s.doing ? '\n' + s.doing : '')}
+                    style={{ display: 'flex', alignItems: 'center', gap: 7, width: 'calc(100% - 23px)', marginLeft: 23, marginTop: 1, padding: '4px 8px', border: 0, borderRadius: 7, background: on ? tint(color, 0.26) : 'transparent', color: on ? T.fg : T.mute, font: 'inherit', fontSize: 12.5, textAlign: 'left', cursor: 'pointer' }}>
+                    <PixelBot name={s.type} size={18} ground={false} />
+                    <span style={{ ...ellipsis, flex: 1, minWidth: 0 }}>{s.description || s.type}</span>
+                    <span className={s.over ? undefined : 'ca-busy'} style={{ width: 6, height: 6, borderRadius: 3, background: s.over ? '#15803d' : '#2563eb', flexShrink: 0 }} />
+                  </button>
+                )
+              })}
+              </div>
             )
           }
           return (
@@ -4368,7 +4476,10 @@ function Inner({ ctx }) {
     </div>
   )
   const mainEl = (
-      <div style={{ flex: 1, height: '100%', minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', background: 'var(--card, #fff)' }}> {/* main chat column: white surface on the cream canvas */}
+      <div style={{ position: 'relative', flex: 1, height: '100%', minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', background: 'var(--card, #fff)' }}> {/* main chat column: white surface on the cream canvas */}
+        {cur && !cur.missing && subOpen && subOpen.cwd === cur.cwd ? (
+          <SubagentView key={subOpen.sub.sid} ctx={ctx} p={cur} sub={subOpen.sub} running={(subs[cur.cwd] || []).some((s) => s.id === subOpen.sub.id)} onBack={() => setSubOpen(null)} onLinkClick={onLinkClick} />
+        ) : null}
         {!cur ? (
           <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
             <Empty bordered={false} title="Pick a folder to start chatting" description={null} />
@@ -4438,7 +4549,7 @@ function Inner({ ctx }) {
                 )
               })()}
               <div style={{ maxWidth: 764, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <ActivityDock key={cur.cwd} bg={bgTasks[cur.cwd] || []} outputs={bgOut}
+                <ActivityDock key={cur.cwd} bg={bgTasks[cur.cwd] || []} subs={subs[cur.cwd] || []} outputs={bgOut} onView={(s) => openSub(cur, s)}
                   onPoll={(taskId) => ctx.ipc.send('bg-output', { cwd: cur.cwd, taskId })} onStop={(taskId) => ctx.ipc.send('bg-stop', { cwd: cur.cwd, taskId })} />
                 <div style={{ position: 'relative', zIndex: 1 }}
                   onPasteCapture={(e) => { const fs_ = e.clipboardData && e.clipboardData.files; if (fs_ && fs_.length && addImages(fs_)) e.preventDefault() }}

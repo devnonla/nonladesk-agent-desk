@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.21.0] - 2026-12-27
+
+- **Compacted conversations** show as a quiet divider, like Claude desktop: "Conversation compacted automatically", with the tokens before and after. Click it to read the summary Claude continues from. The summary used to appear as a long message from you.
+- While Claude Code is compacting, the status line says "Compacting the conversation" instead of "Thinking".
+- Fixed: after a compaction, the agent's preview in the sidebar could show the start of that summary as something you said.
+- **Subagents in the sidebar**: while an agent has subagents running, each one shows as a row under it. Click a row to read its conversation as it goes, with its tool calls and tokens. It is read only; Esc or the back button returns to the agent.
+- Fixed: **Output** on a subagent in the background tasks panel always failed with "no shell or Monitor task with that task_id". Subagents now have **View**, which opens their conversation. Commands keep **Output**.
+- **Claude Code updates itself on any machine**: the Update button (and a new automatic update) no longer stops at `claude update`'s errors. It tries `claude update`, then Anthropic's installer, then `claude install`, then npm into a folder of your own, never with sudo. A copy installed with sudo or in a folder you can't write to moves to the native install in `~/.local`. It uses the proxy and certificates of your shell and macOS, looks up the newest version from Anthropic's download server first and npm second, and when nothing works it says why (a folder owned by someone else, a blocked network, an update policy, a full disk).
+- **Update automatically** in Settings (on by default): when a newer Claude Code is out and no agent is replying, Agent Desk updates it, and tries a failed version again only after 6 hours. Running agents keep their version until they restart.
+
 ## [1.20.0] - 2026-12-25
 
 - **Several agents on one folder**: pick a folder that is already in the list in **Add agent** (or **Add SSH agent**) and you get another agent on it, with its own session, name, model and context. They can work at the same time. They share the folder's files, so two agents editing the same file can overwrite each other.

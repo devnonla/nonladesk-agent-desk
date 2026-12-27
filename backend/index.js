@@ -311,7 +311,7 @@ module.exports = async function setup(ctx) {
   // The UI gets the full list once (and on force), afterwards only the messages that were added or changed ("session-delta").
   const sess = {} // session id -> { file, offset, rest, msgs, tools, agentIdx, dirty, seq, sent }
   const tagOf = (t, n) => { const r = new RegExp('<' + n + '>([\\s\\S]*?)</' + n + '>').exec(t); return r ? r[1].trim() : '' }
-  const newSess = (file) => ({ file, offset: 0, rest: Buffer.alloc(0), msgs: [], tools: {}, agentIdx: {}, notes: {}, dirty: new Set(), seq: 0, sent: false })
+  const newSess = (file) => ({ file, side: file.includes('/subagents/'), offset: 0, rest: Buffer.alloc(0), msgs: [], tools: {}, agentIdx: {}, notes: {}, dirty: new Set(), seq: 0, sent: false })
   const addMsg = (st, m) => { Object.defineProperty(m, '_i', { value: st.msgs.length, enumerable: false, writable: true }); st.msgs.push(m); st.dirty.add(m); return m }
   // A background task ended (Claude Code's <task-notification>). An agent's result goes onto its Agent call; any other task (Bash
   // run_in_background…) becomes one "bgnote" message (finished / stopped / failed, what it ran, where its output is). It is written twice:
@@ -345,13 +345,30 @@ module.exports = async function setup(ctx) {
     if (line.includes('"queued_command"')) {
       // a message sent while Claude was working ("Send now"): Claude Code takes it in mid-turn and saves it as an attachment, not a user message
       let a; try { a = JSON.parse(line) } catch (e) { return }
-      const at = a && a.type === 'attachment' && !a.isSidechain && a.attachment
+      const at = a && a.type === 'attachment' && (st.side || !a.isSidechain) && a.attachment
       if (at && at.type === 'queued_command' && (at.commandMode || 'prompt') === 'prompt') { const t = clean(resText(at.prompt)); if (t) addMsg(st, { role: 'user', kind: 'text', text: t.slice(0, 30000), ts: a.timestamp || at.timestamp }) }
       return
     }
+    if (line.includes('"subtype":"compact_boundary"')) {
+      // Claude Code compacted the conversation: one line in the chat. The summary it continues from follows as a user message (isCompactSummary)
+      let b; try { b = JSON.parse(line) } catch (e) { return }
+      if (b.type === 'system' && b.subtype === 'compact_boundary') {
+        const cm = b.compactMetadata || {}
+        if (st.side || !b.isSidechain) st.compact = addMsg(st, { role: 'system', kind: 'compact', auto: cm.trigger !== 'manual', pre: cm.preTokens || 0, post: cm.postTokens || 0, text: '', ts: b.timestamp })
+        return
+      }
+    }
     if (!line.includes('"role":')) return
     let o; try { o = JSON.parse(line) } catch (e) { return }
-    if ((o.type !== 'user' && o.type !== 'assistant') || o.isSidechain || o.isMeta || !o.message) return // isMeta = text Claude Code injects itself (skill body…)
+    if (o.isCompactSummary) { // written by Claude Code, not by the user: goes into the compact line above
+      if ((o.isSidechain && !st.side) || !o.message) return
+      const m = st.compact || addMsg(st, { role: 'system', kind: 'compact', auto: true, pre: 0, post: 0, text: '', ts: o.timestamp })
+      m.text = clean(resText(o.message.content)).slice(0, 30000)
+      st.dirty.add(m)
+      st.compact = null
+      return
+    }
+    if ((o.type !== 'user' && o.type !== 'assistant') || (o.isSidechain && !st.side) || o.isMeta || !o.message) return // isMeta = text Claude Code injects itself (skill body…)
     // a background task that ended reports back as a user message: see bgNote
     const takeNote = (raw) => o.type === 'user' && typeof raw === 'string' && raw.includes('<task-notification>') && bgNote(st, raw, o.timestamp)
     const c = o.message.content
@@ -390,9 +407,11 @@ module.exports = async function setup(ctx) {
       st.rest = all.subarray(cut + 1)
     } else st.rest = all
   }
+  // A subagent's transcript is read like a session, under the id "<session id>/subagents/agent-<agent id>" (which is also where its file is)
+  const isSub = (id) => String(id).includes('/subagents/')
   const sessSlot = (id, file) => {
     let st = sess[id]
-    if (!st || st.file !== file) { st = sess[id] = newSess(file); const keys = Object.keys(sess); if (keys.length > 4) delete sess[keys[0]] }
+    if (!st || st.file !== file) { st = sess[id] = newSess(file); const sub = isSub(id), keys = Object.keys(sess).filter((k) => isSub(k) === sub); if (keys.length > 4) delete sess[keys[0]] } // subagents have their own four
     return st
   }
   // { project, id } = a local session from the Projects browser; { cwd, id } = an agent's session (local or over ssh)
@@ -408,7 +427,7 @@ module.exports = async function setup(ctx) {
       try { await loadRemote(r, id, force) } finally { delete inflight[id]; release() }
       return
     }
-    const file = path.join(proj, path.basename(project || enc(cwd)), path.basename(id) + '.jsonl')
+    const file = path.join(proj, path.basename(project || enc(cwd)), ...(isSub(id) ? id.split('/').map((x) => path.basename(x)) : [path.basename(id)])) + '.jsonl'
     try {
       let st = sessSlot(id, file)
       const size = fs.statSync(file).size
@@ -428,7 +447,7 @@ module.exports = async function setup(ctx) {
     }
   }
   const loadRemote = async (r, id, force) => {
-    const f = rSessFile(r.path, id)
+    const f = isSub(id) ? id.split('/').map((x, i) => (i ? x.replace(/[^a-zA-Z0-9_-]/g, '') : rSessFile(r.path, x).slice(0, -7))).join('/') + '.jsonl"' : rSessFile(r.path, id)
     let st = sessSlot(id, 'ssh://' + r.dest + f)
     for (let attempt = 0; attempt < 2; attempt++) {
       const res = await sshExec(r.dest, 'f=' + f + '; [ -f "$f" ] || { echo MISSING; exit 0; }; wc -c < "$f"; tail -c +' + (st.offset + 1) + ' "$f"', { timeout: 120000 })
@@ -549,6 +568,29 @@ module.exports = async function setup(ctx) {
   const taskWhat = (inp) => { if (!inp || typeof inp !== 'object') return ''; return String(inp.command || inp.prompt || inp.description || '').slice(0, 2000) }
   const busyList = () => Object.keys(runCwd).filter((k) => busy.has(k)).map((k) => runCwd[k])
   const pushTasks = (L) => ctx.ipc.send('bg-tasks', { cwd: L.cwd, tasks: L.ended ? [] : L.tasks })
+  // Subagents at work in a live process, foreground and background ones: the sidebar lists them under their agent
+  const pushSubs = (L) => ctx.ipc.send('subagents', { cwd: L.cwd, list: L.ended ? [] : Object.values(L.subs) })
+  const dropSubs = (L, gone) => {
+    const ids = Object.keys(L.subs).filter((k) => gone(L.subs[k]))
+    for (const k of ids) delete L.subs[k]
+    if (ids.length) pushSubs(L)
+  }
+  const noteSub = (id, L, d) => {
+    if (d.subtype === 'task_started' && d.task_type === 'local_agent') {
+      L.subs[d.task_id] = { id: d.task_id, sid: id + '/subagents/agent-' + d.task_id, type: d.subagent_type || 'agent', description: d.description || '', bg: !!d.is_backgrounded, since: Date.now(), doing: '', tools: 0, tokens: 0 }
+      return pushSubs(L)
+    }
+    const s = L.subs[d.task_id]
+    if (!s) return
+    if (d.subtype === 'task_progress') {
+      const u = d.usage || {}
+      Object.assign(s, { doing: d.description || s.doing, tools: u.tool_uses || s.tools, tokens: u.total_tokens || s.tokens })
+      return pushSubs(L)
+    }
+    const pt = d.patch || {}
+    if (d.subtype === 'task_updated' && pt.is_backgrounded) s.bg = true
+    if (d.subtype === 'task_notification' || (d.subtype === 'task_updated' && /^(completed|failed|killed|stopped)$/.test(pt.status || ''))) dropSubs(L, (x) => x === s)
+  }
   const armIdle = (id, L) => {
     clearTimeout(L.idle)
     if (busy.has(id) || L.tasks.length || L.closed || L.rc) return // Remote Control on: the phone may send a message any time, keep the process
@@ -596,6 +638,7 @@ module.exports = async function setup(ctx) {
     busy.delete(id)
     resetDoneTasks(id, L.cwd).catch(() => {})
     clearInterval(L.poll)
+    dropSubs(L, (s) => !s.bg && !L.tasks.some((t) => t.id === s.id)) // a turn that was stopped leaves no notice for its foreground subagents
     ctx.ipc.send('phase', { cwd: L.cwd, phase: error ? 'idle' : 'reply', detail: '' })
     if (stopped.delete(id)) error = null
     ctx.ipc.send('send-done', { id, cwd: L.cwd, error })
@@ -624,7 +667,7 @@ module.exports = async function setup(ctx) {
         env: claudeEnv({ CLAUDE_CODE_ENABLE_TODO_TOOLS: '1', ...cfgEnv(cwd) }),
         stdio: ['pipe', 'pipe', 'pipe'],
       })
-    const L = { p, cwd, sig, mode, model, window: windowOf(extra), tasks: [], idle: null, poll: null, closed: false, ended: false, replies: {}, toolIn: {}, taskTool: {} }
+    const L = { p, cwd, sig, mode, model, window: windowOf(extra), tasks: [], subs: {}, idle: null, poll: null, closed: false, ended: false, replies: {}, toolIn: {}, taskTool: {} }
     L.exited = new Promise((resolve) => { L.done = resolve })
     live[id] = L
     running.add(id)
@@ -647,6 +690,8 @@ module.exports = async function setup(ctx) {
         try { d = JSON.parse(line) } catch (e) { continue }
         if (d.type === 'system') {
           if (d.subtype === 'compact_boundary') noteCompaction(id)
+          if (d.task_id) noteSub(id, L, d)
+          if (d.subtype === 'status' && (d.status === 'compacting' || lastPhase === 'compact')) { lastPhase = d.status === 'compacting' ? 'compact' : 'claude'; phase(lastPhase) }
           if (d.subtype === 'init') { turnStart(id, L); lastPhase = 'claude'; phase('claude', 'reading message') }
           else if (d.subtype === 'bridge_state' && d.state === 'failed' && L.rc) {
             L.rc = null
@@ -660,6 +705,11 @@ module.exports = async function setup(ctx) {
               return { id: t.task_id, type: t.task_type || '', description: t.description || '', since: prev[t.task_id] ? prev[t.task_id].since : Date.now(), command: tu ? taskWhat(L.toolIn[tu]) : (prev[t.task_id] && prev[t.task_id].command) || '' }
             })
             pushTasks(L)
+            for (const t of Array.isArray(d.tasks) ? d.tasks : []) {
+              if (L.subs[t.task_id]) L.subs[t.task_id].bg = true // one that started in the foreground can be sent to the background
+              else noteSub(id, L, { ...t, subtype: 'task_started', is_backgrounded: true }) // only does something for a subagent
+            }
+            dropSubs(L, (s) => s.bg && prev[s.id] && !L.tasks.some((t) => t.id === s.id))
             armIdle(id, L)
           } else if (d.subtype === 'task_started' && d.task_id && d.tool_use_id) {
             // may come right before or after background_tasks_changed: fill in the command either way
@@ -700,6 +750,7 @@ module.exports = async function setup(ctx) {
       clearTimeout(L.idle)
       if (L.rc) { L.rc = null; ctx.ipc.send('remote-control', { cwd, on: false }) }
       L.tasks = []
+      dropSubs(L, () => true)
       turnEnd(id, L, error)
       clearInterval(L.poll)
       running.delete(id)
@@ -948,7 +999,7 @@ module.exports = async function setup(ctx) {
         const line = lines[k]
         if (!line || !line.includes('"role":') || line.startsWith('{"type":"api-request')) continue
         let o; try { o = JSON.parse(line) } catch (e) { continue }
-        if ((o.type !== 'assistant' && o.type !== 'user') || o.isSidechain || !o.message) continue
+        if ((o.type !== 'assistant' && o.type !== 'user') || o.isSidechain || o.isCompactSummary || !o.message) continue
         const c = o.message.content
         let t = ''
         if (typeof c === 'string') t = c
@@ -1313,6 +1364,10 @@ module.exports = async function setup(ctx) {
   }
   // ── Claude Code itself: which version is installed, which is the latest, and an Update button that runs `claude update`.
   // The latest version comes from the public npm registry (the same release train as the native installer); nothing about the user is sent.
+  // The update itself is a script (below) that tries every way in turn, never needs sudo, and says why when nothing works.
+  const UPDATE_SH = "# Installs or updates Claude Code for this user, whatever way it was installed. Never uses sudo.\n# AD_BIN: the claude in use (optional). AD_WANT: the newest version, if known. AD_MODE=latest: only print the newest version.\nsay() { printf '%s\\n' \"$*\"; }\nhave() { command -v \"$1\" >/dev/null 2>&1; }\nkids() { for k in $(pgrep -P \"$1\" 2>/dev/null); do kids \"$k\"; done; kill \"$1\" 2>/dev/null; }\n# limit <seconds> <command\u2026>: no step may hang forever\nlimit() {\n  n=$1; shift\n  if have timeout; then timeout \"$n\" \"$@\" </dev/null; return $?; fi\n  \"$@\" </dev/null & lp=$!\n  ( sleep \"$n\"; kids $lp ) >/dev/null 2>&1 & lw=$!\n  wait $lp; lr=$?\n  kids $lw >/dev/null 2>&1\n  return $lr\n}\nver() { [ -n \"$1\" ] && limit 20 \"$1\" --version 2>/dev/null | sed -n 's/^[^0-9]*\\([0-9][0-9]*\\.[0-9][0-9]*\\.[0-9][0-9]*\\).*/\\1/p' | head -n 1; }\n# is version $1 at least $2?\nge() { [ -n \"$1\" ] && printf '%s %s\\n' \"$1\" \"$2\" | awk '{ split($1,a,\".\"); split($2,b,\".\"); for (i=1;i<=3;i++) { if (a[i]+0>b[i]+0) exit 0; if (a[i]+0<b[i]+0) exit 1 } exit 0 }'; }\nget() { if have curl; then curl -fsSL --connect-timeout 10 -m 30 \"$1\" 2>/dev/null; elif have wget; then wget -q -T 15 -O - \"$1\" 2>/dev/null; else return 1; fi; }\n# the claude Agent Desk will run: the user's own install first\npick() {\n  if [ -x \"$HOME/.local/bin/claude\" ]; then say \"$HOME/.local/bin/claude\"\n  elif [ -n \"$AD_BIN\" ] && [ -x \"$AD_BIN\" ]; then say \"$AD_BIN\"\n  else\n    c=$(PATH=\"$P0\"; command -v claude 2>/dev/null)\n    [ -n \"$c\" ] || for d in \"$HOME\"/.claude/remote/ccd-cli/* \"$HOME\"/.claude/remote/ccd-cli/*/claude; do [ -f \"$d\" ] && [ -x \"$d\" ] && c=$d; done\n    say \"$c\"\n  fi\n}\nP0=\"$HOME/.local/bin:$HOME/.bun/bin:$HOME/.npm-global/bin:$HOME/.volta/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"\n# Neither an app nor an ssh command gets the user's shell setup: take npm's folder (nvm\u2026), proxy and certificates from a login shell\nSH=$SHELL; [ -x \"$SH\" ] || SH=/bin/sh\nE=$(limit 15 \"$SH\" -l -i -c 'echo AD_ENV; env' 2>/dev/null | sed -n '/^AD_ENV/,$p')\nfor k in HTTPS_PROXY https_proxy HTTP_PROXY http_proxy ALL_PROXY all_proxy NO_PROXY no_proxy NODE_EXTRA_CA_CERTS SSL_CERT_FILE CURL_CA_BUNDLE DISABLE_UPDATES; do\n  eval \"o=\\$$k\"; [ -z \"$o\" ] || continue\n  v=$(printf '%s\\n' \"$E\" | sed -n \"s/^$k=//p\" | head -n 1)\n  [ -z \"$v\" ] || export \"$k=$v\"\ndone\nv=$(printf '%s\\n' \"$E\" | sed -n 's/^PATH=//p' | head -n 1)\nPATH=\"$P0\"; [ -z \"$v\" ] || PATH=\"$PATH:$v\"; export PATH\nif [ -z \"$HTTPS_PROXY$https_proxy$ALL_PROXY$all_proxy\" ] && have scutil; then # the proxy set in macOS System Settings\n  v=$(scutil --proxy | awk '$1==\"HTTPSEnable\"{e=$3} $1==\"HTTPSProxy\"{h=$3} $1==\"HTTPSPort\"{p=$3} END{ if (e==1 && h) print \"http://\" h \":\" (p?p:443) }')\n  [ -z \"$v\" ] || export HTTPS_PROXY=\"$v\" https_proxy=\"$v\" HTTP_PROXY=\"$v\" http_proxy=\"$v\"\nfi\n# the user's update channel (stable or latest)\nCH=$(sed -n 's/.*\"autoUpdatesChannel\"[^\"]*\"\\([a-z]*\\)\".*/\\1/p' \"$HOME/.claude/settings.json\" 2>/dev/null | head -n 1)\n[ \"$CH\" = stable ] || CH=latest\nnum() { sed -n 's/^\\([0-9][0-9]*\\.[0-9][0-9]*\\.[0-9][0-9]*\\).*/\\1/p' | head -n 1; }\nW=$(get \"https://downloads.claude.ai/claude-code-releases/$CH\" | num)\n[ -n \"$W\" ] || W=$(get \"https://registry.npmjs.org/@anthropic-ai/claude-code/$CH\" | sed -n 's/.*\"version\":\"\\([0-9.]*\\)\".*/\\1/p' | num)\nif [ \"$AD_MODE\" = latest ]; then say \"AD_LATEST $W\"; exit 0; fi\n[ -n \"$W\" ] || W=$AD_WANT\n\nC=$(pick); FROM=$(ver \"$C\"); FIRST=$C\nT=$(mktemp -d) || { say \"AD_WHY There is no room for temporary files\"; exit 1; }\ntrap 'rm -rf \"$T\"' EXIT\nfinish() { say \"AD_DONE $V $C\"; [ -z \"$FIRST\" ] || [ \"$FIRST\" = \"$C\" ] || [ ! -e \"$FIRST\" ] || say \"AD_OLD $FIRST\"; exit 0; }\n# done when the claude in use is the wanted version (or, when that is unknown, newer than before)\nok() {\n  C=$(pick); V=$(ver \"$C\"); [ -n \"$V\" ] || return 1\n  if [ -n \"$W\" ]; then ge \"$V\" \"$W\"; else [ \"$V\" != \"$FROM\" ]; fi\n}\nok && { say \"Claude Code $V is already the newest version\"; finish; }\n[ -n \"$FROM\" ] && say \"Claude Code $FROM at $C, newest is $W\" || say \"Claude Code is not installed yet, newest is $W\"\n[ -z \"$DISABLE_UPDATES\" ] || [ \"$DISABLE_UPDATES\" = 0 ] || { say \"AD_WHY Updates are turned off on this machine (DISABLE_UPDATES)\"; exit 1; }\n\n# 1. its own updater\ncase \"$C\" in ''|*/ccd-cli/*) ;; *)\n  if [ -n \"$FROM\" ]; then\n    say \"> claude update\"\n    limit 900 \"$C\" update 2>&1 | tee \"$T/u\"\n    ok && finish\n    # a policy is not a failure to work around\n    if grep -qiE 'disabled by your administrator|updates are disabled|version policy|capped at' \"$T/u\"; then say \"AD_WHY Updates are limited by a policy on this machine: $(grep -iE 'administrator|disabled|policy|capped at' \"$T/u\" | head -n 1)\"; exit 1; fi\n  fi ;;\nesac\n# the next ways all write to the user's own folders: say so at once when those are not the user's\nfor d in \"$HOME\" \"$HOME/.local\" \"$HOME/.local/bin\" \"$HOME/.local/share\" \"$HOME/.local/share/claude\" \"$HOME/.claude\"; do\n  if [ -e \"$d\" ] && [ ! -w \"$d\" ]; then say \"AD_WHY $d belongs to another user. Fix it with: sudo chown -R $(id -un) $d\"; exit 1; fi\ndone\n# 2. the official installer: goes to ~/.local, needs neither npm nor sudo\nif have bash && { have curl || have wget; }; then\n  say \"> official installer (claude.ai/install.sh)\"\n  if get https://claude.ai/install.sh > \"$T/i\" && head -n 1 \"$T/i\" | grep -q '^#!.*sh'; then limit 900 bash \"$T/i\" 2>&1; ok && finish\n  else say \"claude.ai/install.sh could not be downloaded\"; fi\nfi\n# 3. the installer inside the copy that is there (works when claude.ai is blocked but the downloads are not)\nif [ -n \"$FROM\" ]; then say \"> claude install\"; limit 900 \"$C\" install 2>&1; ok && finish; fi\n# 4. npm, into a folder of the user's own. The launcher only changes once the new copy has run.\nif have npm; then\n  N=\"$HOME/.local/share/claude-code-npm\"\n  say \"> npm install into $N\"\n  limit 900 npm install -g --prefix \"$N\" --no-fund --no-audit --fetch-timeout=60000 \"@anthropic-ai/claude-code@$CH\" 2>&1 | tail -n 15\n  v=$(ver \"$N/bin/claude\"); L=\"$HOME/.local/bin/claude\"\n  if [ -n \"$v\" ] && [ \"$v\" != \"$FROM\" ] && ge \"$v\" \"$FROM\"; then\n    if [ -e \"$L\" ] && [ ! -L \"$L\" ]; then say \"$L is a file of its own, so it was left alone\"\n    else mkdir -p \"$HOME/.local/bin\" && ln -s \"$N/bin/claude\" \"$L.new.$$\" && mv -f \"$L.new.$$\" \"$L\"; ok && finish; fi\n  fi\nfi\n# nothing worked: say why\nwhy=\nf=$(df -Pk \"$HOME\" 2>/dev/null | awk 'NR==2{print int($4/1024)}')\nif [ -n \"$f\" ] && [ \"$f\" -lt 700 ]; then why=\"The disk is almost full: $f MB free, about 700 MB is needed\"; fi\nif [ -z \"$why\" ]; then\n  if ! have curl && ! have wget && ! have npm; then why=\"curl, wget and npm are all missing. Install curl first\"\n  elif ! have bash && [ -z \"$FROM\" ] && ! have npm; then why=\"bash is missing, and the installer needs it. Install bash first\"\n  else\n    b=\n    [ -n \"$(get https://downloads.claude.ai/claude-code-releases/latest | num)\" ] || b=\"$b downloads.claude.ai\"\n    [ -n \"$(get https://registry.npmjs.org/@anthropic-ai/claude-code/latest | head -c 1)\" ] || b=\"$b registry.npmjs.org\"\n    [ -z \"$b\" ] || why=\"This machine cannot reach:$b. Check its network, DNS, proxy or firewall\"\n  fi\nfi\nsay \"AD_WHY $why\"\nexit 1\n"
+  let autoUpdate = true, autoTried = { v: '', at: 0 }
+  const autoLoaded = Promise.resolve(ctx.storage.get('ccAuto')).then((v) => { autoUpdate = v !== '0' }).catch(() => {})
   const ccInfo = { current: '', latest: '', checkedAt: 0, error: '', checking: false }
   let ccProc = null
   const verCmp = (a, b) => { const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number); for (let i = 0; i < 3; i++) { const d = (x[i] || 0) - (y[i] || 0); if (d) return d } return 0 }
@@ -1323,35 +1378,41 @@ module.exports = async function setup(ctx) {
     ccInfo.checking = true; sendClaudeUpdate()
     try {
       ccInfo.current = await new Promise((resolve) => ctx.childProcess.execFile(claudeBin(), ['--version'], { cwd: ctx.homePath, env: claudeEnv(), timeout: 15000 }, (e, out) => resolve(e ? '' : (/(\d+\.\d+\.\d+)/.exec(String(out)) || [])[1] || '')))
-      try {
-        const r = await fetch('https://registry.npmjs.org/@anthropic-ai/claude-code/latest', { signal: AbortSignal.timeout(10000) })
-        const v = r.ok ? (await r.json()).version : ''
-        if (!/^\d+\.\d+\.\d+$/.test(v || '')) throw new Error('unexpected answer')
-        ccInfo.latest = v; ccInfo.error = ''; ccInfo.checkedAt = Date.now()
-      } catch (e) { ccInfo.error = 'Could not look up the latest version: ' + e.message }
+      // Claude's own download server first, then the npm registry: a network that blocks one often lets the other through
+      const ask = async (url, json) => { const r = await fetch(url, { signal: AbortSignal.timeout(10000) }); if (!r.ok) throw new Error('HTTP ' + r.status); const v = json ? (await r.json()).version : (await r.text()).trim(); if (!/^\d+\.\d+\.\d+$/.test(v || '')) throw new Error('unexpected answer'); return v }
+      let v = '', why = ''
+      for (const f of [() => ask('https://downloads.claude.ai/claude-code-releases/latest', false), () => ask('https://registry.npmjs.org/@anthropic-ai/claude-code/latest', true)]) {
+        try { v = await f(); break } catch (e) { why = e.message }
+      }
+      if (v) { ccInfo.latest = v; ccInfo.error = ''; ccInfo.checkedAt = Date.now() } else ccInfo.error = 'Could not look up the latest version: ' + why
+      if (v) ctx.setTimeout(() => autoRun(), 0)
     } finally { ccInfo.checking = false; sendClaudeUpdate() }
   }
   ctx.ipc.on('claude-update-check', () => ccCheck())
-  ctx.ipc.on('claude-update-run', () => {
+  const runCcUpdate = () => {
     if (ccProc) return
     let raw = ''
     const from = ccInfo.current
     console.log('claude update: starting with ' + claudeBin() + ', installed ' + (from || '?') + ', latest ' + (ccInfo.latest || '?'))
-    const p = ctx.childProcess.spawn(claudeBin(), ['update'], { cwd: ctx.homePath, env: claudeEnv(), stdio: ['ignore', 'pipe', 'pipe'] })
+    const p = ctx.childProcess.spawn('/bin/sh', ['-c', UPDATE_SH], { cwd: ctx.homePath, env: claudeEnv({ AD_BIN: findClaude(), AD_WANT: ccInfo.latest || '' }), stdio: ['ignore', 'pipe', 'pipe'] })
     ccProc = p
-    const onOut = (c) => { raw = (raw + c.toString('utf8')).slice(-8000); ctx.ipc.send('claude-update-out', { text: raw.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '').trim() }) }
+    const clean = () => raw.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '').replace(/\r/g, '\n').split('\n').filter((l) => !/^AD_/.test(l)).join('\n').replace(/\n{3,}/g, '\n\n').trim()
+    const onOut = (c) => { raw = (raw + c.toString('utf8')).slice(-12000); ctx.ipc.send('claude-update-out', { text: clean() }) }
     p.stdout.on('data', onOut); p.stderr.on('data', onOut)
+    const t = setTimeout(() => killHard(p), 25 * 60000)
     let ended = false
     const end = async (error) => {
       if (ended) return
-      ended = true
+      ended = true; clearTimeout(t)
+      const why = (/^AD_WHY (.+)$/m.exec(raw) || [])[1]
+      if (why) error = why
       // ccProc stays set until the version is read again, so the app never offers the same update in between
       if (ccPending) await ccPending // a check that began before the update finished may hold the old version
       await ccCheck()
       ccProc = null
       // exit 0 is not proof: say so when a newer version is out and the installed one did not move
-      if (!error && ccInfo.latest && ccInfo.current === from && verCmp(ccInfo.latest, ccInfo.current) > 0) error = 'claude update finished, but the version is still ' + ccInfo.current
-      console.log('claude update: ' + (error || 'now ' + ccInfo.current) + ' | ' + raw.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '').trim().slice(-600))
+      if (!error && ccInfo.latest && ccInfo.current === from && verCmp(ccInfo.latest, ccInfo.current) > 0) error = 'The update finished, but the version is still ' + ccInfo.current
+      console.log('claude update: ' + (error || 'now ' + ccInfo.current) + ' | ' + clean().slice(-600))
       sendClaudeUpdate()
       ctx.ipc.send('claude-update-done', { error: error || '', version: ccInfo.current })
       sendClaudeStatus('default')
@@ -1360,7 +1421,16 @@ module.exports = async function setup(ctx) {
     p.on('error', (e) => end(e.message))
     ctx.ipc.send('claude-update-out', { text: '' })
     sendClaudeUpdate()
-  })
+  }
+  ctx.ipc.on('claude-update-run', () => runCcUpdate())
+  // Automatic: when a newer version is out and no agent is replying, update. A version is tried again only after 6 hours.
+  const autoRun = async () => {
+    await autoLoaded
+    if (!autoUpdate || ccProc || !ccInfo.current || !ccInfo.latest || verCmp(ccInfo.latest, ccInfo.current) <= 0 || busy.size) return
+    if (autoTried.v === ccInfo.latest && Date.now() - autoTried.at < 6 * 3600e3) return
+    autoTried = { v: ccInfo.latest, at: Date.now() }
+    runCcUpdate()
+  }
   // look once shortly after start and then every 6 hours, so the Claude Code row can show that an update is waiting
   setTimeout(() => ccCheck().catch(() => {}), 8000)
   ctx.setInterval(() => { ccCheck().catch(() => {}) }, 6 * 3600e3)
@@ -2367,10 +2437,11 @@ module.exports = async function setup(ctx) {
     if (L && !L.closed) return askContext(id, L, open)
     if (open && contextStale(cwd, store[cwd], model)) probeContext(cwd, model)
   })
-  const sendSettings = () => ctx.ipc.send('settings', { compactWindow: defaultWindow })
-  ctx.ipc.on('settings-get', () => windowLoaded.then(sendSettings))
-  ctx.ipc.on('settings-set', async ({ compactWindow }) => {
-    await windowLoaded
+  const sendSettings = () => ctx.ipc.send('settings', { compactWindow: defaultWindow, autoUpdate })
+  ctx.ipc.on('settings-get', () => Promise.all([windowLoaded, autoLoaded]).then(sendSettings))
+  ctx.ipc.on('settings-set', async ({ compactWindow, autoUpdate: au }) => {
+    await Promise.all([windowLoaded, autoLoaded])
+    if (typeof au === 'boolean') { autoUpdate = au; autoTried = { v: '', at: 0 }; await ctx.storage.set('ccAuto', au ? '1' : '0'); sendSettings(); if (au) autoRun(); return }
     if (compactWindow !== 0 && !windowOk(compactWindow)) return sendSettings()
     defaultWindow = compactWindow
     await ctx.storage.set('compactWindow', String(compactWindow))
@@ -2872,7 +2943,7 @@ module.exports = async function setup(ctx) {
 
   // ── Reload survivors: a `claude -p` started by a previous backend keeps running after the backend is restarted.
   // Adopt it, so the UI shows it as busy, keeps following its session file and does not let a second run start on the same session.
-  ctx.ipc.on('running-list', () => { ctx.ipc.send('running-list', busyList()); for (const id of Object.keys(live)) pushTasks(live[id]) })
+  ctx.ipc.on('running-list', () => { ctx.ipc.send('running-list', busyList()); for (const id of Object.keys(live)) { pushTasks(live[id]); pushSubs(live[id]) } })
   // follow an adopted process until it exits. alive() → true / false, or null when that cannot be told (host unreachable)
   const adopt = (id, cwd, pr, alive) => {
     running.add(id); busy.add(id); runCwd[id] = cwd; runProc[id] = pr
