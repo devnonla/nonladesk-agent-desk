@@ -510,6 +510,8 @@ module.exports = async function setup(ctx) {
   const runProc = {} // session id -> child process (or {pid} of an adopted one)
   const live = {} // session id -> stream-json process we own: { p, cwd, sig, mode, model, tasks, idle, poll, closed, exited }
   const stopped = new Set() // sessions the user stopped: not an error
+  const turnEndHooks = [] // (session id, cwd, error) for every turn that ends: scheduled tasks use it
+  const agentLast = {} // cwd -> { model, effort } of its last message: a task an agent makes runs with them
   // ── Plan usage limits: every chat turn's stream carries a rate_limit_event with the account's windows (5-hour, weekly…).
   // The latest one is kept (and saved, so it shows right after a restart) and sent to the UI. Nothing is fetched for it.
   // One entry per Claude profile (an account has its own limits): { default: { at, windows }, <profile id>: … }
@@ -642,6 +644,7 @@ module.exports = async function setup(ctx) {
     ctx.ipc.send('phase', { cwd: L.cwd, phase: error ? 'idle' : 'reply', detail: '' })
     if (stopped.delete(id)) error = null
     ctx.ipc.send('send-done', { id, cwd: L.cwd, error })
+    for (const h of turnEndHooks) { try { h(id, L.cwd, error) } catch (e) { ctx.log('turn end hook failed', e && e.message) } }
     loadSession({ cwd: L.cwd, id, force: true })
     pushPeople()
     armIdle(id, L)
@@ -1628,6 +1631,7 @@ module.exports = async function setup(ctx) {
     try { await chatSend1({ cwd, text, name, mode, model, effort, images }, fromQueue, fail) } catch (e) { fail('Could not send to Claude: ' + (e && e.message || e)) }
   }
   const chatSend1 = async ({ cwd, text, name, mode, model, effort, images }, fromQueue, fail) => {
+    if (model) agentLast[cwd] = { model, effort }
     const r = remoteOf(cwd)
     let rstate = null
     if (r) {
@@ -1700,7 +1704,7 @@ module.exports = async function setup(ctx) {
   // /clear: `claude -p` cannot clear a conversation, so the app starts a fresh session for this agent
   // (the old session file stays on disk, like Claude Code's own /clear). Like Claude Desktop it always clears at once: a reply in
   // progress and the session's background tasks are stopped with the old process.
-  ctx.ipc.on('chat-clear', async ({ cwd }) => {
+  const clearChat = async (cwd) => {
     const store = await getPeople()
     if (!store[cwd]) return
     const b = store[cwd]
@@ -1713,7 +1717,366 @@ module.exports = async function setup(ctx) {
     pushPeople()
     ctx.ipc.send('chat-cleared', { cwd })
     sendContext(cwd, { reset: true }) // a fresh session: drop the old session's numbers
+  }
+  ctx.ipc.on('chat-clear', ({ cwd }) => clearChat(cwd))
+  // ── Cron for scheduled tasks. A task has one or more cron lines (local time); it runs at every minute any of them matches.
+  // 5 fields: minute hour day-of-month month day-of-week. Lists, ranges, steps, names (mon, jan) and @daily / @hourly… are read.
+  // Like Vixie cron, when day-of-month and day-of-week are both restricted, a day matches either of them.
+  const CRON = (() => {
+    const DOW = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 }
+    const MON = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 }
+    const ALIAS = { '@yearly': '0 0 1 1 *', '@annually': '0 0 1 1 *', '@monthly': '0 0 1 * *', '@weekly': '0 0 * * 0', '@daily': '0 0 * * *', '@midnight': '0 0 * * *', '@hourly': '0 * * * *' }
+    const field = (src, lo, hi, names, what) => {
+      const set = new Set()
+      for (const part of String(src).toLowerCase().split(',')) {
+        const m = /^([^/]+)(?:\/(\d+))?$/.exec(part)
+        if (!m) throw new Error('Cannot read "' + part + '" in the ' + what + ' field')
+        const step = m[2] === undefined ? 1 : Number(m[2])
+        if (step < 1) throw new Error('A step must be 1 or more (' + what + ')')
+        const val = (t) => {
+          if (names && names[t] !== undefined) return names[t]
+          if (!/^\d+$/.test(t)) throw new Error('Cannot read "' + t + '" in the ' + what + ' field')
+          const n = Number(t)
+          if (n < lo || n > hi) throw new Error('The ' + what + ' must be ' + lo + '–' + hi + ', not ' + n)
+          return n
+        }
+        let a, b
+        if (m[1] === '*') { a = lo; b = hi }
+        else if (m[1].includes('-')) { const [x, y] = m[1].split('-'); a = val(x); b = val(y); if (a > b) throw new Error('The range ' + m[1] + ' goes backwards (' + what + ')') }
+        else { a = val(m[1]); b = m[2] === undefined ? a : hi }
+        for (let v = a; v <= b; v += step) set.add(v)
+      }
+      return set
+    }
+    const parse = (expr) => {
+      const raw = String(expr || '').trim()
+      const f = (ALIAS[raw.toLowerCase()] || raw).split(/\s+/)
+      if (f.length !== 5 || !f[0]) throw new Error('A cron line has 5 fields: minute hour day-of-month month day-of-week')
+      const dow = field(f[4], 0, 7, DOW, 'day of week')
+      if (dow.has(7)) { dow.delete(7); dow.add(0) }
+      return { min: field(f[0], 0, 59, null, 'minute'), hour: field(f[1], 0, 23, null, 'hour'), dom: field(f[2], 1, 31, null, 'day of month'), mon: field(f[3], 1, 12, MON, 'month'), dow, domAny: f[2].startsWith('*'), dowAny: f[4].startsWith('*') }
+    }
+    // the problem with one line in words, or ''
+    const check = (expr) => { try { parse(expr); return '' } catch (e) { return e.message } }
+    const lines = (crons) => (Array.isArray(crons) ? crons : []).map((c) => String(c || '').trim()).filter(Boolean)
+    const compile = (crons) => lines(crons).filter((c) => !check(c)).map(parse)
+    const dayOk = (s, d) => {
+      const a = s.dom.has(d.getDate()), b = s.dow.has(d.getDay())
+      return s.domAny || s.dowAny ? a && b : a || b // a field starting with * (even */2) means AND, like Vixie cron
+    }
+    // the first whole minute after `after` (ms) that a line matches, or null if none within ~13 months
+    const nextOf = (specs, after) => {
+      if (!specs.length) return null
+      const d = new Date(after)
+      d.setSeconds(0, 0)
+      d.setMinutes(d.getMinutes() + 1)
+      const end = after + 400 * 86400000
+      while (d.getTime() <= end) {
+        const mo = specs.filter((s) => s.mon.has(d.getMonth() + 1))
+        if (!mo.length) { d.setMonth(d.getMonth() + 1, 1); d.setHours(0, 0, 0, 0); continue }
+        const dy = mo.filter((s) => dayOk(s, d))
+        if (!dy.length) { d.setDate(d.getDate() + 1); d.setHours(0, 0, 0, 0); continue }
+        const hr = dy.filter((s) => s.hour.has(d.getHours()))
+        if (!hr.length) { d.setHours(d.getHours() + 1, 0, 0, 0); continue }
+        if (hr.some((s) => s.min.has(d.getMinutes()))) return d.getTime()
+        d.setMinutes(d.getMinutes() + 1)
+      }
+      return null
+    }
+    const next = (crons, after) => nextOf(compile(crons), after)
+    const nextN = (crons, after, n) => {
+      const specs = compile(crons), out = []
+      let t = after
+      while (out.length < n) { const x = nextOf(specs, t); if (x === null) break; out.push(x); t = x }
+      return out
+    }
+    // a cron line in words: "Weekdays at 08:00 and 17:00", "Every day, every 30 min from 09:00 to 17:30"; '' when it is too unusual to say
+    const DN = ['Sundays', 'Mondays', 'Tuesdays', 'Wednesdays', 'Thursdays', 'Fridays', 'Saturdays'], MN = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+    const p2 = (n) => String(n).padStart(2, '0')
+    const and = (a) => a.length < 2 ? a.join('') : a.slice(0, -1).join(', ') + ' and ' + a[a.length - 1]
+    const describe = (expr) => {
+      let s
+      try { s = parse(expr) } catch (e) { return '' }
+      const dows = [...s.dow].sort((a, b) => a - b), doms = [...s.dom].sort((a, b) => a - b), mons = [...s.mon].sort((a, b) => a - b)
+      const hs = [...s.hour].sort((a, b) => a - b), ms = [...s.min].sort((a, b) => a - b)
+      const dowT = dows.join() === '1,2,3,4,5' ? 'weekdays' : dows.join() === '0,6' ? 'weekends' : and([...dows.filter((x) => x), ...dows.filter((x) => !x)].map((x) => DN[x]))
+      const domT = 'day ' + and(doms.map(String)) + ' of the month'
+      const dowR = dows.length < 7, domR = doms.length < 31
+      if (domR && doms.length > 6) return ''
+      let days = !dowR && !domR ? 'every day' : !domR ? dowT : !dowR ? 'on ' + domT : 'on ' + domT + (s.domAny || s.dowAny ? ' if it is ' : ' and on ') + dowT
+      let times
+      if (hs.length * ms.length <= 6) times = 'at ' + and(hs.flatMap((h) => ms.map((m) => p2(h) + ':' + p2(m))))
+      else {
+        const range = hs.length === 24 ? '' : hs.every((h, i) => !i || h === hs[i - 1] + 1) ? ' from ' + p2(hs[0]) + ':' + p2(ms[0]) + ' to ' + p2(hs[hs.length - 1]) + ':' + p2(ms[ms.length - 1]) : ' in hours ' + and(hs.map(String))
+        const d = ms.length > 1 ? ms[1] - ms[0] : 60
+        const even = ms.every((m, i) => !i || m - ms[i - 1] === d) && 60 - ms[ms.length - 1] + ms[0] === d
+        if (ms.length === 60) times = 'every minute' + range
+        else if (even) times = (d === 60 ? 'every hour' : 'every ' + d + ' min') + range
+        else return ''
+      }
+      const mon = mons.length < 12 ? ', in ' + and(mons.map((m) => MN[m - 1])) : ''
+      const out = (days === 'every day' && !times.startsWith('at') ? times : days + (times.startsWith('at') ? ' ' : ', ') + times) + mon
+      return out.charAt(0).toUpperCase() + out.slice(1)
+    }
+    const describeAll = (crons) => lines(crons).map((c) => describe(c) || c).join('; ')
+    return { parse, check, lines, next, nextN, describe, describeAll }
+  })()
+
+  // ── Scheduled tasks: a prompt sent to an agent at the times its cron lines give, as if you typed it (same session, same chat).
+  // The timer lives here, so a task runs only while Agent Desk is open. nextRun is saved BEFORE a run starts: any write to the app
+  // restarts this backend, and a restart must never run a task twice. A time missed while the Mac slept or the app was closed runs
+  // once when it is back (within CATCH_UP_MS), never once per missed time. A task whose agent is replying waits for the turn to end.
+  const TICK_MS = 20000, ON_TIME_MS = 3 * 60000, CATCH_UP_MS = 12 * 3600000, WAIT_MAX_MS = 2 * 3600000, KEEP_RUNS = 30
+  let schedTasks = null
+  const schedLoaded = Promise.resolve(ctx.storage.get('schedules')).then((v) => {
+    let l = []
+    try { l = JSON.parse(v || '[]') } catch (e) {}
+    schedTasks = Array.isArray(l) ? l.filter((t) => t && t.id && t.cwd) : []
+    // a run that was going when the backend stopped: its turn may have finished, but nothing saw it end
+    for (const t of schedTasks) for (const r of t.runs || []) if (r.status === 'running') Object.assign(r, { status: 'error', error: 'Agent Desk restarted during this run', end: r.end || Date.now() })
+  }).catch(() => { schedTasks = [] })
+  const schedSave = () => ctx.storage.set('schedules', JSON.stringify(schedTasks || [])).catch(() => {})
+  const schedPush = () => ctx.ipc.send('schedules', { list: (schedTasks || []).map((t) => ({ ...t, when: CRON.describeAll(t.crons) })), now: Date.now() })
+  const schedPlan = (t, from) => { t.nextRun = t.enabled ? CRON.next(t.crons, from || Date.now()) : null }
+  const schedRun = (t, run) => { t.runs = [run, ...(t.runs || [])].slice(0, KEEP_RUNS); return run }
+  const schedFire = (t, due, how) => {
+    const run = schedRun(t, { id: ctx.crypto.randomUUID(), at: Date.now(), due, how, status: 'waiting' })
+    t.lastRun = run.at
+    return schedStart(t, run)
+  }
+  // send the prompt now if the agent is free, else leave the run waiting (the next tick tries again)
+  const schedStarting = new Set() // run ids being started: a tick and Run now must not send the same run twice
+  const schedStart = async (t, run) => {
+    if (run.status !== 'waiting' || schedStarting.has(run.id)) return
+    schedStarting.add(run.id)
+    try { await schedStart1(t, run) } finally { schedStarting.delete(run.id) }
+  }
+  const schedStart1 = async (t, run) => {
+    const store = await getPeople()
+    const a = store[t.cwd]
+    const finish = (status, error) => { Object.assign(run, { status, error: error || '', end: Date.now() }); schedSave(); schedPush() }
+    if (!a) return finish('error', 'The agent was removed')
+    const sid = a.sessionId, L = sid && live[sid]
+    if (sid && (busy.has(sid) || (running.has(sid) && !L))) {
+      if (Date.now() - run.at > WAIT_MAX_MS) return finish('skipped', 'The agent was busy for 2 hours')
+      if (!run.busy) { run.busy = true; schedSave(); schedPush() }
+      return
+    }
+    // a fresh conversation, unless background tasks are running in the old one (clearing would stop them)
+    if (t.fresh && sid) { if (L && L.tasks.length) run.note = 'Kept the conversation: background tasks were running in it'; else await clearChat(t.cwd) }
+    run.status = 'running'
+    schedSave(); schedPush()
+    ctx.ipc.send('schedule-start', { cwd: t.cwd, name: t.name })
+    let failed = false
+    const fail = (msg) => { failed = true; ctx.ipc.send('send-done', { cwd: t.cwd, error: msg }); finish('error', msg); ctx.ipc.send('schedule-done', { cwd: t.cwd, name: t.name, error: msg }) }
+    try {
+      await chatSend1({ cwd: t.cwd, text: t.prompt, name: 'Scheduled · ' + t.name, mode: 'bypassPermissions', model: t.model || (agentLast[t.cwd] || {}).model, effort: t.effort || (agentLast[t.cwd] || {}).effort }, false, fail)
+    } catch (e) { fail('Could not send to Claude: ' + (e && e.message || e)) }
+    if (failed) return
+    const after = (await getPeople())[t.cwd]
+    run.sessionId = after && after.sessionId
+    schedSave(); schedPush()
+  }
+  // the turn a scheduled run started has ended
+  turnEndHooks.push((id, cwd, error) => {
+    for (const t of schedTasks || []) {
+      const run = (t.runs || []).find((r) => r.status === 'running' && t.cwd === cwd && (!r.sessionId || r.sessionId === id))
+      if (!run) continue
+      Object.assign(run, { status: error ? 'error' : 'done', error: error || '', end: Date.now(), sessionId: run.sessionId || id })
+      schedSave(); schedPush()
+      ctx.ipc.send('schedule-done', { cwd: t.cwd, name: t.name, error: error || '' })
+    }
   })
+  const schedTick = async () => {
+    await schedLoaded
+    const now = Date.now()
+    let changed = false
+    for (const t of schedTasks) {
+      if (!t.enabled) continue
+      if (!t.nextRun) { schedPlan(t, now); changed = true; continue }
+      if (now < t.nextRun) continue
+      const late = now - t.nextRun, due = t.nextRun
+      schedPlan(t, now) // saved below, before the run starts
+      changed = true
+      if (late <= ON_TIME_MS) schedFire(t, due, 'on time')
+      else if (t.catchUp !== false && late <= CATCH_UP_MS) schedFire(t, due, 'caught up')
+      else schedRun(t, { id: ctx.crypto.randomUUID(), at: now, due, status: 'missed', error: late > CATCH_UP_MS ? 'Agent Desk was closed or the Mac was asleep' : 'Catching up is off for this task' })
+    }
+    if (changed) { await schedSave(); schedPush() }
+    for (const t of schedTasks) for (const r of t.runs || []) if (r.status === 'waiting') schedStart(t, r).catch(() => {})
+  }
+  schedLoaded.then(() => Promise.all([hostsLoaded, windowLoaded])).then(() => { schedTick(); ctx.setInterval(() => { schedTick().catch((e) => ctx.log('schedule tick failed', e && e.message)) }, TICK_MS) })
+
+  // no name given: the prompt's first line, cut at a word
+  const autoName = (prompt) => { const l = String(prompt || '').trim().split('\n')[0].replace(/\s+/g, ' '); return l.length <= 48 ? l || 'Scheduled task' : l.slice(0, 48).replace(/\s+\S*$/, '') + '…' }
+  const schedClean = (o, old) => {
+    const crons = CRON.lines(o.crons)
+    if (!crons.length) return { error: 'Add at least one cron line' }
+    for (const c of crons) { const e = CRON.check(c); if (e) return { error: c + ': ' + e } }
+    if (!String(o.prompt || '').trim()) return { error: 'Write what the agent should do' }
+    if (!o.cwd) return { error: 'Pick an agent' }
+    return { task: {
+      ...(old || { id: ctx.crypto.randomUUID(), createdAt: Date.now(), runs: [] }),
+      cwd: String(o.cwd), name: String(o.name || '').trim().slice(0, 80) || autoName(o.prompt), prompt: String(o.prompt).slice(0, 20000), crons,
+      enabled: o.enabled !== false, fresh: !!o.fresh, catchUp: o.catchUp !== false,
+      model: typeof o.model === 'string' ? o.model : (old && old.model), effort: typeof o.effort === 'string' ? o.effort : (old && old.effort),
+    } }
+  }
+  ctx.ipc.on('schedules-load', async () => { await schedLoaded; schedPush() })
+  ctx.ipc.on('schedule-save', async (o) => {
+    await schedLoaded
+    const store = await getPeople()
+    if (!o || !store[o.cwd]) return ctx.ipc.send('schedule-saved', { rid: o && o.rid, error: 'That agent is no longer in the list' })
+    const i = o.id ? schedTasks.findIndex((t) => t.id === o.id) : -1
+    const { task, error } = schedClean(o, i >= 0 ? schedTasks[i] : null)
+    if (error) return ctx.ipc.send('schedule-saved', { rid: o.rid, error })
+    schedPlan(task)
+    if (i >= 0) schedTasks[i] = task; else schedTasks.push(task)
+    await schedSave(); schedPush()
+    ctx.ipc.send('schedule-saved', { rid: o.rid, id: task.id })
+  })
+  ctx.ipc.on('schedule-toggle', async ({ id, enabled }) => {
+    await schedLoaded
+    const t = schedTasks.find((x) => x.id === id)
+    if (!t) return
+    t.enabled = !!enabled
+    schedPlan(t)
+    if (!t.enabled) for (const r of t.runs || []) if (r.status === 'waiting') Object.assign(r, { status: 'skipped', error: 'The task was turned off', end: Date.now() })
+    await schedSave(); schedPush()
+  })
+  ctx.ipc.on('schedule-delete', async ({ id }) => { await schedLoaded; schedTasks = schedTasks.filter((t) => t.id !== id); await schedSave(); schedPush() })
+  ctx.ipc.on('schedule-run-now', async ({ id }) => {
+    await schedLoaded
+    const t = schedTasks.find((x) => x.id === id)
+    if (!t) return
+    if ((t.runs || []).some((r) => r.status === 'waiting' || r.status === 'running')) return ctx.ipc.send('notice', '"' + t.name + '" is already running or waiting for its agent')
+    schedFire(t, Date.now(), 'by hand')
+    await schedSave(); schedPush()
+  })
+  ctx.ipc.on('schedule-preview', ({ rid, crons }) => {
+    const ls = CRON.lines(crons)
+    ctx.ipc.send('schedule-preview', { rid, errors: ls.map((c) => CRON.check(c)), texts: ls.map((c) => CRON.describe(c)), next: CRON.nextN(ls, Date.now(), 6) })
+  })
+  // "8am and 5pm on weekdays" → cron lines, written by Claude (Haiku, one turn, no session kept)
+  ctx.ipc.on('schedule-write-cron', ({ rid, text }) => {
+    const reply = (o) => ctx.ipc.send('schedule-write-cron', { rid, ...o })
+    const want = String(text || '').trim().slice(0, 500)
+    if (!want) return reply({ error: 'Describe when it should run' })
+    const prompt = 'Turn this schedule into cron lines with 5 fields: minute hour day-of-month month day-of-week (local time, day of week 0 = Sunday). ' +
+      'Use one line when one line can say it; use more lines only when it cannot (for example 08:30 and 17:00). ' +
+      'Reply with only the cron lines, one per line, no other text, no code fences.\n\nSchedule: ' + want
+    let out = '', done = false
+    const p = own(ctx.childProcess.spawn(claudeBin(), ['-p', prompt, '--model', 'haiku', '--output-format', 'json', '--no-session-persistence', '--max-turns', '1'], { cwd: ctx.homePath, env: claudeEnv(cfgEnvById(cfgActiveId())), stdio: ['ignore', 'pipe', 'pipe'] }))
+    const end = (o) => { if (done) return; done = true; killHard(p); reply(o) }
+    p.stdout.on('data', (d) => { out += d })
+    p.on('error', (e) => end({ error: e.code === 'ENOENT' ? NOT_INSTALLED : e.message }))
+    p.on('close', () => {
+      let res = ''
+      try { const j = JSON.parse(out); res = typeof j.result === 'string' ? j.result : ''; if (j.is_error) return end({ error: loginErr(null, res) || res || 'Claude could not answer' }) } catch (e) { return end({ error: 'Claude could not answer' }) }
+      const crons = res.split('\n').map((l) => l.replace(/`/g, '').trim()).filter((l) => l && !CRON.check(l))
+      end(crons.length ? { crons } : { error: 'Claude did not write a cron line for that. Try other words.' })
+    })
+    ctx.setTimeout(() => end({ error: 'Claude took too long to answer' }), 60000)
+  })
+
+  // ── Scheduled tasks as MCP tools: every agent gets the server "agent-desk-schedules" (served by the browser MCP's HTTP server,
+  // path /sched/<agent key>), so you can say "check the CI every weekday at 9" in its chat and it makes the task itself.
+  // An agent sees and changes only its own tasks; a request's agent comes from its URL and is checked against its token's host.
+  const SCHED_MAX_PER_AGENT = 50, SCHED_MIN_GAP_MS = 5 * 60000
+  const agentKeyOf = (cwd) => ctx.crypto.createHash('sha256').update(String(cwd)).digest('hex').slice(0, 16)
+  const localTime = (t) => { const d = new Date(t), p = (n) => String(n).padStart(2, '0'); return ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][d.getDay()] + ' ' + d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) }
+  const tzName = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'local' } catch (e) { return 'local' } }
+  const CRONS_DOC = 'Cron lines, 5 fields each: minute hour day-of-month month day-of-week, in the Mac\'s local time (day of week 0 or 7 = Sunday, 1-5 = Monday to Friday; names like mon, jan and @daily work). ' +
+    'A task runs at every time any of its lines gives. Examples: ["0 8,17 * * *"] = 08:00 and 17:00 every day; ["30 8 * * 1-5", "0 17 * * 1-5"] = 08:30 and 17:00 on weekdays; ["0 9 1 * *"] = 09:00 on the 1st of each month. At most one run every 5 minutes.'
+  const SCHED_TOOLS = [
+    { name: 'schedule_list', description: 'List this agent\'s scheduled tasks in Agent Desk, with their next run times and recent runs.', inputSchema: { type: 'object', properties: {} } },
+    { name: 'schedule_create', description: 'Create a scheduled task for this agent: at each time its cron lines give, Agent Desk sends the prompt to this agent as a new message, as if the user typed it. Use it when the user asks for something on a schedule, regularly, or later. Then tell the user the name and the next run times from the result.', inputSchema: { type: 'object', properties: {
+      name: { type: 'string', description: 'A short name the user will recognize, e.g. "Morning CI check".' },
+      prompt: { type: 'string', description: 'What this agent is told at each run. Write it so it makes sense on its own, without this conversation: say what to do, where, and how to report.' },
+      crons: { type: 'array', items: { type: 'string' }, description: CRONS_DOC },
+      fresh: { type: 'boolean', description: 'true: start a new conversation for each run (best for independent checks and reports). false (default): send the prompt into this agent\'s current conversation.' },
+      catch_up: { type: 'boolean', description: 'Run once when Agent Desk is back if a time was missed while the Mac slept or the app was closed (up to 12 hours late). Default true.' },
+      enabled: { type: 'boolean', description: 'Default true.' },
+    }, required: ['name', 'prompt', 'crons'] } },
+    { name: 'schedule_update', description: 'Change a scheduled task of this agent. Pass its id and only the fields to change (enabled: false pauses it).', inputSchema: { type: 'object', properties: {
+      id: { type: 'string' }, name: { type: 'string' }, prompt: { type: 'string' }, crons: { type: 'array', items: { type: 'string' }, description: CRONS_DOC }, fresh: { type: 'boolean' }, catch_up: { type: 'boolean' }, enabled: { type: 'boolean' },
+    }, required: ['id'] } },
+    { name: 'schedule_delete', description: 'Delete a scheduled task of this agent, with its run history.', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
+    { name: 'schedule_preview', description: 'Check cron lines without saving: says what is wrong with a line, or gives the next run times. Use it when unsure a cron says what the user wants.', inputSchema: { type: 'object', properties: { crons: { type: 'array', items: { type: 'string' }, description: CRONS_DOC } }, required: ['crons'] } },
+  ]
+  const schedView = (t) => ({
+    id: t.id, name: t.name, prompt: t.prompt, crons: t.crons, when: CRON.describeAll(t.crons), enabled: !!t.enabled, fresh: !!t.fresh, catch_up: t.catchUp !== false, made_by: t.by === 'agent' ? 'agent' : 'user',
+    next_runs: t.enabled ? CRON.nextN(t.crons, Date.now(), 5).map(localTime) : [],
+    recent_runs: (t.runs || []).slice(0, 5).map((r) => ({ at: localTime(r.at), status: r.status, ...(r.error ? { error: r.error } : {}) })),
+  })
+  // cron lines an agent may save: valid, and never two runs closer than SCHED_MIN_GAP_MS (a typo like "* 9 * * *" would send 60 prompts an hour)
+  const agentCronProblem = (crons) => {
+    const ls = CRON.lines(crons)
+    if (!ls.length) return 'crons is empty: give at least one cron line.'
+    for (const c of ls) { const e = CRON.check(c); if (e) return '"' + c + '": ' + e }
+    const next = CRON.nextN(ls, Date.now(), 40)
+    if (!next.length) return 'These cron lines never run (within the next year).'
+    for (let i = 1; i < next.length; i++) if (next[i] - next[i - 1] < SCHED_MIN_GAP_MS) return 'These cron lines run more often than every 5 minutes (' + localTime(next[i - 1]) + ' and ' + localTime(next[i]) + '). Use a minute list or a step such as */15.'
+    return ''
+  }
+  const schedMcp = async (key, host, msg) => {
+    const { id, method, params } = msg || {}
+    if (!method || id === undefined || id === null) return null
+    const ok = (result) => ({ jsonrpc: '2.0', id, result })
+    if (method === 'initialize') return ok({ protocolVersion: (params && params.protocolVersion) || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'agent-desk-schedules', version: '1.0.0' },
+      instructions: 'Scheduled tasks of this agent in Agent Desk (the app on the user\'s Mac that runs you). At each time a task\'s cron lines give, Agent Desk sends its prompt to you as a new message, and the run shows in your chat. ' +
+        'Use these tools when the user asks you to do something on a schedule, regularly, or at a later time ("every morning", "each weekday at 5pm", "every 30 minutes during work hours"). Times are the Mac\'s local time (' + tzName() + '). ' +
+        'Tasks run only while Agent Desk is open. The user sees every task on the Scheduled page and can change or delete it there.' })
+    if (method === 'ping') return ok({})
+    if (method === 'tools/list') return ok({ tools: SCHED_TOOLS })
+    if (method !== 'tools/call') return { jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found: ' + method } }
+    const text = (o) => ok({ content: [{ type: 'text', text: typeof o === 'string' ? o : JSON.stringify(o, null, 1) }] })
+    const fail = (m) => ok({ content: [{ type: 'text', text: m }], isError: true })
+    const name = params && params.name, a = (params && params.arguments) || {}
+    await schedLoaded
+    const store = await getPeople()
+    const cwd = Object.keys(store).find((c) => agentKeyOf(c) === key)
+    const r = cwd && remoteOf(cwd)
+    // a local token only reaches local agents; a host's token only reaches that host's agents
+    if (!cwd || (host ? !r || r.dest !== host : !!r)) return fail('This agent is not in Agent Desk.')
+    const mine = schedTasks.filter((t) => t.cwd === cwd)
+    const find = () => mine.find((t) => t.id === a.id) || null
+    const told = (what, t) => ctx.ipc.send('schedule-by-agent', { cwd, what, name: t.name })
+    const now = { now: localTime(Date.now()), timezone: tzName() }
+    if (name === 'schedule_list') return text({ ...now, tasks: mine.map(schedView) })
+    if (name === 'schedule_preview') {
+      const ls = CRON.lines(a.crons), errors = ls.map((c) => CRON.check(c)).filter(Boolean)
+      return errors.length ? fail(errors.join('\n')) : text({ ...now, next_runs: CRON.nextN(ls, Date.now(), 8).map(localTime), ...(agentCronProblem(ls) ? { problem: agentCronProblem(ls) } : {}) })
+    }
+    if (name === 'schedule_delete') {
+      const t = find()
+      if (!t) return fail('No scheduled task of this agent has id "' + String(a.id || '').slice(0, 80) + '". Call schedule_list for the ids.')
+      schedTasks = schedTasks.filter((x) => x.id !== t.id)
+      await schedSave(); schedPush(); told('deleted', t)
+      return text('Deleted "' + t.name + '".')
+    }
+    if (name === 'schedule_create' || name === 'schedule_update') {
+      const old = name === 'schedule_update' ? find() : null
+      if (name === 'schedule_update' && !old) return fail('No scheduled task of this agent has id "' + String(a.id || '').slice(0, 80) + '". Call schedule_list for the ids.')
+      if (!old && mine.length >= SCHED_MAX_PER_AGENT) return fail('This agent already has ' + SCHED_MAX_PER_AGENT + ' scheduled tasks. Delete some first.')
+      const o = {
+        cwd, name: a.name !== undefined ? a.name : old && old.name, prompt: a.prompt !== undefined ? a.prompt : old && old.prompt,
+        crons: a.crons !== undefined ? (Array.isArray(a.crons) ? a.crons : [a.crons]) : old && old.crons,
+        fresh: a.fresh !== undefined ? a.fresh : old ? old.fresh : false, catchUp: a.catch_up !== undefined ? a.catch_up : old ? old.catchUp : true,
+        enabled: a.enabled !== undefined ? a.enabled : old ? old.enabled : true,
+      }
+      if (a.crons !== undefined || !old) { const p = agentCronProblem(o.crons); if (p) return fail(p) }
+      const { task, error } = schedClean(o, old)
+      if (error) return fail(error)
+      if (!old) { task.by = 'agent'; const l = agentLast[cwd]; if (l) { task.model = l.model; task.effort = l.effort } }
+      schedPlan(task)
+      if (old) schedTasks[schedTasks.indexOf(old)] = task; else schedTasks.push(task)
+      if (old && !task.enabled) for (const x of task.runs || []) if (x.status === 'waiting') Object.assign(x, { status: 'skipped', error: 'The task was turned off', end: Date.now() })
+      await schedSave(); schedPush(); told(old ? 'changed' : 'created', task)
+      return text({ ...now, [old ? 'updated' : 'created']: schedView(task) })
+    }
+    return fail('Unknown tool: ' + name)
+  }
   ctx.ipc.on('chat-load', async ({ cwd }) => {
     const b = (await getPeople())[cwd]
     if (b && b.sessionId) loadSession({ cwd, id: b.sessionId, force: true })
@@ -3000,6 +3363,7 @@ module.exports = async function setup(ctx) {
     ctx.ipc.send('running-list', busyList())
   }
   const browsers = setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf, claudeEnv, killHard, sshExec })
+  browsers.setSchedMcp(schedMcp)
   adoptOrphans().catch((e) => ctx.log('adopt failed', e.message))
   ctx.log('Agent Desk backend ready:', dir)
   return () => { browsers.close(); if (setupProc) { try { setupProc.kill() } catch (e) {} } ; for (const k of Object.keys(shells)) { try { shells[k].p.kill() } catch (e) {} } ; for (const p of kids) { try { p.kill('SIGKILL') } catch (e) {} } ; fwdCleanup(); ctx.log('cleanup') }
@@ -3280,7 +3644,8 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
   const baseDir = path.join(ctx.homePath, '.nonla-desk', 'agent-desk', 'browsers')
   try { fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 }) } catch (e) {}
   const sleep = (ms) => new Promise((r) => ctx.setTimeout(r, ms))
-  const SERVER = 'agent-desk-browser'
+  const SERVER = 'agent-desk-browser', SCHED_SERVER = 'agent-desk-schedules'
+  let schedMcp = null // (agent key, SSH host or null, JSON-RPC message) → answer: the scheduled-task tools, set by setup
   const CHROMES = [
     ['Google Chrome', 'Applications/Google Chrome.app/Contents/MacOS/Google Chrome'],
     ['Chromium', 'Applications/Chromium.app/Contents/MacOS/Chromium'],
@@ -4380,8 +4745,9 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
     try { hostTokens = JSON.parse((await ctx.storage.get('browserMcpHostSecrets')) || '{}') || {} } catch (e) { hostTokens = {} }
     const want = Number(await ctx.storage.get('browserMcpPort')) || 0
     const srv = http.createServer((req, res) => {
-      const m = /^\/mcp\/([a-f0-9]{16})\/?$/.exec((req.url || '').split('?')[0])
-      if (!m) { res.writeHead(404); return res.end() }
+      const m0 = /^\/(mcp|sched)\/([a-f0-9]{16})\/?$/.exec((req.url || '').split('?')[0])
+      if (!m0) { res.writeHead(404); return res.end() }
+      const kind = m0[1], m = [m0[0], m0[2]] // m[1]: the agent key
       // no web pages: a browser sends Origin on what a page posts, and a DNS name rebound to 127.0.0.1 shows up in Host
       if (req.headers.origin !== undefined || !/^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(req.headers.host || '')) { res.writeHead(403); return res.end() }
       const auth = String(req.headers.authorization || '').replace(/^Bearer /, '')
@@ -4405,6 +4771,13 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
         try { msg = JSON.parse(body) } catch (e) { res.writeHead(400); return res.end() }
         if (!msg || typeof msg !== 'object') { res.writeHead(400); return res.end() }
         const send = (code, obj, hdr) => { res.writeHead(code, { 'Content-Type': 'application/json', ...(hdr || {}) }); res.end(obj === null ? '' : JSON.stringify(obj)) }
+        // scheduled-task tools keep no state between calls: no MCP session
+        if (kind === 'sched') {
+          if (!schedMcp) return send(503, { jsonrpc: '2.0', id: null, error: { code: -32603, message: 'Agent Desk is starting' } })
+          if (Array.isArray(msg)) { const out = (await Promise.all(msg.map((x) => schedMcp(m[1], host, x)))).filter(Boolean); return out.length ? send(200, out) : send(202, null) }
+          const out = await schedMcp(m[1], host, msg)
+          return out ? send(200, out) : send(202, null)
+        }
         let sid = req.headers['mcp-session-id']
         const isInit = (Array.isArray(msg) ? msg : [msg]).some((x) => x && x.method === 'initialize')
         if (isInit) { sid = ctx.crypto.randomUUID(); mcpSessions.set(sid, newSession()) }
@@ -4463,9 +4836,10 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
     return file
   }
 
-  // --mcp-config for an agent: nothing until a browser profile is added to it
+  // --mcp-config for an agent: the scheduled-task tools always, the browser tools once a browser profile is added to it
   const mcpArgs = async (cwd, store) => {
-    if (!(await profilesOf((store || await getPeople())[cwd])).length) return []
+    const withBrowser = (await profilesOf((store || await getPeople())[cwd])).length > 0
+    if (!withBrowser && !schedMcp) return []
     await start()
     const r = remoteOf(cwd)
     if (r) {
@@ -4473,7 +4847,11 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
       // the forward failed (the port is taken on the host, or ssh could not connect): no browser, so the token never goes to another listener
       if (!rtun[r.dest] || !rtun[r.dest].p) { ctx.log('no browser for ' + cwd + ': tunnel to ' + r.dest + ' is not up', rtun[r.dest] && rtun[r.dest].err.trim().split('\n').pop()); return [] }
     }
-    const cfg = { mcpServers: { [SERVER]: { type: 'http', url: 'http://127.0.0.1:' + port + '/mcp/' + agentKey(cwd), headers: { Authorization: 'Bearer ' + (await tokenFor(r && r.dest)) } } } }
+    const headers = { Authorization: 'Bearer ' + (await tokenFor(r && r.dest)) }
+    const servers = {}
+    if (schedMcp) servers[SCHED_SERVER] = { type: 'http', url: 'http://127.0.0.1:' + port + '/sched/' + agentKey(cwd), headers }
+    if (withBrowser) servers[SERVER] = { type: 'http', url: 'http://127.0.0.1:' + port + '/mcp/' + agentKey(cwd), headers }
+    const cfg = { mcpServers: servers }
     const file = await writeConfig(r && r.dest, agentKey(cwd) + '-' + port + '.json', JSON.stringify(cfg))
     if (!file) { ctx.log('no browser for ' + cwd + ': could not write its config on ' + r.dest); return [] }
     return ['--mcp-config', file]
@@ -4709,6 +5087,7 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
 
   return {
     mcpArgs,
+    setSchedMcp: (fn) => { schedMcp = fn },
     close: () => {
       for (const B of Object.values(conns)) { try { B.ws.close() } catch (e) {} }
       for (const t of Object.values(rtun)) if (t.p) killHard(t.p)

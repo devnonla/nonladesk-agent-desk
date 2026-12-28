@@ -110,7 +110,7 @@ function PlanUsage({ ctx, usage, placement = 'topRight' }) {
       <span style={{ display: 'inline-flex' }}>
         <style>{'.ad-usage-btn:hover{background:var(--muted)!important}'}</style>
         <Popover trigger="click" placement={placement} open={open} onOpenChange={setOpen} content={card}
-          styles={{ body: { width: 360, maxWidth: 'calc(100vw - 24px)', padding: '16px 18px 18px', fontSize: 14, color: 'var(--foreground)', background: 'var(--popover, var(--background))', border: '1px solid var(--border)', borderRadius: 14, boxShadow: '0 12px 32px rgba(0,0,0,.14)', zIndex: 1000 } }}>
+          styles={{ body: { width: 360, maxWidth: 'calc(100vw - 24px)', padding: '16px 18px 18px', fontSize: 14, color: 'var(--foreground)', background: 'var(--popover, var(--background))', border: '1px solid var(--border)', borderRadius: 14, boxShadow: '0 12px 32px rgba(0,0,0,.10)', zIndex: 1000 } }}>
         <button type="button" className="ad-usage-btn" aria-label="Plan usage limits" aria-expanded={open}
           style={{ width: 24, height: 24, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: 0, border: 0, borderRadius: 6, cursor: 'pointer', color: 'inherit', background: open ? 'var(--muted)' : 'transparent' }}>
           <svg width="16" height="16" viewBox="0 0 16 16"><circle cx="8" cy="8" r={R} fill="none" stroke="var(--border)" strokeWidth="2.3" /><circle cx="8" cy="8" r={R} fill="none" stroke={usageColor(tu)} strokeWidth="2.3" strokeLinecap="round" strokeDasharray={C * Math.min(1, tu) + ' ' + C} transform="rotate(-90 8 8)" /></svg>
@@ -227,9 +227,9 @@ function ContextMeter({ ctx, cwd, model, busy, onCompact, onSettings }) {
   return (
     <Tooltip title={open ? null : label}>
       <span style={{ display: 'inline-flex' }}>
-        <style>{'.ad-usage-btn:hover{background:var(--muted)!important}.ad-usage-btn:focus-visible,.ad-ctx-more:focus-visible{outline:2px solid #2563eb;outline-offset:1px}'}</style>
+        <style>{'.ad-usage-btn:hover{background:var(--muted)!important}.ad-usage-btn:focus-visible,.ad-ctx-more:focus-visible{outline:2px solid var(--nonla-brand);outline-offset:1px}'}</style>
         <Popover trigger="click" placement="topRight" open={open} onOpenChange={(v) => { setOpen(v); if (v) ctx.ipc.send('context-usage', { cwd, model, open: true }) }} content={card}
-          styles={{ body: { width: 360, maxWidth: 'calc(100vw - 24px)', maxHeight: 'min(680px, calc(100vh - 90px))', overflowY: 'auto', padding: '16px 18px', fontSize: 13.5, color: 'var(--foreground)', background: 'var(--popover, var(--background))', border: '1px solid var(--border)', borderRadius: 14, boxShadow: '0 12px 32px rgba(0,0,0,.14)', zIndex: 1000 } }}>
+          styles={{ body: { width: 360, maxWidth: 'calc(100vw - 24px)', maxHeight: 'min(680px, calc(100vh - 90px))', overflowY: 'auto', padding: '16px 18px', fontSize: 13.5, color: 'var(--foreground)', background: 'var(--popover, var(--background))', border: '1px solid var(--border)', borderRadius: 14, boxShadow: '0 12px 32px rgba(0,0,0,.10)', zIndex: 1000 } }}>
           <button type="button" className="ad-usage-btn" aria-label={label} aria-expanded={open} style={{ width: 32, height: 24, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: 0, border: 0, borderRadius: 6, cursor: 'pointer', background: open ? 'var(--muted)' : 'transparent' }}>
             <span style={{ width: 22, height: 12, borderRadius: 6, padding: 2, boxSizing: 'border-box', background: 'var(--border)', display: 'flex' }}>
               <span style={{ width: data ? Math.max(30, used * 100) + '%' : 0, height: '100%', borderRadius: 4, background: usageColor(data && data.autoCompactThreshold ? total / data.autoCompactThreshold : used) }} />
@@ -474,7 +474,7 @@ function SearchPanel({ ctx, root, active, onOpen }) {
               </div>
               {shut ? null : f.matches.map((mt, i) => (
                 <div key={i} className="ca-row" onClick={() => open(f, mt)} title={'Line ' + mt.line}
-                  style={{ display: 'flex', gap: 8, padding: '2px 8px 2px 30px', fontSize: 12.5, cursor: 'pointer', borderRadius: 6, background: active && active.path === f.path && active.line === mt.line ? 'rgba(37,99,235,.12)' : undefined }}>
+                  style={{ display: 'flex', gap: 8, padding: '2px 8px 2px 30px', fontSize: 12.5, cursor: 'pointer', borderRadius: 6, background: active && active.path === f.path && active.line === mt.line ? 'var(--ad-sel)' : undefined }}>
                   <span style={{ flex: 1, minWidth: 0, fontFamily: MONO, fontSize: 12, whiteSpace: 'pre', overflow: 'hidden', textOverflow: 'ellipsis' }}>{lineEl(mt.text)}</span>
                   <span style={{ flexShrink: 0, fontSize: 11, color: T.mute, fontVariantNumeric: 'tabular-nums' }}>{mt.line}</span>
                 </div>
@@ -875,7 +875,7 @@ function DevPopover({ open, setOpen, running, children }) {
           </span>} />
       </Tooltip>
       {open ? (
-        <div role="dialog" aria-label="Dev servers" style={{ position: 'absolute', right: 0, top: 'calc(100% + 8px)', zIndex: 60, width: 400, maxHeight: '70vh', overflowY: 'auto', padding: '12px 14px 14px', background: 'var(--popover, var(--background))', color: 'var(--foreground)', border: '1px solid var(--border)', borderRadius: 14, boxShadow: '0 12px 32px rgba(0,0,0,.14)' }}>
+        <div role="dialog" aria-label="Dev servers" style={{ position: 'absolute', right: 0, top: 'calc(100% + 8px)', zIndex: 60, width: 400, maxHeight: '70vh', overflowY: 'auto', padding: '12px 14px 14px', background: 'var(--popover, var(--background))', color: 'var(--foreground)', border: '1px solid var(--border)', borderRadius: 14, boxShadow: '0 12px 32px rgba(0,0,0,.10)' }}>
           {children}
         </div>
       ) : null}
@@ -934,7 +934,7 @@ function ShellDock({ ctx, cwd, dock, setDock, height, setHeight }) {
   )
 }
 const TEAM_COLORS =['#d97757', '#2563eb', '#16a34a', '#9333ea', '#db2777', '#0d9488', '#ca8a04', '#64748b']
-const navRow = { display: 'flex', alignItems: 'center', gap: 12, padding: '8px 12px', borderRadius: 10, cursor: 'pointer', fontSize: 15, userSelect: 'none' }
+const navRow = { display: 'flex', alignItems: 'center', gap: 11, padding: '8px 12px', borderRadius: 10, cursor: 'pointer', fontSize: 14.5, userSelect: 'none' }
 // Right sidebar (session details) toggle
 const PanelRightIcon = ({ size = 16 }) => <svg {...svgProps(size)}><rect x="3.5" y="4.5" width="17" height="15" rx="2.5" /><path d="M14.5 4.5v15" /></svg>
 const ST_COLOR = { M: '#a16207', U: '#15803d', A: '#15803d', R: '#15803d', C: '#15803d', D: '#b91c1c', '!': '#b91c1c', T: '#a16207' }
@@ -1146,13 +1146,13 @@ const Composer = memo(function Composer({ draftKey, commands, busy, placeholder,
     <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
       <div style={{ position: 'relative' }}>
         {matches.length ? (
-          <div ref={listRef} style={{ position: 'absolute', left: 0, right: 0, bottom: 'calc(100% + 6px)', maxHeight: 264, overflowY: 'auto', padding: 4, borderRadius: 14, border: '1px solid var(--border)', background: 'var(--background)', boxShadow: '0 8px 28px rgba(0,0,0,.14)', zIndex: 20 }}>
+          <div ref={listRef} style={{ position: 'absolute', left: 0, right: 0, bottom: 'calc(100% + 6px)', maxHeight: 264, overflowY: 'auto', padding: 4, borderRadius: 14, border: '1px solid var(--border)', background: 'var(--background)', boxShadow: '0 8px 28px rgba(0,0,0,.10)', zIndex: 20 }}>
             {matches.map((n, i) => (
               <div key={n} onMouseDown={(e) => { e.preventDefault(); pick(n) }} onMouseEnter={() => setSel(i)} style={{ padding: '6px 10px', borderRadius: 9, cursor: 'pointer', fontFamily: 'ui-monospace, Menlo, monospace', fontSize: 13, background: i === sel ? 'var(--muted)' : 'transparent' }}>/{n}</div>
             ))}
           </div>
         ) : null}
-        <div style={{ display: 'flex', flexDirection: 'column', borderRadius: 16, border: '1px solid var(--border)', background: 'var(--background)', boxShadow: '0 2px 14px rgba(0,0,0,.06)' }}>
+        <div style={{ display: 'flex', flexDirection: 'column', borderRadius: 20, border: '1px solid var(--border)', background: 'var(--card)', boxShadow: '0 1px 2px rgba(0,0,0,.04), 0 6px 22px rgba(0,0,0,.06)' }}>
           {attach.length ? (
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, padding: '12px 14px 0' }}>
               {attach.map((a) => (
@@ -1821,7 +1821,7 @@ function AgentCard({ msg, generating }) {
                 <span>{mainAgent.p ? dName(mainAgent.p) : 'Main agent'} delegates{inp.description ? ' · ' + inp.description : ''}</span>
                 {mainAgent.p ? <AgentAvatar p={mainAgent.p} size={28} /> : null}
               </div>
-              <div style={{ padding: '10px 14px', borderRadius: '16px 4px 16px 16px', background: 'var(--bar)', minWidth: 0, maxWidth: '92%', wordBreak: 'break-word', fontSize: 14, textAlign: 'left' }}><ChatMarkdown content={brief} /></div>
+              <div style={{ padding: '11px 16px', borderRadius: 18, background: 'var(--bar)', minWidth: 0, maxWidth: '92%', wordBreak: 'break-word', fontSize: 14, textAlign: 'left' }}><ChatMarkdown content={brief} /></div>
             </div>
           ) : null}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 }}>
@@ -2267,7 +2267,7 @@ function SubagentView({ ctx, p, sub, running, onBack, onLinkClick }) {
         <span style={{ fontSize: 11, fontWeight: 600, padding: '1px 8px', borderRadius: 999, background: color + '1f', color, flexShrink: 0 }}>{running ? 'Working' : 'Finished'}</span>
       </div>
       <div ref={scr} onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80 }} onClickCapture={onLinkClick} style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '16px 24px 40px' }}>
-        <div className="ca-msgs" style={{ maxWidth: 700, width: 'calc(100% - 32px)', minWidth: 0, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <div className="ca-msgs" style={{ maxWidth: 760, width: 'calc(100% - 32px)', minWidth: 0, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 16 }}>
           {msgs && msgs.length ? <ChatList chat={msgs} limit={limit} onMore={() => { stick.current = false; setLimit((n) => n + 80) }} />
             : <div style={{ fontSize: 13, color: 'var(--muted-foreground)', textAlign: 'center', padding: 24 }}>{!msgs ? 'Loading…' : running ? 'The subagent is starting…' : 'No transcript found for this subagent.'}</div>}
           {running && msgs && msgs.length ? <StatusLine ctx={null} cwd={sub.sid} chat={msgs} phase={null} /> : null}
@@ -2509,7 +2509,7 @@ function ClaudeCodeSection({ ctx, cc, run, auto }) {
   const note = { checking: 'Checking…', missing: 'Claude Code was not found on this Mac', error: cc && cc.error, available: cc && 'Version ' + cc.latest + ' is available', current: 'Up to date' }[state]
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-      <style>{'.ca-spin{width:14px;height:14px;flex-shrink:0;border-radius:50%;border:2px solid var(--border);border-top-color:#d97706;animation:ca-rot .8s linear infinite}@keyframes ca-rot{to{transform:rotate(360deg)}}@media (prefers-reduced-motion:reduce){.ca-spin{animation:none}}.ca-link:hover{color:var(--foreground)!important}.ca-link:focus-visible{outline:2px solid #2563eb;outline-offset:2px;border-radius:6px}'}</style>
+      <style>{'.ca-spin{width:14px;height:14px;flex-shrink:0;border-radius:50%;border:2px solid var(--border);border-top-color:#d97706;animation:ca-rot .8s linear infinite}@keyframes ca-rot{to{transform:rotate(360deg)}}@media (prefers-reduced-motion:reduce){.ca-spin{animation:none}}.ca-link:hover{color:var(--foreground)!important}.ca-link:focus-visible{outline:2px solid var(--nonla-brand);outline-offset:2px;border-radius:6px}'}</style>
         <div style={{ borderRadius: 14, background: T.card, border: '1px solid ' + (state === 'available' ? 'rgba(217,119,6,.45)' : T.border), padding: '18px 20px', display: 'flex', flexDirection: 'column', gap: 14 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
             <span aria-hidden style={{ width: 44, height: 44, flexShrink: 0, borderRadius: 12, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', background: '#d97757', color: '#fff' }}>
@@ -2727,7 +2727,7 @@ function ClaudeAccountsPage({ ctx, cprof, usage, run, onSignIn }) {
   }
   return (
     <div style={{ height: '100%', overflowY: 'auto', background: T.bg }}>
-      <style>{'.ca-spin{width:14px;height:14px;flex-shrink:0;border-radius:50%;border:2px solid var(--border);border-top-color:#d97706;animation:ca-rot .8s linear infinite}@keyframes ca-rot{to{transform:rotate(360deg)}}@media (prefers-reduced-motion:reduce){.ca-spin{animation:none}}.ca-iconbtn:hover{background:var(--muted)!important;color:var(--foreground)!important}.ca-iconbtn:focus-visible,.ca-link:focus-visible{outline:2px solid #2563eb;outline-offset:2px;border-radius:6px}.ca-link:hover{color:var(--foreground)!important}'}</style>
+      <style>{'.ca-spin{width:14px;height:14px;flex-shrink:0;border-radius:50%;border:2px solid var(--border);border-top-color:#d97706;animation:ca-rot .8s linear infinite}@keyframes ca-rot{to{transform:rotate(360deg)}}@media (prefers-reduced-motion:reduce){.ca-spin{animation:none}}.ca-iconbtn:hover{background:var(--muted)!important;color:var(--foreground)!important}.ca-iconbtn:focus-visible,.ca-link:focus-visible{outline:2px solid var(--nonla-brand);outline-offset:2px;border-radius:6px}.ca-link:hover{color:var(--foreground)!important}'}</style>
       <div style={{ maxWidth: 760, margin: '0 auto', padding: '36px 32px 48px', display: 'flex', flexDirection: 'column', gap: 18 }}>
         <div style={{ display: 'flex', alignItems: 'flex-start', gap: 16, flexWrap: 'wrap' }}>
           <div style={{ flex: 1, minWidth: 260 }}>
@@ -2792,9 +2792,286 @@ function ClaudeSetup({ ctx, status, run, onStart, onCopy, profile = 'default', p
   )
 }
 
+// ── Scheduled tasks page: a prompt sent to an agent at the times its cron lines give (the timer is in the backend)
+const CRON_PRESETS = [
+  ['Every day 08:00', ['0 8 * * *']],
+  ['Weekdays 09:00', ['0 9 * * 1-5']],
+  ['08:00 and 17:00 daily', ['0 8,17 * * *']],
+  ['Mondays 08:30', ['30 8 * * 1']],
+  ['Every hour', ['0 * * * *']],
+]
+const RUN_LOOK = {
+  waiting: ['Waiting for the agent', '#a16207', 'rgba(161,98,7,.12)'],
+  running: ['Running', '#c2603e', 'rgba(217,119,87,.14)'],
+  done: ['Done', '#15803d', 'rgba(21,128,61,.12)'],
+  error: ['Failed', '#b91c1c', 'rgba(185,28,28,.10)'],
+  missed: ['Missed', 'var(--muted-foreground)', 'var(--muted)'],
+  skipped: ['Skipped', 'var(--muted-foreground)', 'var(--muted)'],
+}
+const DAYS3 = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+const hm = (d) => String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0')
+// "Today 17:00", "Tomorrow 08:00", "Thu 1 Jan 08:00"
+const whenText = (t) => {
+  if (!t) return ''
+  const d = new Date(t), now = new Date()
+  const day0 = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime()
+  const diff = Math.round((day0(d) - day0(now)) / 86400000)
+  const lead = diff === 0 ? 'Today' : diff === 1 ? 'Tomorrow' : diff === -1 ? 'Yesterday' : DAYS3[d.getDay()] + ' ' + d.getDate() + ' ' + d.toLocaleString('en', { month: 'short' })
+  return lead + ' ' + hm(d)
+}
+const inText = (t) => {
+  const m = Math.round((t - Date.now()) / 60000)
+  if (m < 1) return 'now'
+  if (m < 60) return 'in ' + m + ' min'
+  if (m < 1440) return 'in ' + Math.floor(m / 60) + ' h' + (m % 60 ? ' ' + (m % 60) + ' min' : '')
+  return 'in ' + Math.round(m / 1440) + ' d'
+}
+const ClockIcon = ({ size = 18 }) => <svg {...svgProps(size)}><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg>
+const RunPill = ({ r }) => {
+  const k = RUN_LOOK[r.status] || RUN_LOOK.missed
+  return <span title={r.error || r.note || ''} style={{ flexShrink: 0, fontSize: 11.5, fontWeight: 500, padding: '2px 9px', borderRadius: 999, color: k[1], background: k[2] }}>{r.status === 'waiting' && r.busy ? 'Waiting · agent busy' : k[0]}</span>
+}
+
+function ScheduleEditor({ ctx, draft, setDraft, people, onClose }) {
+  const [preview, setPreview] = useStateR({ errors: [], texts: [], next: [] })
+  const [words, setWords] = useStateR('')
+  const [writing, setWriting] = useStateR(false)
+  const [saving, setSaving] = useStateR(false)
+  const [err, setErr] = useStateR('')
+  const [whenErr, setWhenErr] = useStateR('')
+  const [cronOpen, setCronOpen] = useStateR(false)
+  const [more, setMore] = useStateR(false)
+  const rid = useRefR(0)
+  const set = (k, v) => setDraft((d) => ({ ...d, [k]: v }))
+  const crons = draft.crons.length ? draft.crons : ['']
+  useEffectR(() => {
+    const offs = [
+      ctx.ipc.on('schedule-preview', (d) => { if (d.rid === rid.current) setPreview({ errors: d.errors || [], texts: d.texts || [], next: d.next || [] }) }),
+      ctx.ipc.on('schedule-write-cron', (d) => {
+        if (d.rid !== rid.current) return
+        setWriting(false)
+        if (d.error) return setWhenErr(d.error)
+        setWhenErr('')
+        setWords('')
+        setDraft((x) => ({ ...x, crons: d.crons }))
+      }),
+      ctx.ipc.on('schedule-saved', (d) => {
+        if (d.rid !== rid.current) return
+        setSaving(false)
+        if (d.error) return setErr(d.error)
+        onClose()
+      }),
+    ]
+    return () => offs.forEach((o) => o())
+  }, [])
+  useEffectR(() => {
+    const t = setTimeout(() => { rid.current++; ctx.ipc.send('schedule-preview', { rid: rid.current, crons: draft.crons }) }, 150)
+    return () => clearTimeout(t)
+  }, [JSON.stringify(draft.crons)])
+  const lines = (draft.crons || []).map((c) => c.trim()).filter(Boolean)
+  const bad = preview.errors.some(Boolean)
+  const okLines = lines.length && !bad
+  const canSave = draft.cwd && draft.prompt.trim() && okLines && !saving && !writing
+  const write = () => { if (!words.trim() || writing) return; setWriting(true); setWhenErr(''); rid.current++; ctx.ipc.send('schedule-write-cron', { rid: rid.current, text: words }) }
+  const save = () => { if (!canSave) return; setSaving(true); setErr(''); rid.current++; ctx.ipc.send('schedule-save', { ...draft, rid: rid.current }) }
+  const label = { fontSize: 14, fontWeight: 600 }
+  const hint = { fontSize: 12.5, color: T.mute }
+  const plain = lines.map((c, i) => preview.texts[i] || c).join('; ')
+  const linkBtn = { border: 0, background: 'transparent', color: T.mute, cursor: 'pointer', fontSize: 12.5, padding: 0, font: 'inherit', textDecoration: 'underline', textUnderlineOffset: 3, textDecorationColor: 'var(--border)' }
+  const agents = people.filter((p) => !p.missing)
+  return (
+    <Modal open width={600} title={draft.id ? 'Edit scheduled task' : 'New scheduled task'} onCancel={onClose}
+      footer={
+        <div style={{ display: 'flex', gap: 8, width: '100%', alignItems: 'center' }}>
+          {draft.id ? <Button danger onClick={() => Modal.confirm({ title: 'Delete "' + draft.name + '"?', content: 'Its run history goes too. The agent and its conversations stay.', okText: 'Delete', cancelText: 'Cancel', okButtonProps: { danger: true }, onOk: () => { ctx.ipc.send('schedule-delete', { id: draft.id }); onClose() } })}>Delete</Button> : null}
+          <span style={{ flex: 1, fontSize: 12.5, color: '#b91c1c', textAlign: 'right' }}>{err}</span>
+          <Button onClick={onClose}>Cancel</Button>
+          <Button type="primary" disabled={!canSave} onClick={save}>{saving ? 'Saving…' : 'Save'}</Button>
+        </div>
+      }>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 20, paddingTop: 4 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <span style={{ fontSize: 13.5, color: T.mute }}>Agent</span>
+          <div style={{ width: 240 }}>
+            <Select size="small" aria-label="Agent" value={draft.cwd || undefined} placeholder="Pick an agent" onChange={(v) => set('cwd', v)}
+              options={agents.map((p) => ({ value: p.cwd, label: dName(p) + (p.remote ? ' · SSH' : '') }))} />
+          </div>
+        </div>
+
+        <label style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <span style={label}>What should the agent do?</span>
+          <TextArea autoFocus rows={4} value={draft.prompt} placeholder="e.g. Check last night's CI on main and tell me what broke." onChange={(e) => set('prompt', e.target.value)} />
+        </label>
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <span style={label}>When?</span>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            {CRON_PRESETS.map(([n, c]) => {
+              const on = JSON.stringify(lines) === JSON.stringify(c)
+              return <button key={n} type="button" className="ad-chip" aria-pressed={on} onClick={() => { set('crons', c); setWhenErr('') }} style={{ border: '1px solid ' + (on ? 'var(--nonla-brand)' : 'var(--border)'), background: on ? 'var(--ad-sel)' : 'transparent', color: 'var(--foreground)', borderRadius: 999, padding: '4px 12px', fontSize: 13, cursor: 'pointer', font: 'inherit' }}>{n}</button>
+            })}
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <div style={{ flex: 1, minWidth: 0 }}><Input value={words} placeholder="Or say it: 8am and 5pm on weekdays" onChange={(e) => setWords(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); write() } }} /></div>
+            {words.trim() || writing ? <Button disabled={writing} onClick={write}>{writing ? 'Reading…' : 'Use this'}</Button> : null}
+          </div>
+          {whenErr ? <span style={{ fontSize: 12.5, color: '#b91c1c' }}>{whenErr}</span> : null}
+
+          <div style={{ borderRadius: 10, background: T.muted, padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 4 }}>
+            {okLines ? (
+              <>
+                <div style={{ fontSize: 14, fontWeight: 500 }}>{plain}</div>
+                <div style={hint}>{preview.next.length ? 'Next: ' + preview.next.slice(0, 3).map(whenText).join(' · ') : 'This never runs.'}</div>
+              </>
+            ) : <div style={{ fontSize: 13.5, color: bad ? '#b91c1c' : T.mute }}>{bad ? 'A cron line has a mistake.' : 'Pick a time above or say it in words.'}</div>}
+            <div><button type="button" onClick={() => setCronOpen((v) => !v)} aria-expanded={cronOpen || bad} style={linkBtn}>{cronOpen || bad ? 'Hide cron' : 'Edit as cron'}</button></div>
+            {cronOpen || bad ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 4 }}>
+                {crons.map((c, i) => (
+                  <div key={i} style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                      <input aria-label={'Cron line ' + (i + 1)} value={c} spellCheck={false} placeholder="minute hour day month weekday"
+                        onChange={(e) => set('crons', crons.map((x, j) => (j === i ? e.target.value : x)))}
+                        style={{ flex: 1, minWidth: 0, height: 30, boxSizing: 'border-box', padding: '0 10px', border: '1px solid ' + (preview.errors[i] && c.trim() ? '#dc2626' : 'var(--input)'), borderRadius: 8, background: 'var(--card)', color: 'var(--foreground)', fontFamily: MONO, fontSize: 13, outline: 'none' }} />
+                      {crons.length > 1 ? <button type="button" aria-label={'Remove cron line ' + (i + 1)} onClick={() => set('crons', crons.filter((x, j) => j !== i))} style={{ width: 26, height: 26, border: 0, borderRadius: 6, background: 'transparent', color: T.mute, cursor: 'pointer', fontSize: 16 }}>×</button> : null}
+                    </div>
+                    {preview.errors[i] && c.trim() ? <span style={{ fontSize: 12, color: '#b91c1c' }}>{preview.errors[i]}</span> : null}
+                  </div>
+                ))}
+                <div style={{ display: 'flex', gap: 14, alignItems: 'center' }}>
+                  <button type="button" onClick={() => set('crons', [...crons, ''])} style={linkBtn}>Add a line</button>
+                  <span style={{ ...hint, fontSize: 12 }}>minute · hour · day of month · month · day of week (0 = Sun)</span>
+                </div>
+              </div>
+            ) : null}
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          <div style={{ flex: 1 }}><div style={{ fontSize: 14 }}>New conversation each run</div><div style={hint}>Off: it continues the agent's current conversation.</div></div>
+          <Switch on={!!draft.fresh} onChange={(v) => set('fresh', v)} title="New conversation each run" />
+        </div>
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div><button type="button" onClick={() => setMore((v) => !v)} aria-expanded={more} style={linkBtn}>{more ? 'Fewer options' : 'More options'}</button></div>
+          {more ? (
+            <>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <span style={{ fontSize: 13.5 }}>Name</span>
+                <Input value={draft.name} maxLength={80} placeholder="From the first words of the task" onChange={(e) => set('name', e.target.value)} />
+              </label>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                <div style={{ flex: 1 }}><div style={{ fontSize: 14 }}>Catch up on a missed run</div><div style={hint}>Mac asleep or Agent Desk closed at that time: run once when it is back (up to 12 hours late).</div></div>
+                <Switch on={draft.catchUp !== false} onChange={(v) => set('catchUp', v)} title="Catch up on a missed run" />
+              </div>
+            </>
+          ) : null}
+        </div>
+      </div>
+    </Modal>
+  )
+}
+
+function SchedulePage({ ctx, sched, people, modelOf, onOpenAgent, editReq, onEditReq }) {
+  const [draft, setDraft] = useStateR(null)
+  const [open, setOpen] = useStateR({})
+  const [, tick] = useStateR(0)
+  useEffectR(() => { const t = setInterval(() => tick((x) => x + 1), 30000); return () => clearInterval(t) }, [])
+  const byCwd = {}
+  for (const p of people) byCwd[p.cwd] = p
+  const list = sched.list || []
+  const fresh = () => {
+    const p = people.find((x) => !x.missing)
+    return { name: '', cwd: p ? p.cwd : '', prompt: '', crons: ['0 8 * * *'], fresh: false, catchUp: true, enabled: true }
+  }
+  const edit = (t) => setDraft({ id: t.id, name: t.name, cwd: t.cwd, prompt: t.prompt, crons: t.crons.slice(), fresh: !!t.fresh, catchUp: t.catchUp !== false, enabled: t.enabled !== false })
+  const close = () => setDraft(null)
+  // the Info tab asks to edit a task ({ id }) or make one for an agent ({ cwd })
+  useEffectR(() => {
+    if (!editReq) return
+    if (editReq.id) { const t = list.find((x) => x.id === editReq.id); if (t) edit(t) }
+    else if (editReq.cwd) setDraft({ ...fresh(), cwd: editReq.cwd, ...modelOf(editReq.cwd) })
+    onEditReq(null)
+  }, [editReq])
+  const withModel = (d) => ({ ...d, ...(d.cwd ? modelOf(d.cwd) : {}) })
+  const card = { borderRadius: 14, background: T.card, border: '1px solid ' + T.border, padding: '14px 16px', display: 'flex', flexDirection: 'column', gap: 10 }
+  const soonest = list.filter((t) => t.enabled && t.nextRun).sort((a, b) => a.nextRun - b.nextRun)[0]
+  return (
+    <div style={{ height: '100%', overflowY: 'auto', background: T.bg }}>
+      <style>{'.ad-chip:hover{background:var(--muted)!important}.ad-sch-btn:hover{background:var(--muted)!important;color:var(--foreground)!important}.ad-sch-btn:focus-visible,.ad-chip:focus-visible{outline:2px solid var(--nonla-brand);outline-offset:1px}'}</style>
+      <div style={{ maxWidth: 760, margin: '0 auto', padding: '36px 32px 48px', display: 'flex', flexDirection: 'column', gap: 18 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+          <h1 style={{ margin: 0, fontSize: 22, fontWeight: 600, letterSpacing: '-.01em' }}>Scheduled</h1>
+          {soonest ? <span style={{ fontSize: 12.5, color: T.mute }}>Next: {soonest.name} {inText(soonest.nextRun)}</span> : null}
+          <span style={{ flex: 1 }} />
+          <Button type="primary" icon={<Icon name="add" size={14} />} disabled={!people.length} onClick={() => setDraft(fresh())}>New scheduled task</Button>
+        </div>
+        <div style={{ fontSize: 13.5, color: T.mute, lineHeight: 1.6 }}>A prompt sent to an agent at set times, as if you typed it. Tasks run only while Agent Desk is open; a time missed while the Mac slept runs once when it wakes.</div>
+
+        {!list.length ? (
+          <div style={{ ...card, alignItems: 'center', textAlign: 'center', padding: '36px 24px', gap: 12, color: T.mute }}>
+            <span style={{ color: T.mute }}><ClockIcon size={28} /></span>
+            <div style={{ fontSize: 14 }}>No scheduled tasks yet.</div>
+            <div style={{ fontSize: 13 }}>For example: every weekday at 9:00, ask an agent to check last night's CI and report what broke.</div>
+          </div>
+        ) : null}
+
+        {list.map((t) => {
+          const p = byCwd[t.cwd]
+          const runs = t.runs || []
+          const last = runs[0]
+          const showRuns = !!open[t.id]
+          return (
+            <div key={t.id} style={{ ...card, opacity: t.enabled ? 1 : 0.7 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                {p ? <AgentAvatar p={p} size={34} /> : <span style={{ width: 34, height: 34, borderRadius: 17, background: T.muted }} />}
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ ...ellipsis, fontSize: 15, fontWeight: 600 }}>{t.name}</div>
+                  <div style={{ ...ellipsis, fontSize: 12.5, color: T.mute }}>
+                    {p ? <span role="button" tabIndex={0} onClick={() => onOpenAgent(p)} onKeyDown={(e) => { if (e.key === 'Enter') onOpenAgent(p) }} style={{ cursor: 'pointer', textDecoration: 'underline', textDecorationColor: 'var(--border)', textUnderlineOffset: 3 }}>{dName(p)}</span> : 'Agent removed'}
+                    {t.fresh ? ' · new conversation each run' : ''}
+                    {t.by === 'agent' ? ' · made by the agent' : ''}
+                  </div>
+                </div>
+                <Switch on={!!t.enabled} onChange={(v) => ctx.ipc.send('schedule-toggle', { id: t.id, enabled: v })} title={t.enabled ? 'Turn off' : 'Turn on'} />
+                <Button size="small" disabled={!p || (last && (last.status === 'waiting' || last.status === 'running'))} onClick={() => ctx.ipc.send('schedule-run-now', { id: t.id })}>Run now</Button>
+                <Button size="small" type="icon" aria-label={'Edit ' + t.name} icon={<Icon name="pen" size={14} />} onClick={() => edit(t)} />
+              </div>
+              <div title={t.crons.join('\n')} style={{ fontSize: 13.5, fontWeight: 500 }}>{t.when || t.crons.join('; ')}</div>
+              <div style={{ fontSize: 13, color: T.mute, whiteSpace: 'pre-wrap', wordBreak: 'break-word', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{t.prompt}</div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', borderTop: '1px solid ' + T.border, paddingTop: 10, fontSize: 12.5, color: T.mute }}>
+                <span>{t.enabled && t.nextRun ? <>Next <span style={{ color: 'var(--foreground)' }}>{whenText(t.nextRun)}</span> · {inText(t.nextRun)}</> : t.enabled ? 'No upcoming run' : 'Off'}</span>
+                <span style={{ flex: 1 }} />
+                {last ? <><span>Last {whenText(last.at)}</span><RunPill r={last} /></> : <span>Never run</span>}
+                {runs.length ? <button type="button" className="ad-sch-btn" aria-expanded={showRuns} onClick={() => setOpen((o) => ({ ...o, [t.id]: !o[t.id] }))} style={{ border: 0, background: 'transparent', color: T.mute, cursor: 'pointer', fontSize: 12.5, padding: '2px 6px', borderRadius: 6, font: 'inherit' }}>{showRuns ? 'Hide history' : 'History (' + runs.length + ')'}</button> : null}
+              </div>
+              {showRuns ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                  {runs.map((r) => (
+                    <div key={r.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 2px', fontSize: 12.5 }}>
+                      <span style={{ width: 150, flexShrink: 0 }}>{whenText(r.at)}</span>
+                      <RunPill r={r} />
+                      <span style={{ ...ellipsis, flex: 1, minWidth: 0, color: T.mute }} title={r.error || r.note || ''}>
+                        {[r.how === 'caught up' ? 'caught up (due ' + whenText(r.due) + ')' : r.how === 'by hand' ? 'run by hand' : '', r.end && r.status !== 'missed' ? Math.max(1, Math.round((r.end - r.at) / 1000)) + 's' : '', r.error || r.note || ''].filter(Boolean).join(' · ')}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          )
+        })}
+      </div>
+      {draft ? <ScheduleEditor ctx={ctx} draft={draft} setDraft={(f) => setDraft((d) => withModel(typeof f === 'function' ? f(d) : f))} people={people} onClose={close} /> : null}
+    </div>
+  )
+}
+
 function Inner({ ctx }) {
   const { useState, useEffect, useMemo, useRef, useCallback } = ctx
   const [people, setPeople] = useState([])
+  const peopleRef = useRef([])
+  peopleRef.current = people
   const [cur, setCur] = useState(null)
   mainAgent.p = cur
   const [chat, setChat] = useState([])
@@ -2861,6 +3138,9 @@ function Inner({ ctx }) {
   const [teamDlg, setTeamDlg] = useState(null) // { id?, name, brief, color, assign? }
   const [browsers, setBrowsers] = useState({ list: [], def: null, chrome: null }) // Chrome profiles agents drive through Agent Desk's MCP server
   const [brOpen, setBrOpen] = useState(false)
+  const [schOpen, setSchOpen] = useState(false)
+  const [schEdit, setSchEdit] = useState(null) // { id } or { cwd }: open the Scheduled page's editor
+  const [sched, setSched] = useState({ list: [], now: 0 })
   const [brName, setBrName] = useState('')
   const [brAdding, setBrAdding] = useState(false)
   const [brPaint, setBrPaint] = useState(null)
@@ -3145,11 +3425,21 @@ function Inner({ ctx }) {
         if (d.error) { delete pendingRef.current[d.cwd]; message.error(d.error); setQueues((m) => ({ ...m, [d.cwd]: [] })) }
         else setTimeout(() => flushRef.current && flushRef.current(d.cwd), 300)
       }),
+      ctx.ipc.on('schedules', (d) => setSched({ list: (d && d.list) || [], now: (d && d.now) || Date.now() })),
+      ctx.ipc.on('schedule-start', (d) => setBusyMap((b) => ({ ...b, [d.cwd]: true }))),
+      ctx.ipc.on('schedule-by-agent', (d) => {
+        const who = (peopleRef.current.find((p) => p.cwd === d.cwd) || {})
+        const line = (who.name ? dName(who) : 'An agent') + ' ' + d.what + ' the scheduled task "' + d.name + '"'
+        message.info(line)
+        try { ctx.notify('Scheduled task ' + d.what, line) } catch (e) {}
+      }),
+      ctx.ipc.on('schedule-done', (d) => { try { ctx.notify(d.error ? 'Scheduled task failed' : 'Scheduled task done', d.name + (d.error ? ': ' + d.error : '')) } catch (e) {} }),
     ]
     warmMermaid()
     ctx.ipc.send('load-people', {})
     ctx.ipc.send('load-teams', {})
     ctx.ipc.send('browsers-load', {})
+    ctx.ipc.send('schedules-load', {})
     ctx.ipc.send('running-list', {})
     ctx.ipc.send('plan-usage', {})
     ctx.ipc.send('claude-check', {})
@@ -3198,6 +3488,7 @@ function Inner({ ctx }) {
     setBrOpen(false)
     setAccOpen(false)
     setCcOpen(false)
+    setSchOpen(false)
     if (cur && cur.cwd === p.cwd) return // already the open agent: clicking it again must not reload anything
     ctx.storage.set('lastAgent', p.cwd)
     ctx.ipc.send('check-folder', { cwd: p.cwd })
@@ -3647,7 +3938,7 @@ function Inner({ ctx }) {
             else if (ev.key === 'Escape') { ev.preventDefault(); cancelCreate(); ev.currentTarget.closest('[tabindex]') && ev.currentTarget.closest('[tabindex]').focus() }
           }}
           onBlur={() => commitCreate(true)}
-          style={{ flex: 1, minWidth: 0, font: 'inherit', fontSize: 13, padding: '0 4px', margin: '-1px 0', border: '1px solid #2563eb', borderRadius: 4, outline: '2px solid rgba(37,99,235,.25)', background: 'var(--background)', color: 'inherit' }} />
+          style={{ flex: 1, minWidth: 0, font: 'inherit', fontSize: 13, padding: '0 4px', margin: '-1px 0', border: '1px solid var(--nonla-brand)', borderRadius: 4, outline: '2px solid rgba(217,119,87,.25)', background: 'var(--background)', color: 'inherit' }} />
       </div>
     ) : null
     if (!d.entries.length) return newRow || <div style={{ padding: '3px 0 3px ' + (12 + depth * 16) + 'px', fontSize: 12, color: T.mute }}>(empty)</div>
@@ -3660,7 +3951,7 @@ function Inner({ ctx }) {
         <div key={abs}>
           <ContextMenu menu={fileMenu(abs)}>
           <div className="ca-row" data-tree-path={activePath ? abs : undefined} onClick={() => { if (renaming && renaming.path === abs) return; setTreeSel(abs); e.isDir ? toggleDir(abs) : onFile(abs) }} title={abs}
-            style={{ display: 'flex', alignItems: 'center', gap: 7, padding: '3px 10px 3px ' + (10 + depth * 16) + 'px', fontSize: 13, cursor: 'pointer', borderRadius: 6, background: treeSel === abs ? 'rgba(37,99,235,.2)' : activePath === abs ? 'rgba(37,99,235,.12)' : undefined }}>
+            style={{ display: 'flex', alignItems: 'center', gap: 7, padding: '3px 10px 3px ' + (10 + depth * 16) + 'px', fontSize: 13, cursor: 'pointer', borderRadius: 6, background: treeSel === abs ? 'rgba(217,119,87,.26)' : activePath === abs ? 'var(--ad-sel)' : undefined }}>
             {e.isDir ? <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" style={{ flexShrink: 0, color: T.mute, transform: open ? 'rotate(90deg)' : 'none', transition: 'transform .12s' }}><path d="m9 6 6 6-6 6" /></svg> : <span style={{ width: 10, flexShrink: 0 }} />}
             <span style={{ display: 'flex', flexShrink: 0, opacity: dim ? 0.45 : 1 }}>{e.isDir ? <FolderFill size={16} name={e.name} open={open} /> : <FileGlyph name={e.name} />}</span>
             {renaming && renaming.path === abs ? (
@@ -3674,7 +3965,7 @@ function Inner({ ctx }) {
                   else if (ev.key === 'Escape') { ev.preventDefault(); cancelRename(); ev.currentTarget.closest('[tabindex]') && ev.currentTarget.closest('[tabindex]').focus() }
                 }}
                 onBlur={commitRename}
-                style={{ flex: 1, minWidth: 0, font: 'inherit', fontSize: 13, padding: '0 4px', margin: '-1px 0', border: '1px solid #2563eb', borderRadius: 4, outline: '2px solid rgba(37,99,235,.25)', background: 'var(--background)', color: 'var(--foreground)' }} />
+                style={{ flex: 1, minWidth: 0, font: 'inherit', fontSize: 13, padding: '0 4px', margin: '-1px 0', border: '1px solid var(--nonla-brand)', borderRadius: 4, outline: '2px solid rgba(217,119,87,.25)', background: 'var(--background)', color: 'var(--foreground)' }} />
             ) : <span style={{ ...ellipsis, flex: 1, minWidth: 0, color: st ? ST_COLOR[st] : (e.isDir && dirtyDirsOf[abs] ? '#a16207' : dim ? T.mute : undefined), opacity: dim && !st ? 0.75 : 1 }}>{e.name}</span>}
             {st ? <span style={{ fontFamily: MONO, fontSize: 12, fontWeight: 600, color: ST_COLOR[st] }}>{st}</span> : (e.isDir && dirtyDirsOf[abs] ? <span style={{ width: 6, height: 6, borderRadius: 3, background: '#a16207' }} /> : null)}
           </div>
@@ -4248,10 +4539,43 @@ function Inner({ ctx }) {
             <div style={{ marginTop: 2 }}>
               <Dropdown trigger={['click']} menu={{
                 items: [...others.map((b) => ({ key: b.id, label: <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}><ChromeLogo size={15} />{b.name}</span> })), ...(others.length ? [{ type: 'divider' }] : []), { key: 'manage', label: 'Manage browsers…' }],
-                onClick: ({ key }) => { if (key === 'manage') { setAccOpen(false); setCcOpen(false); setBrOpen(true) } else set([...mine.map((x) => x.id), key]) },
+                onClick: ({ key }) => { if (key === 'manage') { setSchOpen(false); setAccOpen(false); setCcOpen(false); setBrOpen(true) } else set([...mine.map((x) => x.id), key]) },
               }}>
                 <Button size="small" icon={<Icon name="add" size={14} />}>Add browser</Button>
               </Dropdown>
+            </div>
+            </div>
+          </Section>
+        )
+      })()}
+
+      {(() => {
+        // this agent's scheduled tasks; editing happens on the Scheduled page
+        const mine = sched.list.filter((t) => t.cwd === cur.cwd)
+        const openSch = (req) => { setBrOpen(false); setAccOpen(false); setCcOpen(false); setSchOpen(true); setSchEdit(req) }
+        return (
+          <Section title="Scheduled">
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 8, paddingBottom: 6 }}>
+            {mine.map((t) => {
+              const last = (t.runs || [])[0]
+              const going = last && (last.status === 'running' || last.status === 'waiting')
+              return (
+                <div key={t.id} style={{ display: 'flex', alignItems: 'center', gap: 10, minHeight: 28, opacity: t.enabled ? 1 : 0.6 }}>
+                  <span style={{ color: going ? 'var(--nonla-brand)' : T.mute, display: 'flex', flexShrink: 0 }}><ClockIcon size={18} /></span>
+                  <div role="button" tabIndex={0} title={t.crons.join('\n') + '\n\n' + t.prompt} onClick={() => openSch({ id: t.id })} onKeyDown={(e) => { if (e.key === 'Enter') openSch({ id: t.id }) }} style={{ flex: 1, minWidth: 0, cursor: 'pointer' }}>
+                    <div style={{ ...ellipsis, fontSize: 14 }}>{t.name}</div>
+                    <div style={{ ...ellipsis, fontSize: 12, color: T.mute }}>
+                      {going ? (last.status === 'running' ? 'Running now' : 'Waiting for the agent') : t.enabled && t.nextRun ? 'Next ' + whenText(t.nextRun) : t.enabled ? 'No upcoming run' : 'Off'}
+                      {last && !going && (last.status === 'error' || last.status === 'missed') ? ' · last run ' + (last.status === 'error' ? 'failed' : 'missed') : ''}
+                    </div>
+                  </div>
+                  <Switch on={!!t.enabled} onChange={(v) => ctx.ipc.send('schedule-toggle', { id: t.id, enabled: v })} title={t.enabled ? 'Turn off' : 'Turn on'} />
+                </div>
+              )
+            })}
+            {mine.length ? null : <div style={{ fontSize: 13, color: T.mute }}>None. Add one here, or ask the agent in chat, e.g. "every weekday at 9, check CI".</div>}
+            <div style={{ marginTop: 2 }}>
+              <Button size="small" icon={<Icon name="add" size={14} />} onClick={() => openSch({ cwd: cur.cwd })}>Add scheduled task</Button>
             </div>
             </div>
           </Section>
@@ -4313,20 +4637,28 @@ function Inner({ ctx }) {
       </div>
     </div>
   )
-  const openSettings = () => { setBrOpen(false); setAccOpen(false); setCcOpen(true); ctx.ipc.send('claude-update-check', {}) }
+  const openSettings = () => { setSchOpen(false); setBrOpen(false); setAccOpen(false); setCcOpen(true); ctx.ipc.send('claude-update-check', {}) }
   const sidebarEl = (
-    <div style={{ height: '100%', display: 'flex', flexDirection: 'column', minHeight: 0, background: 'color-mix(in srgb, var(--muted) 45%, var(--background))' }}>
-      <style>{`.ca-tree,.ca-tree *,.ca-row,.ca-row *{user-select:none;-webkit-user-select:none}.ca-row{transition:background .12s}.ca-row:hover{background:var(--muted)}.ca-row.on:hover{filter:brightness(.98)}.ca-tree .ps-4{padding-inline-start:8px!important;padding-inline-end:8px!important;padding-block:8px!important}.ca-tree>div>.flex-col{gap:28px!important}.ca-tree>div>.flex-col>.relative{padding:0 0 8px 0;border:1.5px solid var(--border);border-radius:12px;overflow:hidden}.ca-tree .ps-4>.flex-col{gap:6px!important}.ca-tree>div>.flex-col>.relative>div>[data-tree-face]{padding:0!important}.ca-tree .min-h-8,[data-sortable-overlay] .min-h-8{padding:0!important}[data-sortable-overlay] .ps-4{padding:8px!important;display:flex;flex-direction:column;gap:6px}[data-sortable-overlay]>div:has(.ca-grp){padding:0 0 8px 0;border:1.5px solid var(--border);border-radius:12px;overflow:hidden}.ca-tree [data-tree-face]:has(.ca-sub):hover{background:transparent!important}.ca-sub:focus-visible{outline:2px solid #2563eb;outline-offset:-2px}@keyframes ca-blink{50%{opacity:.25}}.ca-busy{animation:ca-blink 1.2s ease-in-out infinite}.ca-grp .ca-grp-edit{opacity:0}.ca-grp:hover .ca-grp-edit{opacity:.7}.ca-grp-edit:hover{background:var(--muted)}.ca-side-scroll{scrollbar-width:thin;scrollbar-color:transparent transparent}.ca-side-scroll:hover{scrollbar-color:color-mix(in srgb, var(--muted-foreground) 45%, transparent) transparent}`}</style>
-      <div style={{ flexShrink: 0, padding: '12px 10px 8px', display: 'flex', flexDirection: 'column', gap: 2, background: 'var(--background)', borderBottom: '1px solid var(--border)' }}>
+    <div style={{ height: '100%', display: 'flex', flexDirection: 'column', minHeight: 0, background: 'var(--sidebar)' }}>
+      <style>{`.ca-tree,.ca-tree *,.ca-row,.ca-row *{user-select:none;-webkit-user-select:none}.ca-row{transition:background .12s}.ca-row:hover{background:var(--muted)}.ca-row.on:hover{filter:brightness(.98)}.ca-tree .ps-4{padding-inline-start:8px!important;padding-inline-end:8px!important;padding-block:8px!important}.ca-tree>div>.flex-col{gap:28px!important}.ca-tree>div>.flex-col>.relative{padding:0 0 8px 0;border:1.5px solid var(--border);border-radius:12px;overflow:hidden}.ca-tree .ps-4>.flex-col{gap:6px!important}.ca-tree>div>.flex-col>.relative>div>[data-tree-face]{padding:0!important}.ca-tree .min-h-8,[data-sortable-overlay] .min-h-8{padding:0!important}[data-sortable-overlay] .ps-4{padding:8px!important;display:flex;flex-direction:column;gap:6px}[data-sortable-overlay]>div:has(.ca-grp){padding:0 0 8px 0;border:1.5px solid var(--border);border-radius:12px;overflow:hidden}.ca-tree [data-tree-face]:has(.ca-sub):hover{background:transparent!important}.ca-sub:focus-visible{outline:2px solid var(--nonla-brand);outline-offset:-2px}@keyframes ca-blink{50%{opacity:.25}}.ca-busy{animation:ca-blink 1.2s ease-in-out infinite}.ca-grp .ca-grp-edit{opacity:0}.ca-grp:hover .ca-grp-edit{opacity:.7}.ca-grp-edit:hover{background:var(--muted)}.ca-side-scroll{scrollbar-width:thin;scrollbar-color:transparent transparent}.ca-side-scroll:hover{scrollbar-color:color-mix(in srgb, var(--muted-foreground) 45%, transparent) transparent}`}</style>
+      <div style={{ flexShrink: 0, padding: '12px 10px 8px', display: 'flex', flexDirection: 'column', gap: 2, background: 'transparent', borderBottom: '1px solid var(--border-secondary)' }}>
         <div className="ca-row" onClick={() => ctx.ipc.send('add-folder', {})} style={navRow}>
           <Icon name="add" size={18} /><span>Add agent</span>
         </div>
         <div className="ca-row" onClick={openSsh} style={navRow}>
           <Icon name="globe" size={18} /><span>Add SSH agent</span>
         </div>
-        <div className={'ca-row' + (brOpen ? ' on' : '')} onClick={() => { setAccOpen(false); setCcOpen(false); setBrOpen(true) }} style={{ ...navRow, background: brOpen ? 'var(--muted)' : undefined, fontWeight: brOpen ? 600 : undefined }}>
+        <div className={'ca-row' + (brOpen ? ' on' : '')} onClick={() => { setSchOpen(false); setAccOpen(false); setCcOpen(false); setBrOpen(true) }} style={{ ...navRow, background: brOpen ? 'var(--ad-sel)' : undefined, fontWeight: brOpen ? 600 : undefined }}>
           <svg {...svgProps(18)}><circle cx="12" cy="12" r="10" /><circle cx="12" cy="12" r="4" /><path d="M10.88 21.94 15.46 14" /><path d="M21.17 8H12" /><path d="M3.95 6.06 8.54 14" /></svg><span>Browsers</span>
           {browsers.list.length ? <span style={{ marginLeft: 'auto', minWidth: 22, height: 22, padding: '0 7px', boxSizing: 'border-box', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', borderRadius: 11, fontSize: 12, fontWeight: 500, color: T.mute, background: 'color-mix(in srgb, var(--foreground) 7%, transparent)', fontVariantNumeric: 'tabular-nums' }}>{browsers.list.length}</span> : null}
+        </div>
+        <div className={'ca-row' + (schOpen ? ' on' : '')} onClick={() => { setBrOpen(false); setAccOpen(false); setCcOpen(false); setSchOpen(true); ctx.ipc.send('schedules-load', {}) }} style={{ ...navRow, background: schOpen ? 'var(--ad-sel)' : undefined, fontWeight: schOpen ? 600 : undefined }}>
+          <ClockIcon size={18} /><span>Scheduled</span>
+          {(() => {
+            const n = sched.list.filter((t) => t.enabled).length
+            const going = sched.list.some((t) => (t.runs || []).some((r) => r.status === 'running' || r.status === 'waiting'))
+            return n ? <span style={{ marginLeft: 'auto', minWidth: 22, height: 22, padding: '0 7px', boxSizing: 'border-box', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 5, borderRadius: 11, fontSize: 12, fontWeight: 500, color: T.mute, background: 'color-mix(in srgb, var(--foreground) 7%, transparent)', fontVariantNumeric: 'tabular-nums' }}>{going ? <span className="ca-busy" style={{ width: 6, height: 6, borderRadius: 3, background: 'var(--nonla-brand)' }} /> : null}{n}</span> : null
+          })()}
         </div>
       </div>
 
@@ -4373,7 +4705,7 @@ function Inner({ ctx }) {
             )
           }
           const renderAgent = (p, g) => {
-            const here = cur && cur.cwd === p.cwd && !brOpen && !accOpen && !ccOpen
+            const here = cur && cur.cwd === p.cwd && !brOpen && !accOpen && !ccOpen && !schOpen
             const shown = here && subOpen && subOpen.cwd === p.cwd ? subOpen.sub : null
             const active = here && !shown
             // the subagent on screen keeps its row after it finished, until you leave it
@@ -4386,13 +4718,13 @@ function Inner({ ctx }) {
                 <div className={'ca-row' + (active ? ' on' : '')} onPointerDown={(e) => pressRow(e, p)} title={p.missing ? 'Folder no longer exists: ' + p.dir : p.remote && p.offline ? 'Cannot connect to ' + p.remote : busyMap[p.cwd] && phases[p.cwd] ? phaseText(phases[p.cwd]) : ((p.profile && p.profile.description) || p.dir)} style={{
                   opacity: p.missing ? 0.5 : 1,
                   display: 'flex', alignItems: 'center', gap: 9, width: '100%', padding: '5px 8px', borderRadius: 9, cursor: 'pointer',
-                  background: active ? tint(color, 0.26) : undefined,
+                  background: active ? 'var(--ad-sel)' : undefined,
                 }}>
                   <AgentAvatar p={p} size={32} />
                   <div style={{ ...ellipsis, fontWeight: 500, flex: 1, minWidth: 0, textDecoration: p.missing ? 'line-through' : 'none' }}>{dName(p)}</div>
                   {p.missing ? <span style={{ fontSize: 10, fontWeight: 600, padding: '1px 5px', borderRadius: 5, background: 'rgba(185,28,28,.12)', color: '#b91c1c', flexShrink: 0 }}>deleted</span> : null}
                   {p.remote && !p.missing ? <span title={'SSH · ' + p.remote + (p.offline ? ' (cannot connect)' : '')} style={{ fontSize: 10, fontWeight: 600, padding: '1px 5px', borderRadius: 5, background: p.offline ? 'rgba(161,98,7,.14)' : 'rgba(37,99,235,.12)', color: p.offline ? '#a16207' : '#2563eb', flexShrink: 0 }}>{p.offline ? 'offline' : 'SSH'}</span> : null}
-                  {busyMap[p.cwd] ? <span className="ca-busy" title="Replying" style={{ width: 7, height: 7, borderRadius: 4, background: '#2563eb', flexShrink: 0 }} /> : (bgTasks[p.cwd] || []).length ? <span title={(bgTasks[p.cwd] || []).length + ' running in background'} style={{ width: 7, height: 7, borderRadius: 4, background: '#a16207', flexShrink: 0 }} /> : null}
+                  {busyMap[p.cwd] ? <span className="ca-busy" title="Replying" style={{ width: 7, height: 7, borderRadius: 4, background: 'var(--nonla-brand)', flexShrink: 0 }} /> : (bgTasks[p.cwd] || []).length ? <span title={(bgTasks[p.cwd] || []).length + ' running in background'} style={{ width: 7, height: 7, borderRadius: 4, background: '#a16207', flexShrink: 0 }} /> : null}
                 </div>
               </ContextMenu>
               {rows.map((s) => {
@@ -4404,7 +4736,7 @@ function Inner({ ctx }) {
                     style={{ display: 'flex', alignItems: 'center', gap: 7, width: 'calc(100% - 23px)', marginLeft: 23, marginTop: 1, padding: '4px 8px', border: 0, borderRadius: 7, background: on ? tint(color, 0.26) : 'transparent', color: on ? T.fg : T.mute, font: 'inherit', fontSize: 12.5, textAlign: 'left', cursor: 'pointer' }}>
                     <PixelBot name={s.type} size={18} ground={false} />
                     <span style={{ ...ellipsis, flex: 1, minWidth: 0 }}>{s.description || s.type}</span>
-                    <span className={s.over ? undefined : 'ca-busy'} style={{ width: 6, height: 6, borderRadius: 3, background: s.over ? '#15803d' : '#2563eb', flexShrink: 0 }} />
+                    <span className={s.over ? undefined : 'ca-busy'} style={{ width: 6, height: 6, borderRadius: 3, background: s.over ? '#15803d' : 'var(--nonla-brand)', flexShrink: 0 }} />
                   </button>
                 )
               })}
@@ -4431,7 +4763,7 @@ function Inner({ ctx }) {
         const nm = short(act)
         return (
           <div style={{ flexShrink: 0, borderTop: '1px solid ' + T.border, background: 'var(--background)' }}>
-            <style>{'.ca-foot:hover,.ca-foot[aria-expanded=true]{background:var(--muted)!important}.ca-foot:focus-visible,.ca-update:focus-visible{outline:2px solid #2563eb;outline-offset:1px}.ca-spin{width:12px;height:12px;flex-shrink:0;border-radius:50%;border:2px solid var(--border);border-top-color:#d97706;animation:ca-rot .8s linear infinite}@keyframes ca-rot{to{transform:rotate(360deg)}}'}</style>
+            <style>{'.ca-foot:hover,.ca-foot[aria-expanded=true]{background:var(--muted)!important}.ca-foot:focus-visible,.ca-update:focus-visible{outline:2px solid var(--nonla-brand);outline-offset:1px}.ca-spin{width:12px;height:12px;flex-shrink:0;border-radius:50%;border:2px solid var(--border);border-top-color:#d97706;animation:ca-rot .8s linear infinite}@keyframes ca-rot{to{transform:rotate(360deg)}}'}</style>
             {(() => {
               const busy = !!(ccRun && ccRun.running) || !!(cc && cc.updating)
               const failed = !busy && !!(ccRun && ccRun.error)
@@ -4455,7 +4787,7 @@ function Inner({ ctx }) {
               ],
               onClick: ({ key }) => {
                 if (key === 'settings') openSettings()
-                else if (key === 'manage') { setBrOpen(false); setCcOpen(false); setAccOpen(true); ctx.ipc.send('claude-profiles', { fresh: true }) }
+                else if (key === 'manage') { setSchOpen(false); setBrOpen(false); setCcOpen(false); setAccOpen(true); ctx.ipc.send('claude-profiles', { fresh: true }) }
                 else if (key.startsWith('use:') && key.slice(4) !== curProf) { ctx.ipc.send('claude-profile-use', { id: key.slice(4) }); message.success('Now using ' + short(all.find((x) => x.id === key.slice(4)) || act)) }
               },
             }}>
@@ -4516,7 +4848,7 @@ function Inner({ ctx }) {
             <div ref={scrollRef} onScroll={onChatScroll} style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '16px 24px 120px' }} onClickCapture={onLinkClick}>
               {/* the message column is always a little narrower than the input (700 vs 764, and 32px less on small widths); wide tables / code scroll inside it */}
               <style>{`.ca-msgs table{display:block;max-width:100%;overflow-x:auto}.ca-msgs pre{max-width:100%;overflow-x:auto}.ca-msgs img{max-width:100%}.ca-msgs :not(pre)>code{white-space:normal;overflow-wrap:break-word;word-break:normal}`}</style>
-              <div className="ca-msgs" style={{ maxWidth: 700, width: 'calc(100% - 32px)', minWidth: 0, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div className="ca-msgs" style={{ maxWidth: 760, width: 'calc(100% - 32px)', minWidth: 0, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 16 }}>
                 {chat.length === 0 && !busy ? (
                   <Empty bordered={false} title={cur.bound ? 'No messages in this session' : 'No session yet'} description={cur.bound ? null : 'Send the first message to create a fixed session for this folder'} />
                 ) : null}
@@ -4694,9 +5026,10 @@ function Inner({ ctx }) {
   }
   const settingsPage = <SettingsPage ctx={ctx} settings={settings} cc={cc} run={ccRun} />
   const accountsPage = <ClaudeAccountsPage ctx={ctx} cprof={cprof} usage={(planUsage && planUsage.by) || {}} run={claudeRun} onSignIn={(id) => { setClaudeRun({ kind: 'login', profile: id, running: true, text: '', error: '' }); ctx.ipc.send('claude-fix', { kind: 'login', profile: id }) }} />
+  const schedPage = <SchedulePage ctx={ctx} sched={sched} people={people} modelOf={modelOf} onOpenAgent={pick} editReq={schEdit} onEditReq={setSchEdit} />
   const browsersPage = (
     <div style={{ height: '100%', overflowY: 'auto', background: T.bg }}>
-      <style>{'@keyframes adb-pulse{0%{box-shadow:0 0 0 0 rgba(34,197,94,.55)}70%,100%{box-shadow:0 0 0 6px rgba(34,197,94,0)}}@media (prefers-reduced-motion:reduce){.adb-live{animation:none!important}}.adb-iconbtn:hover{background:var(--muted)!important;color:var(--foreground)!important}.adb-iconbtn:focus-visible{outline:2px solid #2563eb;outline-offset:2px}'}</style>
+      <style>{'@keyframes adb-pulse{0%{box-shadow:0 0 0 0 rgba(34,197,94,.55)}70%,100%{box-shadow:0 0 0 6px rgba(34,197,94,0)}}@media (prefers-reduced-motion:reduce){.adb-live{animation:none!important}}.adb-iconbtn:hover{background:var(--muted)!important;color:var(--foreground)!important}.adb-iconbtn:focus-visible{outline:2px solid var(--nonla-brand);outline-offset:2px}'}</style>
       <div style={{ maxWidth: 760, margin: '0 auto', padding: '36px 32px 48px', display: 'flex', flexDirection: 'column', gap: 18 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
           <h1 style={{ margin: 0, fontSize: 22, fontWeight: 700, letterSpacing: '-.01em' }}>Browsers</h1>
@@ -4739,7 +5072,7 @@ function Inner({ ctx }) {
           onResize={(sizes) => { if (!modalOpen && sizes && sizes[0]) setSideW(Math.round(sizes[0])) }}
           onResizeEnd={(sizes) => { if (!modalOpen && sizes && sizes[0]) ctx.storage.set('sidebarWidth', String(Math.round(sizes[0]))) }}>
           <Splitter.Panel size={sideEff} min={200} max={360}>{sidebarEl}</Splitter.Panel>
-          <Splitter.Panel min={320}>{brOpen ? browsersPage : accOpen ? accountsPage : ccOpen ? settingsPage : chatEl}</Splitter.Panel>
+          <Splitter.Panel min={320}>{schOpen ? schedPage : brOpen ? browsersPage : accOpen ? accountsPage : ccOpen ? settingsPage : chatEl}</Splitter.Panel>
         </Splitter>
       )}
 
@@ -4773,7 +5106,7 @@ function Inner({ ctx }) {
             </div>
             <div role="separator" aria-orientation="vertical" aria-label="Resize sidebar" title="Drag to resize" onMouseDown={dragExplorer} className="ad-ex-resize"
               style={{ width: 7, margin: '0 -4px 0 -3px', flexShrink: 0, cursor: 'col-resize', position: 'relative', zIndex: 3 }} />
-            <style>{'.ad-ex-resize:hover{background:linear-gradient(90deg,transparent 2px,#2563eb 2px,#2563eb 4px,transparent 4px)}'}</style>
+            <style>{'.ad-ex-resize:hover{background:linear-gradient(90deg,transparent 2px,var(--nonla-brand) 2px,var(--nonla-brand) 4px,transparent 4px)}'}</style>
             </>)}
             <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
               {explorer.active ? (
@@ -5004,11 +5337,18 @@ function Inner({ ctx }) {
   )
 }
 
+// ── Warm theme: Nonla UI reads its palette from --nonla-* on the .nonla-ui host, so overriding them there recolors the whole app,
+// popups and modals included (they portal into the host). Light: soft off-white and light gray; dark: warm charcoal. Accent: clay.
+const WARM_CSS = '.nonla-ui.ad-warm{--ad-sel:rgba(217,119,87,.22);--nonla-brand:#d97757;--nonla-focus-ring:#d97757;--nonla-bg:#262624;--nonla-sidebar:#1f1e1c;--nonla-surface:#2c2b28;--nonla-bar:#353330;--nonla-fill:#33312d;--nonla-text-main:#f2efe8;--nonla-text-secondary:#b4afa4;--nonla-text-tertiary:#9d988d;--nonla-text-quaternary:#6f6b63;--nonla-border:rgba(255,244,222,.10);--nonla-border-secondary:rgba(255,244,222,.06);--nonla-input:rgba(255,244,222,.14);--nonla-link:#e5a083}'
+  + '.nonla-ui.ad-warm.light{--ad-sel:#f6dcd2;--nonla-bg:#fafaf9;--nonla-sidebar:#f3f3f2;--nonla-surface:#ffffff;--nonla-bar:#f0f0ee;--nonla-fill:#efefed;--nonla-text-main:#1f1f1e;--nonla-text-secondary:#6b6b68;--nonla-text-tertiary:#787874;--nonla-text-quaternary:#a6a6a1;--nonla-border:#e8e8e5;--nonla-border-secondary:#ededeb;--nonla-input:#dededa;--nonla-link:#a9502f;--mask:#fafaf9b8;--nonla-shadow:0 10px 24px -6px rgba(0,0,0,.10),0 4px 8px -4px rgba(0,0,0,.06);--nonla-card-shadow:0 0 0 1px var(--nonla-border),0 1px 2px rgba(0,0,0,.04);--nonla-btn-shadow:0 1px 2px rgba(0,0,0,.05);--nonla-tooltip-border:#e8e8e5}'
+  + '.nonla-ui.ad-warm{-webkit-font-smoothing:antialiased}'
+
 module.exports = function ClaudeAgents({ ctx }) {
   window.__caOn = (c, h) => ctx.ipc.on(c, h)
   window.__caSend = (c, d) => ctx.ipc.send(c, d)
   return (
-    <App className="h-full">
+    <App className="h-full ad-warm">
+      <style>{WARM_CSS}</style>
       <div style={{ height: '100%' }}>
         <Inner ctx={ctx} />
       </div>

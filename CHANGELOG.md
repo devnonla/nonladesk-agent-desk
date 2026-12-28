@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.23.0] - 2026-12-28
+
+- **Scheduled tasks**: a new "Scheduled" page in the sidebar sends a prompt to an agent at set times, as if you typed it, so the run shows live in its chat. Making one asks two things: what the agent should do, and when. For "when", pick a common time or say it in words ("8am and 5pm on weekdays") and Claude turns it into a schedule; it reads back as a plain sentence ("Weekdays at 08:00 and 17:00") with the next runs. Cron lines are there too, under "Edit as cron", and a task can have several. The name comes from the task's first words unless you give one.
+- Each task can start a new conversation every run, and can catch up once on a time missed while the Mac slept or Agent Desk was closed (up to 12 hours late; never once per missed time). A task waits while its agent is replying, and gives up after 2 hours. Every task has a run history, Run now, and an on/off switch; a notification says when a run is done or failed.
+- Tasks run only while Agent Desk is open: the timer lives in the app.
+- **Agents make their own scheduled tasks**: every agent has Agent Desk's scheduled-task tools (an MCP server, agent-desk-schedules), so you can tell it in chat "check the CI every weekday at 9 and tell me what broke" and it creates the task, then says when it runs next. It can list, change, pause and delete its own tasks, never another agent's. A task an agent made says so on the Scheduled page, and you get a notification whenever an agent creates, changes or deletes one. An agent cannot set a task to run more often than every 5 minutes.
+- The agent's **Info** tab lists its scheduled tasks, with the next run, an on/off switch and "Add scheduled task". Click a task to edit it.
+
+## [1.22.0] - 2026-12-28
+
+- **A softer, lighter look**: soft off-white and light gray in light mode, warm charcoal in dark mode, softer text colors and hairline borders, with clay as the one accent (selected rows, focus rings, the "replying" dot). Popups and modals follow it.
+- The sidebar is one even color, the selected agent has a soft peach tint instead of its team color, and the menu rows are a little smaller.
+- The conversation is a little wider (760 px) with more space between messages; your messages are rounder, and the message box is a white card with a soft shadow.
+
 ## [1.21.0] - 2026-12-27
 
 - **Compacted conversations** show as a quiet divider, like Claude desktop: "Conversation compacted automatically", with the tokens before and after. Click it to read the summary Claude continues from. The summary used to appear as a long message from you.

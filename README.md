@@ -42,6 +42,7 @@ Running Claude Code in five projects means five terminal tabs, and losing track 
 - 💬 **A real chat, not a log**: tool calls, thinking and replies stream in; queue a message or send it right away.
 - 🗂️ **Everything next to the conversation**: files with a diff against `HEAD`, git changes, a terminal.
 - 🌐 **A browser for your agents**: Chrome profiles with their own logins, driven by the agent, managed on one page.
+- ⏰ **Scheduled tasks**: send an agent a prompt at set times, or just tell it in chat "every weekday at 9, check CI" and it makes the task.
 - 🔍 **See inside the agent**: its skills, MCP servers, memory, subagents, tools and system prompt, as lists and as a map.
 - 🎨 **Make it yours**: it is plain source on your Mac. Ask Claude to recolor it or add a feature, and it reloads in a second.
 
@@ -102,6 +103,7 @@ Want to read the code first? `nonladesk show devnonla/nonladesk-agent-desk` down
 | ⬆️ **Claude Code updates** | **Settings** in the account menu (bottom of the sidebar) shows the installed version and has an **Update** button. It tries `claude update`, then Anthropic's installer, then npm into a folder of your own, never with sudo, so a copy installed with sudo moves to the native install in `~/.local`. When nothing works it says why. With **Update automatically** (on by default) it updates by itself when no agent is replying. |
 | 🔑 **Claude accounts** | Sign in to more than one Claude account. Each **profile** has its own login in a folder of its own, so switching never signs you out. Pick the **active** account from the account button at the bottom of the sidebar (**Manage accounts** opens the page): every local agent uses it from its next message, and the plan usage ring follows it. Your own Claude Code login is never changed; sessions, skills and settings are shared with it. |
 | 🌐 **Browsers** | Make Chrome profiles, each with its own logins, kept apart from your everyday Chrome. Add one or more to an agent in its **Info** tab; it drives them with 18 browser tools shaped like Claude in Chrome's (list its profiles, open pages, click, type, read, screenshot, upload, record a GIF), from local and SSH agents. See each profile's tabs, memory, uptime and whether it is signed in to Google; idle ones, and ones with no tab left, close on their own. |
+| ⏰ **Scheduled** | A prompt sent to an agent at set times, as if you typed it; the run shows live in its chat. Pick a common time or say it in words ("8am and 5pm on weekdays") and it reads back as a sentence with the next runs; cron lines are there for anything else, several per task. A new conversation each run, or the same one. A time missed while the Mac slept runs once when it wakes. Agents get scheduled-task tools (an MCP server), so you can ask one in chat and it makes, changes or deletes its own tasks. Each agent's **Info** tab lists its tasks. Tasks run only while Agent Desk is open. |
 | 🧠 **Context** | A meter next to the model picker shows how full the agent's context window is. Its card lists what fills it (messages, tools, skills, memory), sets **Auto-compact at** for that session and has **Compact session**. The default for all sessions is in **Settings**. |
 | 📈 **Plan usage** | A ring at the bottom of the sidebar shows your plan's 5-hour and weekly limits, from the latest chat turn. |
 | 🔍 **Anatomy** | Skills, MCP servers, memory, subagents, tools and the system prompt, plus a flow map. Tools can be turned off per agent. |
@@ -137,7 +139,8 @@ Your agent learns how mini apps work from `nonladesk guide`, then checks and rel
 3. Type a message. Claude Code works in that folder; switch agents any time, the others keep going.
 4. Open the side panel (top right) for **Info**, **Files**, **Anatomy** and **Git changes**.
 5. To let agents use a browser, open **Browsers** in the sidebar and click **Add browser**. To log in to the sites they need, click **Open browser** and log in yourself in that Chrome window. Then open an agent's **Info** tab and **Add browser** for each profile it may use. Its next messages get the browser tools, and it names the profile in every call; an agent with no profile has no browser.
-6. To use another Claude account, click the account button at the bottom of the sidebar, choose **Manage accounts** and click **Add account**, name it and sign in in the browser window that opens. Then click **Use this account** on it; agents on this Mac run under the active account from their next message.
+6. To run something on a schedule, tell the agent in chat ("every weekday at 9am, check last night's CI and tell me what broke"), or open **Scheduled** in the sidebar and click **New scheduled task**.
+7. To use another Claude account, click the account button at the bottom of the sidebar, choose **Manage accounts** and click **Add account**, name it and sign in in the browser window that opens. Then click **Use this account** on it; agents on this Mac run under the active account from their next message.
 
 ## 🧰 Requirements
 
@@ -160,6 +163,14 @@ Your agent learns how mini apps work from `nonladesk guide`, then checks and rel
 - A profile is a folder under `~/.nonla-desk/agent-desk/claude-profiles/`, given to Claude Code as `CLAUDE_CONFIG_DIR`. The login itself stays where Claude Code keeps it, in the macOS Keychain, under a name made from that folder. Your own `~/.claude` and its login are not copied, moved or overwritten.
 - `projects`, `tasks`, `agents`, `skills`, `commands`, `plugins`, `settings.json`, `CLAUDE.md` and a few more are symlinks into `~/.claude`, so a profile sees the same sessions, skills and settings. A new profile also gets a copy of your theme, trusted folders and MCP servers from `~/.claude.json` (which can hold keys), but not your account.
 - **Delete** runs `claude auth logout` for that folder, removes the links and deletes the folder. What the links point at is not touched. SSH agents keep using the token from **Add SSH agent**.
+
+### Scheduled tasks
+
+A scheduled task sends its prompt with the same permissions as your own messages (Agent Desk runs agents without asking for approval), while you may be away. An agent can make tasks for itself when you ask it, and could also be talked into one by something it reads, so check the **Scheduled** page now and then: a task an agent made says so, and you get a notification each time an agent creates, changes or deletes one.
+
+- Tasks are kept in the mini app's storage and run from its backend, only while Agent Desk is open. Nothing is added to `launchd`, `cron` or Claude Code.
+- Each agent gets the MCP server `agent-desk-schedules`, served by the same `127.0.0.1` server and token as the browser tools. An agent sees and changes only its own tasks, at most 50, never more often than every 5 minutes. For SSH agents this means the reverse tunnel (`ssh -N -R`, see below) is open for every SSH agent, not only those with a browser.
+- Turning your words into a schedule (**Use this** in the editor) runs `claude -p` once with Haiku to turn your words into cron lines, with no session kept.
 
 ### Browsers
 
