@@ -1,5 +1,9 @@
 # Changelog
 
+## [1.23.2] - 2026-12-29
+
+- Scheduled tasks always continue the agent's current conversation. The "New conversation each run" option is gone, from the task editor and from the agents' scheduled-task tools, so a run never clears the chat you have open with that agent. Tasks that had it on now continue the current conversation too.
+
 ## [1.23.1] - 2026-12-29
 
 - **Browsers stay out of your way**: an agent using a browser no longer brings Chrome to the front or takes the focus from the app you are in. Screenshots, clicks and typing happen in the window behind your apps, and a browser an agent starts opens without a window of its own (and gives the focus back if Chrome grabs it while starting). **Open** on the Browsers page still brings it forward. A browser that is already open keeps the old behavior until it is stopped.

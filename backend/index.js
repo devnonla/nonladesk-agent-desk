@@ -1832,6 +1832,7 @@ module.exports = async function setup(ctx) {
     let l = []
     try { l = JSON.parse(v || '[]') } catch (e) {}
     schedTasks = Array.isArray(l) ? l.filter((t) => t && t.id && t.cwd) : []
+    for (const t of schedTasks) delete t.fresh // runs always continue the agent's current conversation (the per-task "new conversation" mode is gone)
     // a run that was going when the backend stopped: its turn may have finished, but nothing saw it end
     for (const t of schedTasks) for (const r of t.runs || []) if (r.status === 'running') Object.assign(r, { status: 'error', error: 'Agent Desk restarted during this run', end: r.end || Date.now() })
   }).catch(() => { schedTasks = [] })
@@ -1862,8 +1863,6 @@ module.exports = async function setup(ctx) {
       if (!run.busy) { run.busy = true; schedSave(); schedPush() }
       return
     }
-    // a fresh conversation, unless background tasks are running in the old one (clearing would stop them)
-    if (t.fresh && sid) { if (L && L.tasks.length) run.note = 'Kept the conversation: background tasks were running in it'; else await clearChat(t.cwd) }
     run.status = 'running'
     schedSave(); schedPush()
     ctx.ipc.send('schedule-start', { cwd: t.cwd, name: t.name })
@@ -1918,7 +1917,7 @@ module.exports = async function setup(ctx) {
     return { task: {
       ...(old || { id: ctx.crypto.randomUUID(), createdAt: Date.now(), runs: [] }),
       cwd: String(o.cwd), name: String(o.name || '').trim().slice(0, 80) || autoName(o.prompt), prompt: String(o.prompt).slice(0, 20000), crons,
-      enabled: o.enabled !== false, fresh: !!o.fresh, catchUp: o.catchUp !== false,
+      enabled: o.enabled !== false, catchUp: o.catchUp !== false,
       model: typeof o.model === 'string' ? o.model : (old && old.model), effort: typeof o.effort === 'string' ? o.effort : (old && old.effort),
     } }
   }
@@ -1990,22 +1989,21 @@ module.exports = async function setup(ctx) {
     'A task runs at every time any of its lines gives. Examples: ["0 8,17 * * *"] = 08:00 and 17:00 every day; ["30 8 * * 1-5", "0 17 * * 1-5"] = 08:30 and 17:00 on weekdays; ["0 9 1 * *"] = 09:00 on the 1st of each month. At most one run every 5 minutes.'
   const SCHED_TOOLS = [
     { name: 'schedule_list', description: 'List this agent\'s scheduled tasks in Agent Desk, with their next run times and recent runs.', inputSchema: { type: 'object', properties: {} } },
-    { name: 'schedule_create', description: 'Create a scheduled task for this agent: at each time its cron lines give, Agent Desk sends the prompt to this agent as a new message, as if the user typed it. Use it when the user asks for something on a schedule, regularly, or later. Then tell the user the name and the next run times from the result.', inputSchema: { type: 'object', properties: {
+    { name: 'schedule_create', description: 'Create a scheduled task for this agent: at each time its cron lines give, Agent Desk sends the prompt to this agent as a new message in its current conversation, as if the user typed it. Use it when the user asks for something on a schedule, regularly, or later. Then tell the user the name and the next run times from the result.', inputSchema: { type: 'object', properties: {
       name: { type: 'string', description: 'A short name the user will recognize, e.g. "Morning CI check".' },
       prompt: { type: 'string', description: 'What this agent is told at each run. Write it so it makes sense on its own, without this conversation: say what to do, where, and how to report.' },
       crons: { type: 'array', items: { type: 'string' }, description: CRONS_DOC },
-      fresh: { type: 'boolean', description: 'true: start a new conversation for each run (best for independent checks and reports). false (default): send the prompt into this agent\'s current conversation.' },
       catch_up: { type: 'boolean', description: 'Run once when Agent Desk is back if a time was missed while the Mac slept or the app was closed (up to 12 hours late). Default true.' },
       enabled: { type: 'boolean', description: 'Default true.' },
     }, required: ['name', 'prompt', 'crons'] } },
     { name: 'schedule_update', description: 'Change a scheduled task of this agent. Pass its id and only the fields to change (enabled: false pauses it).', inputSchema: { type: 'object', properties: {
-      id: { type: 'string' }, name: { type: 'string' }, prompt: { type: 'string' }, crons: { type: 'array', items: { type: 'string' }, description: CRONS_DOC }, fresh: { type: 'boolean' }, catch_up: { type: 'boolean' }, enabled: { type: 'boolean' },
+      id: { type: 'string' }, name: { type: 'string' }, prompt: { type: 'string' }, crons: { type: 'array', items: { type: 'string' }, description: CRONS_DOC }, catch_up: { type: 'boolean' }, enabled: { type: 'boolean' },
     }, required: ['id'] } },
     { name: 'schedule_delete', description: 'Delete a scheduled task of this agent, with its run history.', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
     { name: 'schedule_preview', description: 'Check cron lines without saving: says what is wrong with a line, or gives the next run times. Use it when unsure a cron says what the user wants.', inputSchema: { type: 'object', properties: { crons: { type: 'array', items: { type: 'string' }, description: CRONS_DOC } }, required: ['crons'] } },
   ]
   const schedView = (t) => ({
-    id: t.id, name: t.name, prompt: t.prompt, crons: t.crons, when: CRON.describeAll(t.crons), enabled: !!t.enabled, fresh: !!t.fresh, catch_up: t.catchUp !== false, made_by: t.by === 'agent' ? 'agent' : 'user',
+    id: t.id, name: t.name, prompt: t.prompt, crons: t.crons, when: CRON.describeAll(t.crons), enabled: !!t.enabled, catch_up: t.catchUp !== false, made_by: t.by === 'agent' ? 'agent' : 'user',
     next_runs: t.enabled ? CRON.nextN(t.crons, Date.now(), 5).map(localTime) : [],
     recent_runs: (t.runs || []).slice(0, 5).map((r) => ({ at: localTime(r.at), status: r.status, ...(r.error ? { error: r.error } : {}) })),
   })
@@ -2062,7 +2060,7 @@ module.exports = async function setup(ctx) {
       const o = {
         cwd, name: a.name !== undefined ? a.name : old && old.name, prompt: a.prompt !== undefined ? a.prompt : old && old.prompt,
         crons: a.crons !== undefined ? (Array.isArray(a.crons) ? a.crons : [a.crons]) : old && old.crons,
-        fresh: a.fresh !== undefined ? a.fresh : old ? old.fresh : false, catchUp: a.catch_up !== undefined ? a.catch_up : old ? old.catchUp : true,
+        catchUp: a.catch_up !== undefined ? a.catch_up : old ? old.catchUp : true,
         enabled: a.enabled !== undefined ? a.enabled : old ? old.enabled : true,
       }
       if (a.crons !== undefined || !old) { const p = agentCronProblem(o.crons); if (p) return fail(p) }

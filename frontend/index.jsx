@@ -2947,11 +2947,6 @@ function ScheduleEditor({ ctx, draft, setDraft, people, onClose }) {
           </div>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-          <div style={{ flex: 1 }}><div style={{ fontSize: 14 }}>New conversation each run</div><div style={hint}>Off: it continues the agent's current conversation.</div></div>
-          <Switch on={!!draft.fresh} onChange={(v) => set('fresh', v)} title="New conversation each run" />
-        </div>
-
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div><button type="button" onClick={() => setMore((v) => !v)} aria-expanded={more} style={linkBtn}>{more ? 'Fewer options' : 'More options'}</button></div>
           {more ? (
@@ -2982,9 +2977,9 @@ function SchedulePage({ ctx, sched, people, modelOf, onOpenAgent, editReq, onEdi
   const list = sched.list || []
   const fresh = () => {
     const p = people.find((x) => !x.missing)
-    return { name: '', cwd: p ? p.cwd : '', prompt: '', crons: ['0 8 * * *'], fresh: false, catchUp: true, enabled: true }
+    return { name: '', cwd: p ? p.cwd : '', prompt: '', crons: ['0 8 * * *'], catchUp: true, enabled: true }
   }
-  const edit = (t) => setDraft({ id: t.id, name: t.name, cwd: t.cwd, prompt: t.prompt, crons: t.crons.slice(), fresh: !!t.fresh, catchUp: t.catchUp !== false, enabled: t.enabled !== false })
+  const edit = (t) => setDraft({ id: t.id, name: t.name, cwd: t.cwd, prompt: t.prompt, crons: t.crons.slice(), catchUp: t.catchUp !== false, enabled: t.enabled !== false })
   const close = () => setDraft(null)
   // the Info tab asks to edit a task ({ id }) or make one for an agent ({ cwd })
   useEffectR(() => {
@@ -3029,7 +3024,6 @@ function SchedulePage({ ctx, sched, people, modelOf, onOpenAgent, editReq, onEdi
                   <div style={{ ...ellipsis, fontSize: 15, fontWeight: 600 }}>{t.name}</div>
                   <div style={{ ...ellipsis, fontSize: 12.5, color: T.mute }}>
                     {p ? <span role="button" tabIndex={0} onClick={() => onOpenAgent(p)} onKeyDown={(e) => { if (e.key === 'Enter') onOpenAgent(p) }} style={{ cursor: 'pointer', textDecoration: 'underline', textDecorationColor: 'var(--border)', textUnderlineOffset: 3 }}>{dName(p)}</span> : 'Agent removed'}
-                    {t.fresh ? ' · new conversation each run' : ''}
                     {t.by === 'agent' ? ' · made by the agent' : ''}
                   </div>
                 </div>
