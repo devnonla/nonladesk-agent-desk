@@ -3379,7 +3379,10 @@ module.exports = async function setup(ctx) {
 // Runs detached, one per open profile, so a browser survives a restart of this backend. It ends when its Chrome ends.
 // Arguments: chrome, profile folder, extension folder, state file.
 const BRIDGE_HOST = String.raw`const fs = require('fs'), path = require('path'), crypto = require('crypto'), childProcess = require('child_process')
-const [bin, profile, extension, stateFile] = process.argv.slice(2)
+const [bin, profile, extension, stateFile, mode, frontArg] = process.argv.slice(2)
+// mode 'bg': started for an agent, not by you. No startup window, and if Chrome still takes the focus while starting,
+// it goes back to the app that had it (frontArg: that app's pid, 0 when nobody is at the Mac)
+const bg = mode === 'bg', prevFront = Number(frontArg) || 0
 const token = crypto.randomBytes(24).toString('hex')
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 let ext = null, product = '', seq = 0, pipeSeq = 0
@@ -3392,7 +3395,20 @@ const chrome = childProcess.spawn(bin, ['--user-data-dir=' + profile,
   '--test-type', // without it Chrome puts an "unsupported command-line flag" bar over the first tab
   '--silent-debugger-extension-api', // no "started debugging this browser" bar moving the page
   '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding', '--disable-background-timer-throttling', // a covered window still takes input
-  '--no-first-run', '--no-default-browser-check', 'about:blank'], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] })
+  '--no-first-run', '--no-default-browser-check', ...(bg ? ['--no-startup-window'] : ['about:blank'])], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] })
+
+// for 10 s after a background start: whenever Chrome is the app in front, hand the focus back (at most 3 times)
+if (bg && prevFront && prevFront !== process.pid) (async () => {
+  const frontPid = () => new Promise((r) => childProcess.execFile('/usr/bin/lsappinfo', ['info', '-only', 'pid', 'front'], { timeout: 2000 }, (e, out) => { const m = /pid = (\d+)/.exec(String(out || '')); r(m ? Number(m[1]) : 0) }))
+  let gave = 0
+  for (let i = 0; i < 40 && gave < 3; i++) {
+    await sleep(250)
+    if (chrome.pid && (await frontPid()) === chrome.pid) {
+      gave++
+      childProcess.execFile('/usr/bin/osascript', ['-l', 'JavaScript', '-e', 'ObjC.import("AppKit"); const a = $.NSRunningApplication.runningApplicationWithProcessIdentifier(' + prevFront + '); a && a.activateWithOptions(2)'], { timeout: 3000 }, () => {})
+    }
+  }
+})()
 
 const pipe = (method, params, sessionId) => new Promise((resolve, reject) => {
   piped.set(++pipeSeq, { resolve, reject })
@@ -3486,7 +3502,7 @@ process.on('SIGTERM', quit)
   for (let i = 0; i < 150 && !ext; i++) await sleep(100)
   if (!ext) throw new Error('the extension did not connect')
   // ready only once the startup window is there: a tab asked for before it would make a window of its own
-  for (let i = 0; i < 50 && !(await ask('Target.getTargets')).targetInfos.length; i++) await sleep(100)
+  if (!bg) for (let i = 0; i < 50 && !(await ask('Target.getTargets')).targetInfos.length; i++) await sleep(100)
   product = (await pipe('Browser.getVersion')).product
   clearTimeout(timer)
   writeState({ port: server.port, token, pid: process.pid })
@@ -3567,7 +3583,8 @@ function openTab(url, active) {
   const next = opening.then(async () => {
     const windows = await chrome.windows.getAll({ windowTypes: ['normal'] })
     const win = windows.find((w) => w.focused) || windows[0]
-    return win ? chrome.tabs.create({ windowId: win.id, url, active }) : (await chrome.windows.create({ url, focused: active })).tabs[0]
+    // a new window never takes the focus: agents work behind the app you are in (Open in Agent Desk brings it forward)
+    return win ? chrome.tabs.create({ windowId: win.id, url, active }) : (await chrome.windows.create({ url, focused: false })).tabs[0]
   })
   opening = next.catch(() => {})
   return next
@@ -3592,6 +3609,9 @@ async function capture(tabId, p) {
 
 async function handle(method, params, sessionId) {
   if (sessionId && method === 'AgentDesk.capture') return capture(await tabOf(sessionId), params)
+  // DevTools' Page.bringToFront also raises the window and makes Chrome the app in front, taking the focus from what you are doing.
+  // Making it the tab its window shows is enough: a covered window still draws and takes input (see the flags Chrome starts with)
+  if (sessionId && method === 'Page.bringToFront') { await chrome.tabs.update(await tabOf(sessionId), { active: true }); return {} }
   if (sessionId) return (await chrome.debugger.sendCommand({ tabId: await tabOf(sessionId) }, method, params)) || {}
   if (method === 'Target.getTargets') {
     const [list, tabs, win] = await Promise.all([targets(), chrome.tabs.query({}), chrome.windows.getLastFocused().catch(() => null)])
@@ -3715,7 +3735,7 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
   const tabSig = {} // id → tabs' ids, urls and titles at the last idle check
   const emptyAt = {} // id → since when the running browser has had no tab at all
   const busy = {} // id → tool calls running now
-  const launch = (id) => launching[id] || (launching[id] = (async () => {
+  const launch = (id, bg) => launching[id] || (launching[id] = (async () => {
     try {
       const up = await bridge(id)
       if (up) return up
@@ -3728,7 +3748,7 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
       fs.rmSync(extension, { recursive: true, force: true })
       fs.cpSync(writeBridge(), extension, { recursive: true })
       try { fs.unlinkSync(stateFile(id)) } catch (e) {}
-      const p = ctx.childProcess.spawn(process.execPath, [path.join(bridgeDir, 'host.js'), c.bin, profDir(id), extension, stateFile(id)], { detached: true, stdio: 'ignore' })
+      const p = ctx.childProcess.spawn(process.execPath, [path.join(bridgeDir, 'host.js'), c.bin, profDir(id), extension, stateFile(id), bg ? 'bg' : '', String(bg ? await frontPid() : 0)], { detached: true, stdio: 'ignore' })
       p.on('error', () => {})
       p.unref()
       for (let i = 0; i < 100; i++) {
@@ -3752,7 +3772,7 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
   }
   const openConn = async (id, start) => {
     let b = await bridge(id)
-    if (!b) { if (!start) return null; b = await launch(id) }
+    if (!b) { if (!start) return null; b = await launch(id, start === 'bg') } // start 'bg': for an agent, out of your way
     const B = { id, closed: false, seq: 0, pending: new Map(), sess: new Map(), tidOf: new Map(), logs: new Map(), net: new Map(), origin: new Map(), dialogWait: new Map(), agentUntil: new Map(), userDialog: new Map(), dismissed: new Map() }
     await new Promise((resolve, reject) => {
       const ws = new WebSocket('ws://127.0.0.1:' + b.port + '/ctl?token=' + b.token)
@@ -4369,7 +4389,7 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
   // one tool call → { parts: [text | image], tab: tabId the call ran on (for Tab Context), error? }
   const runTool = async (prof, st, name, a, inBatch) => {
     if (!st.rec) st.rec = { on: false, frames: [] }
-    const B = await connect(prof.id, true)
+    const B = await connect(prof.id, 'bg')
     if (name === 'tabs_context_mcp') {
       let list = await groupTabs(B, st)
       if (!list.length) {
@@ -4659,7 +4679,7 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
   }
   const callOne = async (prof, st, name, a) => {
     lastUse[prof.id] = Date.now()
-    const B = await connect(prof.id, true)
+    const B = await connect(prof.id, 'bg')
     if (name === 'browser_batch') {
       const acts = Array.isArray(a.actions) ? a.actions : []
       const content = [], textOnly = []
@@ -4997,8 +5017,10 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
     lastUse[id] = Date.now()
     try {
       const B = await connect(id, true)
-      const list = await pages(B)
-      if (list[0]) await B.send('Target.activateTarget', { targetId: list[0].targetId }).catch(() => {})
+      let list = await pages(B)
+      // a browser an agent started may have no window: give it one
+      if (!list[0]) { const { targetId } = await B.send('Target.createTarget', { url: 'about:blank' }); list = [{ targetId }] }
+      await B.send('Target.activateTarget', { targetId: list[0].targetId }).catch(() => {})
     } catch (e) { ctx.ipc.send('error', e.message) }
     pushStatus()
   })

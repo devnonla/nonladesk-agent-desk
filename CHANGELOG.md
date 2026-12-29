@@ -1,5 +1,9 @@
 # Changelog
 
+## [1.23.1] - 2026-12-29
+
+- **Browsers stay out of your way**: an agent using a browser no longer brings Chrome to the front or takes the focus from the app you are in. Screenshots, clicks and typing happen in the window behind your apps, and a browser an agent starts opens without a window of its own (and gives the focus back if Chrome grabs it while starting). **Open** on the Browsers page still brings it forward. A browser that is already open keeps the old behavior until it is stopped.
+
 ## [1.23.0] - 2026-12-28
 
 - **Scheduled tasks**: a new "Scheduled" page in the sidebar sends a prompt to an agent at set times, as if you typed it, so the run shows live in its chat. Making one asks two things: what the agent should do, and when. For "when", pick a common time or say it in words ("8am and 5pm on weekdays") and Claude turns it into a schedule; it reads back as a plain sentence ("Weekdays at 08:00 and 17:00") with the next runs. Cron lines are there too, under "Edit as cron", and a task can have several. The name comes from the task's first words unless you give one.

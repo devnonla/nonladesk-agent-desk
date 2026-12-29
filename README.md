@@ -182,7 +182,7 @@ An agent can act with every account you log in to in the profiles you add to it.
 - For SSH agents, opens `ssh -N -R` so the same port on the host reaches this Mac. While it is open, the agent on that host drives a browser on your Mac. Each host has its own token; root on the host can read it.
 - Uploads: an agent can attach any file on this Mac that your user can read, to a page, except keys, tokens, `.env` files, keychains and the app's own data. This does not go through Claude Code's file permissions.
 - To show whether a profile is signed in to Google, copies its cookie file to a temporary file, asks `/usr/bin/sqlite3` for the name and expiry of the Google session cookies (never a value), and reads the account address Chrome keeps in the profile's `Preferences`. The copy is deleted at once.
-- Runs `ps`, `footprint`, `ioreg`, `osascript` and `open` to show memory and tabs, to tell whether you are using a browser, and to show a folder. Reads the profile's Chrome session file for the tab order. Saves screenshots an agent asks to keep under `~/.nonla-desk/agent-desk/screenshots/`.
+- Runs `ps`, `footprint`, `ioreg`, `osascript` and `open` to show memory and tabs, to tell whether you are using a browser, and to show a folder. A browser an agent starts opens behind your apps: for its first 10 seconds `lsappinfo` checks which app is in front, and if Chrome took the focus, `osascript` gives it back to the app you were in. Reads the profile's Chrome session file for the tab order. Saves screenshots an agent asks to keep under `~/.nonla-desk/agent-desk/screenshots/`.
 
 ## 🔄 Update
 
