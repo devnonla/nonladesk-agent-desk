@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.23.3] - 2026-12-29
+
+- **Remote Control stays on** across a restart of Agent Desk (an update, a reload): sessions that had it on get it back a few seconds after the app starts, retrying for up to 10 minutes if the network or the session is not ready. Turning it off yourself, /clear or removing the agent forgets it.
+- An agent clicking a link that opens a new tab or window (or a page calling `window.open`) no longer brings Chrome to the front: for 3 seconds after each click, key press or page script, if Chrome takes the focus from the app you are in, it goes back. Nothing changes when you are in Chrome yourself, and **Open** still brings it forward. A browser that is already open keeps the old behavior until it is stopped.
+
 ## [1.23.2] - 2026-12-29
 
 - Scheduled tasks always continue the agent's current conversation. The "New conversation each run" option is gone, from the task editor and from the agents' scheduled-task tools, so a run never clears the chat you have open with that agent. Tasks that had it on now continue the current conversation too.

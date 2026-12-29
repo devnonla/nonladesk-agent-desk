@@ -1664,8 +1664,9 @@ module.exports = async function setup(ctx) {
   }
   ctx.ipc.on('chat-send', (d) => chatSend(d, false))
   // Remote Control (control the session from the Claude app on a phone, or claude.ai/code): a control request on the session's live process, like Claude Desktop's toggle
-  ctx.ipc.on('remote-control', async ({ cwd, enabled, mode, model, effort }) => {
-    const done = (o) => ctx.ipc.send('remote-control', { cwd, ...o })
+  // rcSet turns it on or off and answers { on, url, error }; quiet: send the UI only a success (the start-up restore retries on its own)
+  const rcSet = async (cwd, { enabled, mode, model, effort }, quiet) => {
+    const done = (o) => { if (!quiet || o.on) ctx.ipc.send('remote-control', { cwd, ...o }); return o }
     try {
       const store = await getPeople()
       const b = store[cwd]
@@ -1680,7 +1681,7 @@ module.exports = async function setup(ctx) {
       if (L && L.rc) return done({ on: true, url: L.rc.url })
       let started = false
       if (!L) {
-        if (running.has(id)) return done({ on: false, error: 'This session is still running from before a reload. Try again when it has finished.' })
+        if (running.has(id)) return done({ on: false, busy: true, error: 'This session is still running from before a reload. Try again when it has finished.' })
         const r = remoteOf(cwd)
         if (!r && !fs.existsSync(path.join(proj, enc(cwd), id + '.jsonl'))) return done({ on: false, error: 'Send the first message first: Remote Control needs a started session.' })
         const extra = [...(await teamArgs(cwd)), ...offArgs(store[cwd]), ...windowArgs(store[cwd]), ...(await browsers.mcpArgs(cwd, store))]
@@ -1688,18 +1689,55 @@ module.exports = async function setup(ctx) {
         started = true
       }
       const P = L
-      ctl(P, { subtype: 'remote_control', enabled: true, name: b.name }, (resp, err) => {
+      return await new Promise((res) => ctl(P, { subtype: 'remote_control', enabled: true, name: b.name }, (resp, err) => {
         if (err || !resp || !resp.session_url) {
           if (started) closeLive(id)
-          return done({ on: false, error: String(err || 'Remote Control did not start (it needs a full Claude login; SSH agents signed in with a setup-token cannot use it).').slice(0, 300) })
+          return res(done({ on: false, error: String(err || 'Remote Control did not start (it needs a full Claude login; SSH agents signed in with a setup-token cannot use it).').slice(0, 300) }))
         }
-        if (P.closed) return done({ on: false })
+        if (P.closed) return res(done({ on: false }))
         P.rc = { url: resp.session_url }
         clearTimeout(P.idle)
-        done({ on: true, url: resp.session_url })
-      }, 40000)
-    } catch (e) { done({ on: false, error: 'Remote Control failed: ' + (e && e.message || e) }) }
+        res(done({ on: true, url: resp.session_url }))
+      }, 40000))
+    } catch (e) { return done({ on: false, error: 'Remote Control failed: ' + (e && e.message || e) }) }
+  }
+  // Remote Control that is on outlives a restart of Agent Desk (an update, a reload): the sessions that have it are kept in
+  // storage and turned on again at start. Only the user's own Off forgets one, or a session that is no longer the agent's (/clear, removed agent).
+  let rcWanted = {} // cwd -> { sessionId, mode, model, effort }
+  const rcLoaded = Promise.resolve(ctx.storage.get('rcWanted')).then((v) => { try { const o = JSON.parse(v || '{}'); if (o && typeof o === 'object' && !Array.isArray(o)) rcWanted = o } catch (e) {} }).catch(() => {})
+  const rcRemember = async (cwd, o) => {
+    await rcLoaded
+    if (o) rcWanted[cwd] = o; else if (rcWanted[cwd]) delete rcWanted[cwd]; else return
+    ctx.storage.set('rcWanted', JSON.stringify(rcWanted)).catch(() => {})
+  }
+  ctx.ipc.on('remote-control', async (d) => {
+    const { cwd, enabled, mode, model, effort } = d || {}
+    if (!cwd) return
+    const r = await rcSet(cwd, { enabled, mode, model, effort })
+    if (!enabled) rcRemember(cwd, null)
+    else if (r.on) { const b = (await getPeople())[cwd]; if (b && b.sessionId) rcRemember(cwd, { sessionId: b.sessionId, mode: mode || '', model: model || '', effort: effort || '' }) }
   })
+  // at start: turn it on again for every remembered session. A session still busy from before the restart, or no network yet,
+  // is tried again every 30 s for 10 minutes; after that the toggle shows the error and stays off (the session is still remembered)
+  const RC_RETRY_MS = 30 * 1000, RC_TRIES = 20
+  const rcRestore = async (n) => {
+    await rcLoaded
+    const store = await getPeople()
+    let again = false
+    for (const [cwd, w] of Object.entries(rcWanted)) {
+      const b = store[cwd]
+      if (!b || !w || b.sessionId !== w.sessionId) { rcRemember(cwd, null); continue }
+      const L = live[b.sessionId]
+      if (L && L.rc) continue
+      const last = n >= RC_TRIES
+      const r = await rcSet(cwd, { enabled: true, mode: w.mode || 'bypassPermissions', model: w.model || undefined, effort: w.effort || undefined }, !last)
+      if (r.on) ctx.log('Remote Control turned on again after the restart', cwd)
+      else if (!last) again = true
+      else ctx.log('Remote Control could not be turned on again', cwd, r.error || '')
+    }
+    if (again) setTimeout(() => rcRestore(n + 1), RC_RETRY_MS)
+  }
+  setTimeout(() => rcRestore(1), 5000)
   const flushQueue = (id) => { const q = queued[id]; if (q) { delete queued[id]; chatSend(q, true).then(() => ctx.ipc.send('running-list', busyList())) } }
   // /clear: `claude -p` cannot clear a conversation, so the app starts a fresh session for this agent
   // (the old session file stays on disk, like Claude Code's own /clear). Like Claude Desktop it always clears at once: a reply in
@@ -3434,8 +3472,34 @@ const ask = async (method, params, sessionId) => {
   })
 }
 
+// Agents work behind the app you are in, but Chrome can still come to the front by itself while one drives it: a link that opens
+// a new tab or window, window.open, a file dialog. So for 3 s after each command that acts on a page, whenever Chrome becomes the
+// app in front while another app had the focus, the focus goes back to that app. If you were in Chrome already, nothing happens.
+// Open in Agent Desk (Target.activateTarget) brings Chrome forward on purpose and is left alone.
+const ACTS = /^(Input\.|Runtime\.(evaluate|callFunctionOn)|Page\.(navigate|reload)|Target\.createTarget|DOM\.setFileInputFiles)/
+const lsFront = () => new Promise((r) => childProcess.execFile('/usr/bin/lsappinfo', ['info', '-only', 'pid', 'front'], { timeout: 2000 }, (e, out) => { const m = /pid = (\d+)/.exec(String(out || '')); r(m ? Number(m[1]) : 0) }))
+const giveBack = (pid) => childProcess.execFile('/usr/bin/osascript', ['-l', 'JavaScript', '-e', 'ObjC.import("AppKit"); const a = $.NSRunningApplication.runningApplicationWithProcessIdentifier(' + pid + '); a && a.activateWithOptions(2)'], { timeout: 3000 }, () => {})
+let front = { at: 0, pid: 0 }, watchUntil = 0, watching = false, openedUntil = 0
+const sampleFront = async () => {
+  const was = front.pid, pid = await lsFront()
+  front = { at: Date.now(), pid }
+  if (pid && pid === chrome.pid && was && was !== chrome.pid && Date.now() > openedUntil) giveBack(was)
+}
+const watchFront = async () => {
+  watching = true
+  try { while (Date.now() < watchUntil) { await sleep(200); await sampleFront() } } finally { watching = false }
+}
+const guardFront = async (method) => {
+  if (method === 'Target.activateTarget') { openedUntil = Date.now() + 4000; return }
+  if (!ACTS.test(method) || !chrome.pid) return
+  if (Date.now() - front.at > 400) front = { at: Date.now(), pid: await lsFront() } // who has the focus before the command
+  watchUntil = Date.now() + 3000
+  if (!watching) watchFront()
+}
+
 const run = async (m) => {
   if (m.method === 'Browser.close') { pipe('Browser.close').catch(() => {}); return {} }
+  await guardFront(m.method).catch(() => {})
   return ask(m.method, m.params, m.sessionId)
 }
 
