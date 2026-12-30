@@ -1,5 +1,9 @@
 # Changelog
 
+## [1.23.4] - 2026-12-30
+
+- Giving an agent a browser (or taking it away) now reaches the session that is already open: its running Claude gets the browser tools at once, even while it is replying or has Remote Control on. Since 1.23.0 the open session kept running without them until it was restarted.
+
 ## [1.23.3] - 2026-12-29
 
 - **Remote Control stays on** across a restart of Agent Desk (an update, a reload): sessions that had it on get it back a few seconds after the app starts, retrying for up to 10 minutes if the network or the session is not ready. Turning it off yourself, /clear or removing the agent forgets it.

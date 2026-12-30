@@ -3399,6 +3399,20 @@ module.exports = async function setup(ctx) {
     ctx.ipc.send('running-list', busyList())
   }
   const browsers = setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf, claudeEnv, killHard, sshExec })
+  // an agent's browsers changed: its claude that is running now (busy, Remote Control on, background tasks: it is not restarted)
+  // gets the browser tools or loses them at once. mcp_set_servers adds, replaces or removes servers it added itself; a server from
+  // --mcp-config is left alone unless one of the same name is set, so taking one away sets it first, then sets nothing.
+  browsers.setOnAgentBrowsers(async (cwd) => {
+    try {
+      const store = await getPeople()
+      const b = store[cwd], L = b && b.sessionId && live[b.sessionId]
+      if (!L || L.closed) return
+      const s = await browsers.browserServer(cwd, store)
+      const set = (servers) => new Promise((res) => ctl(L, { subtype: 'mcp_set_servers', servers }, (r, err) => res(err), 30000))
+      const err = s.on ? await set({ [s.name]: s.config }) : (await set({ [s.name]: s.config })) || (await set({}))
+      ctx.log('browser tools ' + (s.on ? 'added to' : 'removed from') + ' the running session of', cwd, err ? '(failed: ' + err + ')' : '')
+    } catch (e) { ctx.log('could not update the browser tools of', cwd, e && e.message || e) }
+  })
   browsers.setSchedMcp(schedMcp)
   adoptOrphans().catch((e) => ctx.log('adopt failed', e.message))
   ctx.log('Agent Desk backend ready:', dir)
@@ -3728,6 +3742,7 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
   const sleep = (ms) => new Promise((r) => ctx.setTimeout(r, ms))
   const SERVER = 'agent-desk-browser', SCHED_SERVER = 'agent-desk-schedules'
   let schedMcp = null // (agent key, SSH host or null, JSON-RPC message) → answer: the scheduled-task tools, set by setup
+  let onAgentBrowsers = null // (cwd) → called when an agent's browsers change, so its running claude gets the browser tools or loses them
   const CHROMES = [
     ['Google Chrome', 'Applications/Google Chrome.app/Contents/MacOS/Google Chrome'],
     ['Chromium', 'Applications/Chromium.app/Contents/MacOS/Chromium'],
@@ -4934,9 +4949,17 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
     if (schedMcp) servers[SCHED_SERVER] = { type: 'http', url: 'http://127.0.0.1:' + port + '/sched/' + agentKey(cwd), headers }
     if (withBrowser) servers[SERVER] = { type: 'http', url: 'http://127.0.0.1:' + port + '/mcp/' + agentKey(cwd), headers }
     const cfg = { mcpServers: servers }
-    const file = await writeConfig(r && r.dest, agentKey(cwd) + '-' + port + '.json', JSON.stringify(cfg))
+    // the name says which servers it has: it is part of the process's start signature, so an idle claude restarts when the set changes
+    const file = await writeConfig(r && r.dest, agentKey(cwd) + '-' + port + (withBrowser ? '-b' : '') + '.json', JSON.stringify(cfg))
     if (!file) { ctx.log('no browser for ' + cwd + ': could not write its config on ' + r.dest); return [] }
     return ['--mcp-config', file]
+  }
+  // the browser server as a running claude takes it (mcp_set_servers), and whether this agent should have it now
+  const browserServer = async (cwd, store) => {
+    const on = (await profilesOf((store || await getPeople())[cwd])).length > 0
+    await start()
+    const r = remoteOf(cwd)
+    return { name: SERVER, on, config: { type: 'http', url: 'http://127.0.0.1:' + port + '/mcp/' + agentKey(cwd), headers: { Authorization: 'Bearer ' + (await tokenFor(r && r.dest)) } } }
   }
 
   // ── UI ──
@@ -5154,8 +5177,10 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
       await sleep(1000)
     }
     if ((await psList()).some((x) => runsIn(x.cmd, id))) { ctx.ipc.send('error', 'Chrome for this profile is still running; quit it and delete again'); return }
+    const users = Object.entries(await getPeople()).filter(([, a]) => a && Array.isArray(a.browsers) && a.browsers.includes(id)).map(([cwd]) => cwd)
     o.list = o.list.filter((p) => p.id !== id)
     await saveProfiles(o)
+    if (onAgentBrowsers) for (const cwd of users) onAgentBrowsers(cwd)
     try { fs.rmSync(profDir(id), { recursive: true, force: true }) } catch (e) { ctx.log('could not remove browser profile', e.message) }
     pushStatus(); pushPeople(true)
   })
@@ -5167,11 +5192,14 @@ function setupBrowsers(ctx, { fs, path, sshDir, getPeople, pushPeople, remoteOf,
     delete store[cwd].browser // the single pick of 1.16 and before
     await ctx.storage.set('people', JSON.stringify(store))
     pushPeople(true); pushStatus()
+    if (onAgentBrowsers) onAgentBrowsers(cwd)
   })
 
   return {
     mcpArgs,
+    browserServer,
     setSchedMcp: (fn) => { schedMcp = fn },
+    setOnAgentBrowsers: (fn) => { onAgentBrowsers = fn },
     close: () => {
       for (const B of Object.values(conns)) { try { B.ws.close() } catch (e) {} }
       for (const t of Object.values(rtun)) if (t.p) killHard(t.p)
