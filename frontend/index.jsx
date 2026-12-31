@@ -1338,7 +1338,8 @@ const HOOK_GROUP = {
 }
 const HOOK_ORDER = Object.keys(HOOK_GROUP)
 const PHASE_LABEL = { session: 'Starting session', claude: 'Claude is working', compact: 'Compacting the conversation', tools: 'Running tool', skills: 'Using skill', agents: 'Delegating to subagent', mcp: 'Calling MCP', stop: 'Turn finished', reply: 'Replied' }
-const phaseText = (ph) => !ph ? '' : (ph.phase.startsWith('hook:') ? 'Hook ' + ph.phase.slice(5) : PHASE_LABEL[ph.phase] || ph.phase) + (ph.detail ? ' · ' + ph.detail : '')
+// a hook is the project's own script (.claude/settings.json): a slow Stop hook (a type check…) keeps the turn going, and a message sent then waits for it
+const phaseText = (ph) => !ph ? '' : (ph.phase.startsWith('hook:') ? 'Running the ' + ph.phase.slice(5) + ' hook' + (ph.phase === 'hook:Stop' ? ' (a script of this project; Stop skips it)' : '') : PHASE_LABEL[ph.phase] || ph.phase) + (ph.detail && ph.detail !== ph.phase.slice(5) ? ' · ' + ph.detail : '')
 
 // Line icons, 24×24, stroke = currentColor
 const FI_PATHS = {
@@ -1771,6 +1772,15 @@ function ccArg(name, inp) {
   return short(first)
 }
 const mainAgent = { p: null } // the agent that is open in the chat (it is the one that hands work to subagents)
+const allAgents = { list: [] } // every agent in the sidebar: a message from another session is shown under its agent's name and avatar
+// the agent behind another session: by folder (the backend knows it while that claude runs), else by its session name, else by the name you gave it
+const agentFor = (cwd, name) => {
+  const l = allAgents.list
+  if (cwd) { const p = l.find((x) => x.cwd === cwd); if (p) return p }
+  if (!name) return null
+  const by = (f) => { const hit = l.filter(f); return hit.length === 1 ? hit[0] : null }
+  return by((x) => x.name === name) || by((x) => dName(x) === name)
+}
 // A subagent hand-off, drawn like a task given to a colleague: who, what for, the brief, and the outcome (internal launch metadata is hidden)
 function AgentCard({ msg, generating }) {
   const [open, setOpen] = useStateR(false)
@@ -1870,6 +1880,7 @@ function CCTool({ msg, generating }) {
         </span>
         {hasOut ? <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="var(--muted-foreground)" strokeWidth="2.4" strokeLinecap="round" style={{ flexShrink: 0, transform: open ? 'rotate(90deg)' : 'none', transition: 'transform .12s' }}><path d="m9 6 6 6-6 6" /></svg> : null}
       </div>
+      {msg.media && msg.media.length ? <div style={{ paddingLeft: 20 }}><MediaStrip items={msg.media} /></div> : null}
       {open && name === 'Bash' && inp.command ? (
         <div style={{ margin: '4px 0 2px 20px', padding: '6px 10px', borderRadius: 8, fontFamily: MONO, fontSize: 12.5, background: 'var(--muted)', color: 'var(--foreground)', whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: 220, overflowY: 'auto' }}>
           <span style={{ color: 'var(--muted-foreground)', userSelect: 'none' }}>$ </span>{inp.command}
@@ -1904,7 +1915,7 @@ const ToolGroup = memo(function ToolGroup({ ms, last }) {
   const dot = running.length
     ? <span style={{ width: 8, height: 8, borderRadius: 4, border: '1.5px solid #94a3b8', boxSizing: 'border-box', display: 'inline-block' }} />
     : <span style={{ width: 8, height: 8, borderRadius: 4, background: failed ? '#dc2626' : '#16a34a', display: 'inline-block' }} />
-  const toolMsg = (m) => ({ id: m.id, toolCallId: m.id, toolName: m.name, toolLabel: m.summary, toolInput: m.input, toolOutput: m.result == null ? undefined : m.result, toolError: m.error ? (m.result || true) : undefined, toolDone: m.done, toolStats: m.stats, toolAgentId: m.agentId, timestamp: m.ts })
+  const toolMsg = (m) => ({ id: m.id, toolCallId: m.id, toolName: m.name, toolLabel: m.summary, toolInput: m.input, toolOutput: m.result == null ? undefined : m.result, toolError: m.error ? (m.result || true) : undefined, toolDone: m.done, toolStats: m.stats, media: m.media, toolAgentId: m.agentId, timestamp: m.ts })
   return (
     <div style={{ fontSize: 14, lineHeight: 1.6 }}>
       <div onClick={() => setOpen(!open)} style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', color: 'var(--muted-foreground)' }}>
@@ -1912,6 +1923,7 @@ const ToolGroup = memo(function ToolGroup({ ms, last }) {
         <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{summary}</span>
         <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" style={{ flexShrink: 0, transform: open ? 'rotate(90deg)' : 'none', transition: 'transform .12s' }}><path d="m9 6 6 6-6 6" /></svg>
       </div>
+      {!open && ms.some((m) => m.media && m.media.length) ? <div style={{ paddingLeft: 20 }}><MediaStrip items={ms.flatMap((m) => m.media || [])} /></div> : null}
       {open ? <div style={{ paddingLeft: 20, display: 'flex', flexDirection: 'column', gap: 10, marginTop: 8, marginBottom: 4 }}>{ms.map((m, i) => <CCTool key={m.id || i} msg={toolMsg(m)} generating={m.result === null} />)}</div> : null}
     </div>
   )
@@ -2207,15 +2219,16 @@ function taskListOf(chat) {
 }
 const ChatList = memo(function ChatList({ chat: all, limit, onMore }) {
   const chat = all.filter((m) => !(m.kind === 'tool' && TASK_TOOLS.has(m.name))) // drawn as the task card instead
+  const inRun = (m) => m.kind === 'tool' && m.name !== 'SendMessage' && !isAgentMsg(m.name) // a message to another agent is a card of its own, never folded into a tool group
   let start = Math.max(0, chat.length - limit)
-  while (start > 0 && chat[start].kind === 'tool' && chat[start - 1].kind === 'tool') start-- // never cut a run of tool calls in half
+  while (start > 0 && inRun(chat[start]) && inRun(chat[start - 1])) start-- // never cut a run of tool calls in half
   const out = []
   if (start > 0) out.push(<div key="more" style={{ display: 'flex', justifyContent: 'center', flexShrink: 0 }}><button type="button" onClick={onMore} style={{ border: '1px solid var(--border)', background: 'var(--background)', color: 'var(--muted-foreground)', borderRadius: 999, padding: '4px 14px', fontSize: 12, cursor: 'pointer', fontFamily: 'inherit' }}>Show {start} earlier messages</button></div>)
   // fold runs of 2+ consecutive tool calls into one group
   for (let i = start; i < chat.length; i++) {
-    if (chat[i].kind === 'tool') {
+    if (inRun(chat[i])) {
       let j = i
-      while (j + 1 < chat.length && chat[j + 1].kind === 'tool') j++
+      while (j + 1 < chat.length && inRun(chat[j + 1])) j++
       const run = chat.slice(i, j + 1)
       out.push(run.length >= 2 ? <div key={'g' + i} style={WRAP}><ToolGroup ms={run} /></div> : <div key={i} style={WRAP}><Item m={chat[i]} /></div>)
       i = j
@@ -2374,6 +2387,166 @@ function ChatImage({ src: raw }) {
     </>
   )
 }
+// Pictures and videos a tool read, made or handed back (m.media from the backend): small thumbnails under its row, like Claude Code
+// shows the image it read. Its tooltip says whether it was read, created, or a screenshot a tool returned. A click opens the preview.
+const MEDIA_TIP = { read: 'Read', made: 'Created', shot: 'Screenshot from' }
+const thumbCache = {} // path -> data URL, or 'x' when there is none
+const thumbAsked = {} // path -> true while its thumbnail is on the way: asked once, however many rows show it
+const thumbGood = (u) => !!u && u !== 'x' && u !== 'gone'
+// one listener for the whole app keeps the cache: an answer that comes after its row was gone (scrolled, folded) still lands.
+// 'gone' = the file was deleted, 'x' = there is no thumbnail (not a picture sips can read…)
+let thumbHooked = false
+const thumbHook = () => {
+  if (thumbHooked || !window.__caOn) return
+  thumbHooked = true
+  const take = (d) => { if (!d || !d.path || !thumbAsked[d.path]) return; delete thumbAsked[d.path]; const u = d.url || d.dataUrl; if (u) thumbCache[d.path] = u; else if (!thumbGood(thumbCache[d.path])) thumbCache[d.path] = d.error === 'gone' ? 'gone' : 'x' }
+  window.__caOn('media-thumb', take); window.__caOn('image-data', take)
+}
+const fullCache = {} // path -> full-size data URL (or 'x'), for the viewer: the newest 30
+const fullKeep = (src, u) => { delete fullCache[src]; fullCache[src] = u; const ks = Object.keys(fullCache); if (ks.length > 30) delete fullCache[ks[0]] }
+// an SSH agent's files are on its host; screenshots are on this Mac
+const mediaSrc = (it) => { const ag = mainAgent.p; return ag && ag.remote && it.how !== 'shot' && it.path.startsWith('/') ? 'ssh://' + ag.remote + it.path : it.path }
+// the chat shows the files as they are: one that was deleted since keeps its tile, with its name and a Deleted tag
+const mediaGone = (it) => thumbCache[mediaSrc(it)] === 'gone'
+// a tool of the last minutes may still be writing its file: the backend waits for it. In an older chat a missing file was deleted.
+const mediaRecent = (it) => !!it.ts && Date.now() - Date.parse(it.ts) < 10 * 60000
+function useThumb(it) {
+  const src = mediaSrc(it), remote = src.startsWith('ssh://')
+  const [url, setUrl] = useStateR(thumbCache[src] || null)
+  useEffectR(() => {
+    setUrl(thumbCache[src] || null)
+    if (thumbGood(thumbCache[src]) || thumbCache[src] === 'gone') return
+    if (remote && it.type === 'video') { thumbCache[src] = 'x'; setUrl('x'); return }
+    const ev = remote ? 'image-data' : 'media-thumb'
+    thumbHook()
+    // an answer that failed never replaces a picture that arrived (two rows of one file get both answers)
+    const off = window.__caOn && window.__caOn(ev, (d) => {
+      if (d.path !== src) return
+      const u = d.url || d.dataUrl
+      if (u) return setUrl(u)
+      if (thumbGood(thumbCache[src])) return setUrl(thumbCache[src])
+      setUrl(d.error === 'gone' ? 'gone' : 'x')
+    })
+    // a file that had no thumbnail is asked again when its row shows again (it may exist by now)
+    if (!thumbAsked[src]) { thumbAsked[src] = true; window.__caSend && window.__caSend(remote ? 'read-image' : 'media-thumb', { path: src, wait: mediaRecent(it) }) }
+    return () => off && off()
+  }, [src])
+  return url
+}
+const PlayDot = ({ size = 22 }) => (
+  <span style={{ position: 'absolute', top: '50%', left: '50%', width: size, height: size, margin: (-size / 2) + 'px 0 0 ' + (-size / 2) + 'px', borderRadius: size / 2, background: 'rgba(0,0,0,.55)', display: 'flex', alignItems: 'center', justifyContent: 'center', pointerEvents: 'none' }}>
+    <svg width={size * 0.45} height={size * 0.45} viewBox="0 0 24 24" fill="#fff"><path d="M7 4v16l13-8z" /></svg>
+  </span>
+)
+function MediaThumb({ it, size = 64, bare, on, onClick }) {
+  const url = useThumb(it)
+  const name = it.path.split('/').pop()
+  const tip = MEDIA_TIP[it.how] + ' ' + (it.type === 'video' ? 'video' : 'image') + (it.how === 'shot' ? ' a tool' : '') + '\n' + (it.how === 'shot' ? name : it.path)
+  const gone = url === 'gone'
+  return (
+    <div title={gone ? tip + '\nDeleted since' : tip} onClick={(e) => { e.stopPropagation(); if (!gone && onClick) onClick() }} style={{ position: 'relative', width: size, height: size, borderRadius: bare ? 6 : 8, overflow: 'hidden', border: on ? '2px solid #fff' : '1px solid ' + (bare ? 'rgba(255,255,255,.18)' : 'var(--border)'), background: bare ? 'rgba(255,255,255,.08)' : 'var(--muted)', cursor: gone ? 'default' : 'pointer', flexShrink: 0, opacity: bare && !on ? 0.6 : 1, boxSizing: 'border-box' }}>
+      {url && url !== 'x' ? <img src={url} alt="" draggable={false} style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block', ...IMG_BGS.light.css, backgroundSize: '10px 10px', backgroundPosition: '0 0,5px 5px' }} />
+        : bare ? null : <span style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--muted-foreground)', fontSize: 10, padding: 4, textAlign: 'center', wordBreak: 'break-all', lineHeight: 1.2 }}>{url === 'x' || gone ? name : ''}</span>}
+      {gone && !bare ? <span style={{ position: 'absolute', left: 3, bottom: 3, fontSize: 9.5, lineHeight: '14px', padding: '0 5px', borderRadius: 7, background: '#b91c1c', color: '#fff', fontWeight: 600 }}>Deleted</span> : null}
+      {it.type === 'video' ? <PlayDot size={bare ? 16 : 22} /> : null}
+    </div>
+  )
+}
+// The preview: one picture big, ← → (or the side buttons, or the strip below) to go through the others of the same row, Esc to close.
+// A video shows its frame; Play opens it in its app.
+function MediaViewer({ list, start, onClose }) {
+  const [i, setI] = useStateR(start)
+  const [, bump] = useStateR(0)
+  const it = list[i]
+  const thumb = useThumb(it)
+  const src = mediaSrc(it), remote = src.startsWith('ssh://')
+  const go = (d) => setI((x) => Math.max(0, Math.min(list.length - 1, x + d)))
+  const [bg, setBgS] = useStateR(() => { try { return IMG_BGS[localStorage.getItem('ca-img-bg')] ? localStorage.getItem('ca-img-bg') : 'light' } catch (e) { return 'light' } })
+  const setBg = (v) => { setBgS(v); try { localStorage.setItem('ca-img-bg', v) } catch (e) {} }
+  useEffectR(() => {
+    const off = window.__caOn && window.__caOn('image-data', (d) => { if (!d || !list.some((x) => mediaSrc(x) === d.path)) return; fullKeep(d.path, d.dataUrl || 'x'); bump((n) => n + 1) })
+    return () => off && off()
+  }, [list])
+  useEffectR(() => {
+    // the picture on screen first, then its neighbours, so the next one is already there
+    for (const k of [i, i + 1, i - 1]) {
+      const x = list[k]
+      if (!x || x.type === 'video') continue
+      const s = mediaSrc(x)
+      if (fullCache[s] === undefined) { fullCache[s] = null; window.__caSend && window.__caSend('read-image', { path: s }) }
+    }
+  }, [i, list])
+  useEffectR(() => {
+    const onKey = (e) => {
+      const k = e.key
+      if (k === 'Escape') onClose()
+      else if (k === 'ArrowRight' || k === 'ArrowDown' || k === 'j' || k === ' ') go(1)
+      else if (k === 'ArrowLeft' || k === 'ArrowUp' || k === 'k') go(-1)
+      else if (k === 'Home') setI(0)
+      else if (k === 'End') setI(list.length - 1)
+      else return
+      e.preventDefault(); e.stopPropagation()
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [list.length])
+  const full = fullCache[src]
+  const shown = it.type === 'video' ? (thumb !== 'x' ? thumb : null) : full && full !== 'x' ? full : thumb && thumb !== 'x' ? thumb : null
+  const loading = it.type !== 'video' && !full
+  const name = it.path.split('/').pop()
+  const btn = { border: 0, borderRadius: 8, padding: '6px 12px', background: 'rgba(255,255,255,.12)', color: '#fff', cursor: 'pointer', fontSize: 13, font: 'inherit' }
+  const side = (d, dis) => (
+    <button type="button" disabled={dis} onClick={(e) => { e.stopPropagation(); go(d) }} style={{ position: 'absolute', top: '50%', [d < 0 ? 'left' : 'right']: 18, marginTop: -24, width: 48, height: 48, borderRadius: 24, border: 0, background: 'rgba(255,255,255,.14)', color: '#fff', cursor: dis ? 'default' : 'pointer', opacity: dis ? 0.25 : 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"><path d={d < 0 ? 'm15 6-6 6 6 6' : 'm9 6 6 6-6 6'} /></svg>
+    </button>
+  )
+  return (
+    <div onClick={onClose} style={{ position: 'fixed', inset: 0, zIndex: 9999, background: 'rgba(12,12,14,.95)', backdropFilter: 'blur(8px)', WebkitBackdropFilter: 'blur(8px)', display: 'flex', flexDirection: 'column', userSelect: 'none' }}>
+      <div onClick={(e) => e.stopPropagation()} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '12px 16px', color: '#fff', fontSize: 13 }}>
+        <span title={it.path} style={{ ...ellipsis, fontWeight: 600 }}>{it.how === 'shot' ? 'Screenshot from a tool' : name}</span>
+        <span style={{ color: 'rgba(255,255,255,.6)', flexShrink: 0 }}>{i + 1} / {list.length}</span>
+        <span style={{ flex: 1 }} />
+        {/* transparent pictures: checkerboard (default), dark, or nothing behind them; the choice is shared with the file viewer */}
+        <span style={{ display: 'inline-flex', borderRadius: 8, overflow: 'hidden', background: 'rgba(255,255,255,.12)' }}>
+          {Object.keys(IMG_BGS).map((k) => <button key={k} type="button" onClick={() => setBg(k)} style={{ ...btn, borderRadius: 0, background: bg === k ? 'rgba(255,255,255,.28)' : 'transparent' }}>{IMG_BGS[k].label}</button>)}
+        </span>
+        <button type="button" style={btn} onClick={() => window.__caSend && window.__caSend('open-path', { path: src })}>{it.type === 'video' ? 'Play' : 'Open'}</button>
+        {remote ? null : <button type="button" style={btn} onClick={() => window.__caSend && window.__caSend('reveal-path', { path: src })}>Show in Finder</button>}
+        <button type="button" title="Close (Esc)" style={{ ...btn, padding: '6px 10px' }} onClick={onClose}>✕</button>
+      </div>
+      <div style={{ position: 'relative', flex: 1, minHeight: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '0 84px' }}>
+        {shown ? (
+          <div onClick={(e) => { e.stopPropagation(); if (it.type === 'video') window.__caSend && window.__caSend('open-path', { path: src }) }} style={{ position: 'relative', maxWidth: '100%', maxHeight: '100%', display: 'flex', cursor: it.type === 'video' ? 'pointer' : 'default' }}>
+            <img key={src} src={shown} alt="" draggable={false} style={{ maxWidth: '100%', maxHeight: 'calc(100vh - 170px)', objectFit: 'contain', borderRadius: 8, filter: loading ? 'blur(6px)' : 'none', transition: 'filter .15s', ...(it.type === 'video' ? {} : IMG_BGS[bg].css) }} />
+            {it.type === 'video' ? <PlayDot size={64} /> : null}
+          </div>
+        ) : <span style={{ color: 'rgba(255,255,255,.6)', fontSize: 13 }}>{loading ? 'Loading…' : 'No preview for ' + name}</span>}
+        {full === 'x' && it.type !== 'video' ? <span style={{ position: 'absolute', bottom: 8, color: 'rgba(255,255,255,.6)', fontSize: 12 }}>Full size could not be loaded (over 8 MB?): Open shows it</span> : null}
+        {list.length > 1 ? <>{side(-1, i === 0)}{side(1, i === list.length - 1)}</> : null}
+      </div>
+      {list.length > 1 ? (
+        <div onClick={(e) => e.stopPropagation()} style={{ display: 'flex', gap: 6, padding: '10px 16px 14px', overflowX: 'auto', justifyContent: list.length * 50 < 900 ? 'center' : 'flex-start' }}>
+          {list.map((x, k) => <MediaThumb key={x.how + x.path} it={x} size={44} bare on={k === i} onClick={() => setI(k)} />)}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+function MediaStrip({ items, max = 8 }) {
+  const [view, setView] = useStateR(null)
+  const seen = new Set(), list = []
+  for (const it of items || []) { const k = it && it.how + it.path; if (it && it.path && !seen.has(k)) { seen.add(k); list.push(it) } }
+  const open = (k) => { const vis = list.filter((x) => !mediaGone(x)); const at = vis.indexOf(list[k]); if (at >= 0) setView({ vis, at }) } // the preview skips deleted files
+  if (!list.length) return null
+  const more = list.length - max
+  return (
+    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, margin: '6px 0 2px' }}>
+      {list.slice(0, max).map((it, k) => <MediaThumb key={it.how + it.path} it={it} onClick={() => open(k)} />)}
+      {more > 0 ? <div title="Show all" onClick={(e) => { e.stopPropagation(); const k = list.findIndex((x, j) => j >= max && !mediaGone(x)); if (k >= 0) open(k) }} style={{ width: 64, height: 64, borderRadius: 8, border: '1px solid var(--border)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 13, color: 'var(--muted-foreground)', cursor: 'pointer' }}>+{more}</div> : null}
+      {view ? <MediaViewer list={view.vis} start={view.at} onClose={() => setView(null)} /> : null}
+    </div>
+  )
+}
 const IMG_RE = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i
 const MD_RE = /\.(md|markdown|mdx)$/i
 // Image preview in the file viewer: the backend reads the file as a data URL.
@@ -2421,9 +2594,69 @@ function ExplorerImage({ path }) {
     </div>
   )
 }
+// Agents talking to each other (Claude Code's SendMessage between sessions). In: a message card with who sent it.
+// Out: the agent's SendMessage call as a "sent to" card; the result says who got it ("“summary” → Chat · abc (…)").
+const MailIcon = ({ size = 15 }) => <svg {...svgProps(size)}><rect x="3" y="5" width="18" height="14" rx="2.5" /><path d="m4 7 8 6 8-6" /></svg>
+const SendIcon = ({ size = 15 }) => <svg {...svgProps(size)}><path d="M21 3 10.5 13.5" /><path d="M21 3l-6.5 18-4-7.5L3 9.5 21 3z" /></svg>
+// agent_message of Agent Desk's own MCP server: a message that reaches the other agent even when its session is closed
+const isAgentMsg = (n) => n === 'mcp__agent-desk-schedules__agent_message'
+const peerWho = (s) => (!s || /^(uds:|bridge:|local_|session_|[0-9a-f]{8}-[0-9a-f]{4}-)/i.test(s) ? 'another session' : s)
+function PeerNote({ m, out }) {
+  let inp = {}
+  if (out) { try { inp = JSON.parse(m.input || '{}') } catch (e) {} }
+  // who got it: the name the backend knows for that address, else the name in the result ("“summary” → Chat · abc (…)"), never a socket path
+  const rawTo = out ? m.toName || (((/→\s*([^;(\n]+?)\s*(?:[;(]|$)/m.exec(m.result || '') || [])[1] || '').trim()) || inp.to || inp.recipient : ''
+  const who = out ? agentFor(m.toCwd, rawTo) : agentFor(m.cwd, m.name)
+  const label = who ? dName(who) : peerWho(out ? rawTo : m.name || m.from)
+  const body = out ? String(inp.message || inp.content || '') : String(m.text || '')
+  const title = out ? String(inp.summary || '') : ''
+  const long = body.length > 900 || body.split('\n').length > 14
+  const [open, setOpen] = useStateR(!out && !long)
+  const sending = out && m.result == null, failed = out && m.error
+  const time = m.ts ? new Date(m.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''
+  const tip = out ? String(inp.to || '') : [m.name && m.name !== label ? 'Session: ' + m.name : '', m.from, m.mode ? 'Mode: ' + m.mode : ''].filter(Boolean).join('\n')
+  const avatar = who ? <AgentAvatar p={who} size={28} /> : <span style={{ width: 28, height: 28, borderRadius: 14, background: T.muted, color: T.mute, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}><MailIcon size={14} /></span>
+  const bubble = { borderRadius: 14, border: '1px solid ' + T.border, background: out ? 'transparent' : T.card, padding: '8px 14px', fontSize: 14, minWidth: 0 }
+  if (!out) return (
+    // a message from another agent: like a chat line from a person, its avatar and name, then what it said
+    <div style={{ display: 'flex', gap: 10, alignItems: 'flex-start', margin: '8px 0', maxWidth: '92%' }}>
+      <div style={{ flexShrink: 0, marginTop: 2 }}>{avatar}</div>
+      <div style={{ minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column', gap: 4 }}>
+        <div title={tip} style={{ display: 'flex', alignItems: 'baseline', gap: 8, fontSize: 12.5, color: T.mute }}>
+          <span style={{ ...ellipsis, color: 'var(--foreground)', fontWeight: 600, fontSize: 13.5 }}>{label}</span>
+          <span style={{ flexShrink: 0 }}>{time}</span>
+        </div>
+        <div style={bubble}>
+          {open ? <ChatMarkdown content={body} /> : <div style={{ ...ellipsis, color: T.mute }}>{body.replace(/\s+/g, ' ').slice(0, 200)}</div>}
+          {long ? <button type="button" onClick={() => setOpen(!open)} style={{ border: 0, background: 'transparent', padding: 0, marginTop: 4, color: T.mute, cursor: 'pointer', fontSize: 12.5, font: 'inherit' }}>{open ? 'Show less' : 'Show all'}</button> : null}
+        </div>
+      </div>
+    </div>
+  )
+  return (
+    // the agent's own message to another agent: a quiet line on the right, "To <avatar> name · summary", opened for the text
+    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 4, margin: '6px 0' }}>
+      <div role="button" tabIndex={0} onClick={() => setOpen(!open)} onKeyDown={(e) => { if (e.key === 'Enter') setOpen(!open) }} title={tip}
+        style={{ display: 'flex', alignItems: 'center', gap: 7, maxWidth: '88%', cursor: 'pointer', userSelect: 'none', fontSize: 12.5, color: failed ? '#dc2626' : T.mute, padding: '3px 4px' }}>
+        <span style={{ display: 'flex', flexShrink: 0 }}><SendIcon size={13} /></span>
+        <span style={{ flexShrink: 0 }}>{sending ? 'Sending to' : failed ? 'Could not send to' : 'To'}</span>
+        {who ? <AgentAvatar p={who} size={18} /> : null}
+        <span style={{ ...ellipsis, minWidth: 0 }}><span style={{ color: 'var(--foreground)', fontWeight: 600 }}>{label}</span>{title ? ' · ' + title : ''}</span>
+        {time ? <span style={{ flexShrink: 0 }}>{time}</span> : null}
+        <span style={{ flexShrink: 0, fontSize: 11 }}>{open ? 'Hide' : 'Show'}</span>
+      </div>
+      {open ? <div style={{ ...bubble, maxWidth: '88%' }}>{body ? <ChatMarkdown content={body} /> : null}{failed && m.result ? <div style={{ fontSize: 12.5, color: '#dc2626' }}>{String(m.result).slice(0, 400)}</div> : null}</div> : null}
+    </div>
+  )
+}
 const Item = memo(function Item({ m, generating }) {
+  if (m.kind === 'interrupt') return <div style={{ fontSize: 12.5, color: 'var(--muted-foreground)', margin: '2px 0', display: 'flex', alignItems: 'center', gap: 6 }}><svg width="11" height="11" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="3" fill="currentColor" /></svg>Stopped</div>
+  // what Claude answers to a turn that had nothing to do after a Stop: a quiet line, not a reply
+  if (m.role === 'assistant' && m.kind === 'text' && /^\s*No response requested\.?\s*$/.test(m.text || '')) return <div style={{ fontSize: 12.5, color: 'var(--muted-foreground)', margin: '2px 0' }}>Nothing to answer</div>
+  if (m.kind === 'peer') return <PeerNote m={m} />
+  if (m.kind === 'tool' && (m.name === 'SendMessage' || isAgentMsg(m.name))) return <PeerNote m={m} out />
   if (m.kind === 'tool') {
-    const msg = { id: m.id, toolCallId: m.id, toolName: m.name, toolLabel: m.summary, toolInput: m.input, toolOutput: m.result == null ? undefined : m.result, toolError: m.error ? (m.result || true) : undefined, toolDone: m.done, toolStats: m.stats, toolAgentId: m.agentId, timestamp: m.ts }
+    const msg = { id: m.id, toolCallId: m.id, toolName: m.name, toolLabel: m.summary, toolInput: m.input, toolOutput: m.result == null ? undefined : m.result, toolError: m.error ? (m.result || true) : undefined, toolDone: m.done, toolStats: m.stats, media: m.media, toolAgentId: m.agentId, timestamp: m.ts }
     return <CCTool msg={msg} generating={m.result === null} />
   }
   if (m.kind === 'thinking') return <ChatThinking thinking={m.text} />
@@ -2827,6 +3060,12 @@ const inText = (t) => {
   return 'in ' + Math.round(m / 1440) + ' d'
 }
 const ClockIcon = ({ size = 18 }) => <svg {...svgProps(size)}><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg>
+// what a task does with a time it missed (the backend's t.missed)
+const MISSED_OPTS = [
+  { value: 'run', label: 'Run once when back', hint: 'Runs the latest missed time once, never once per missed time. Not when the next run is under an hour away, and not past 12 hours late.' },
+  { value: 'ask', label: 'Ask me', hint: 'Only notifies you. Run now on the task does it.' },
+  { value: 'skip', label: 'Skip it', hint: 'Waits for the next time. You still get a notification.' },
+]
 const RunPill = ({ r }) => {
   const k = RUN_LOOK[r.status] || RUN_LOOK.missed
   return <span title={r.error || r.note || ''} style={{ flexShrink: 0, fontSize: 11.5, fontWeight: 500, padding: '2px 9px', borderRadius: 999, color: k[1], background: k[2] }}>{r.status === 'waiting' && r.busy ? 'Waiting · agent busy' : k[0]}</span>
@@ -2956,9 +3195,12 @@ function ScheduleEditor({ ctx, draft, setDraft, people, onClose }) {
                 <Input value={draft.name} maxLength={80} placeholder="From the first words of the task" onChange={(e) => set('name', e.target.value)} />
               </label>
               <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-                <div style={{ flex: 1 }}><div style={{ fontSize: 14 }}>Catch up on a missed run</div><div style={hint}>Mac asleep or Agent Desk closed at that time: run once when it is back (up to 12 hours late).</div></div>
-                <Switch on={draft.catchUp !== false} onChange={(v) => set('catchUp', v)} title="Catch up on a missed run" />
+                <div style={{ flex: 1 }}><div style={{ fontSize: 14 }}>If a time is missed</div><div style={hint}>Mac asleep or Agent Desk closed at that time (more than 15 min late). You get a notification either way.</div></div>
+                <div style={{ width: 190, flexShrink: 0 }}>
+                  <Select size="small" aria-label="If a time is missed" value={draft.missed || 'run'} onChange={(v) => set('missed', v)} options={MISSED_OPTS} />
+                </div>
               </div>
+              <div style={hint}>{(MISSED_OPTS.find((o) => o.value === (draft.missed || 'run')) || MISSED_OPTS[0]).hint}</div>
             </>
           ) : null}
         </div>
@@ -2977,9 +3219,9 @@ function SchedulePage({ ctx, sched, people, modelOf, onOpenAgent, editReq, onEdi
   const list = sched.list || []
   const fresh = () => {
     const p = people.find((x) => !x.missing)
-    return { name: '', cwd: p ? p.cwd : '', prompt: '', crons: ['0 8 * * *'], catchUp: true, enabled: true }
+    return { name: '', cwd: p ? p.cwd : '', prompt: '', crons: ['0 8 * * *'], missed: 'run', enabled: true }
   }
-  const edit = (t) => setDraft({ id: t.id, name: t.name, cwd: t.cwd, prompt: t.prompt, crons: t.crons.slice(), catchUp: t.catchUp !== false, enabled: t.enabled !== false })
+  const edit = (t) => setDraft({ id: t.id, name: t.name, cwd: t.cwd, prompt: t.prompt, crons: t.crons.slice(), missed: t.missed || 'run', enabled: t.enabled !== false })
   const close = () => setDraft(null)
   // the Info tab asks to edit a task ({ id }) or make one for an agent ({ cwd })
   useEffectR(() => {
@@ -3025,6 +3267,7 @@ function SchedulePage({ ctx, sched, people, modelOf, onOpenAgent, editReq, onEdi
                   <div style={{ ...ellipsis, fontSize: 12.5, color: T.mute }}>
                     {p ? <span role="button" tabIndex={0} onClick={() => onOpenAgent(p)} onKeyDown={(e) => { if (e.key === 'Enter') onOpenAgent(p) }} style={{ cursor: 'pointer', textDecoration: 'underline', textDecorationColor: 'var(--border)', textUnderlineOffset: 3 }}>{dName(p)}</span> : 'Agent removed'}
                     {t.by === 'agent' ? ' · made by the agent' : ''}
+                    {t.missed === 'ask' ? ' · asks when missed' : t.missed === 'skip' ? ' · skips missed times' : ''}
                   </div>
                 </div>
                 <Switch on={!!t.enabled} onChange={(v) => ctx.ipc.send('schedule-toggle', { id: t.id, enabled: v })} title={t.enabled ? 'Turn off' : 'Turn on'} />
@@ -3033,6 +3276,13 @@ function SchedulePage({ ctx, sched, people, modelOf, onOpenAgent, editReq, onEdi
               </div>
               <div title={t.crons.join('\n')} style={{ fontSize: 13.5, fontWeight: 500 }}>{t.when || t.crons.join('; ')}</div>
               <div style={{ fontSize: 13, color: T.mute, whiteSpace: 'pre-wrap', wordBreak: 'break-word', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{t.prompt}</div>
+              {last && last.status === 'missed' ? (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 13, padding: '7px 10px', borderRadius: 8, background: 'color-mix(in srgb, var(--nonla-warning, #d97706) 12%, transparent)' }}>
+                  <span style={{ fontWeight: 600, flexShrink: 0 }}>Missed {whenText(last.due || last.at)}</span>
+                  <span style={{ ...ellipsis, flex: 1, minWidth: 0, color: T.mute }} title={last.error || ''}>{last.error || ''}</span>
+                  {p ? <Button size="small" onClick={() => ctx.ipc.send('schedule-run-now', { id: t.id })}>Run it now</Button> : null}
+                </div>
+              ) : null}
               <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', borderTop: '1px solid ' + T.border, paddingTop: 10, fontSize: 12.5, color: T.mute }}>
                 <span>{t.enabled && t.nextRun ? <>Next <span style={{ color: 'var(--foreground)' }}>{whenText(t.nextRun)}</span> · {inText(t.nextRun)}</> : t.enabled ? 'No upcoming run' : 'Off'}</span>
                 <span style={{ flex: 1 }} />
@@ -3068,6 +3318,7 @@ function Inner({ ctx }) {
   peopleRef.current = people
   const [cur, setCur] = useState(null)
   mainAgent.p = cur
+  allAgents.list = people
   const [chat, setChat] = useState([])
   const chatRef = useRef([])
   const srvRef = useRef({ id: null, seq: 0, msgs: [] })
@@ -3421,11 +3672,22 @@ function Inner({ ctx }) {
       }),
       ctx.ipc.on('schedules', (d) => setSched({ list: (d && d.list) || [], now: (d && d.now) || Date.now() })),
       ctx.ipc.on('schedule-start', (d) => setBusyMap((b) => ({ ...b, [d.cwd]: true }))),
+      ctx.ipc.on('agent-message', (d) => {
+        // one agent messaged another (agent_message): the receiver is working from now on, even if its session was closed
+        setBusyMap((b) => ({ ...b, [d.to]: true }))
+        const name = (cwd) => { const p = peopleRef.current.find((x) => x.cwd === cwd); return p ? dName(p) : 'An agent' }
+        message.info(name(d.from) + ' → ' + name(d.to) + ': ' + String(d.text || '').replace(/\s+/g, ' ').slice(0, 80))
+      }),
       ctx.ipc.on('schedule-by-agent', (d) => {
         const who = (peopleRef.current.find((p) => p.cwd === d.cwd) || {})
         const line = (who.name ? dName(who) : 'An agent') + ' ' + d.what + ' the scheduled task "' + d.name + '"'
         message.info(line)
         try { ctx.notify('Scheduled task ' + d.what, line) } catch (e) {}
+      }),
+      ctx.ipc.on('schedule-missed', (d) => {
+        const at = new Date(d.due), t = String(at.getHours()).padStart(2, '0') + ':' + String(at.getMinutes()).padStart(2, '0')
+        const body = d.did === 'ran' ? d.name + ': running it now' : d.did === 'ask' ? d.name + ': open Scheduled and use Run it now' : d.name + ': ' + (d.error || 'skipped')
+        try { ctx.notify('Missed the ' + t + ' run', body) } catch (e) {}
       }),
       ctx.ipc.on('schedule-done', (d) => { try { ctx.notify(d.error ? 'Scheduled task failed' : 'Scheduled task done', d.name + (d.error ? ': ' + d.error : '')) } catch (e) {} }),
     ]

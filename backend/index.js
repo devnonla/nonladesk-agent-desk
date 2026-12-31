@@ -287,6 +287,33 @@ module.exports = async function setup(ctx) {
   const pushProjects = () => ctx.ipc.send('projects', projects())
 
   const clean = (t) => String(t).replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim()
+  // Another Claude session's message (SendMessage between agents) reaches a session wrapped as
+  // <cross-session-message from="…" from-name="…" from-mode="…">body</cross-session-message>: shown as a message card, not raw XML
+  const unXml = (s) => String(s).replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
+  const peerMsgs = (text) => {
+    const out = [], re = /<cross-session-message\b([^>]*)>([\s\S]*?)<\/cross-session-message>/g
+    let m
+    while ((m = re.exec(String(text)))) {
+      const at = {}
+      for (const a of m[1].matchAll(/([\w-]+)="([^"]*)"/g)) at[a[1]] = unXml(a[2])
+      out.push({ from: at.from || at['from-session'] || '', name: at['from-name'] || '', mode: at['from-mode'] || '', text: m[2].trim() })
+    }
+    return out
+  }
+  const addPeers = (st, text, ts) => { const l = peerMsgs(text); for (const p of l) addPeer(st, p, ts); return l.length > 0 }
+  // the sender's name is kept by address (uds:/tmp/cc-socks/….sock): a reply sent to that address then says who it went to
+  const addPeer = (st, p, ts) => { if (p.from && p.name) st.peerNames[p.from] = p.name; addMsg(st, { role: 'user', kind: 'peer', ...p, cwd: peerCwd(p.from), text: String(p.text).slice(0, 30000), ts }) }
+  // which agent an address belongs to: uds:/tmp/cc-socks/<pid>.sock is the socket of the claude process with that pid, so a live
+  // process of ours names the agent. Otherwise the UI matches the session name (from-name) with its agents.
+  const peerCwd = (addr) => {
+    // agent-desk:<agent key>: sent with agent_message (see AGENT_TOOLS)
+    const k = /^agent-desk:([0-9a-f]{16})$/.exec(String(addr || ''))
+    if (k) return (people && Object.keys(people).find((c) => agentKeyOf(c) === k[1])) || ''
+    const m = /cc-socks\/(\d+)\.sock$/.exec(String(addr || ''))
+    if (!m) return ''
+    const id = Object.keys(runProc).find((k) => runProc[k] && !runProc[k].dest && Number(runProc[k].pid) === Number(m[1]))
+    return (id && runCwd[id]) || ''
+  }
   // cut long string values, not the JSON text: a sliced JSON string no longer parses and the row loses its description
   const toolInputJson = (inp) => {
     if (!inp || typeof inp !== 'object') return JSON.stringify(inp == null ? {} : inp)
@@ -311,7 +338,7 @@ module.exports = async function setup(ctx) {
   // The UI gets the full list once (and on force), afterwards only the messages that were added or changed ("session-delta").
   const sess = {} // session id -> { file, offset, rest, msgs, tools, agentIdx, dirty, seq, sent }
   const tagOf = (t, n) => { const r = new RegExp('<' + n + '>([\\s\\S]*?)</' + n + '>').exec(t); return r ? r[1].trim() : '' }
-  const newSess = (file) => ({ file, side: file.includes('/subagents/'), offset: 0, rest: Buffer.alloc(0), msgs: [], tools: {}, agentIdx: {}, notes: {}, dirty: new Set(), seq: 0, sent: false })
+  const newSess = (file) => ({ file, side: file.includes('/subagents/'), offset: 0, rest: Buffer.alloc(0), msgs: [], tools: {}, agentIdx: {}, notes: {}, dirty: new Set(), seq: 0, sent: false, peerNames: {} })
   const addMsg = (st, m) => { Object.defineProperty(m, '_i', { value: st.msgs.length, enumerable: false, writable: true }); st.msgs.push(m); st.dirty.add(m); return m }
   // A background task ended (Claude Code's <task-notification>). An agent's result goes onto its Agent call; any other task (Bash
   // run_in_background…) becomes one "bgnote" message (finished / stopped / failed, what it ran, where its output is). It is written twice:
@@ -334,6 +361,47 @@ module.exports = async function setup(ctx) {
     st.notes[tid] = addMsg(st, { role: 'system', kind: 'bgnote', taskId: tid, status: tagOf(raw, 'status'), summary: tagOf(raw, 'summary'), file: tagOf(raw, 'output-file'), command: String(inp.command || '').slice(0, 2000), desc: String(inp.description || ''), ts })
     return true
   }
+  // ── Pictures and videos in the chat: a tool that read one (Read), made one (Write, a command, a script…) or handed one back (a browser
+  // screenshot) gets `media` [{ path, how: read | made | shot, type: image | video }], drawn as small thumbnails under its row.
+  const MEDIA_EXT = 'png|jpe?g|gif|webp|bmp|avif|heic|tiff?|svg|mp4|mov|m4v|webm|mkv|avi'
+  const MEDIA_RE = new RegExp('\\.(' + MEDIA_EXT + ')$', 'i')
+  const mediaType = (p) => /\.(mp4|mov|m4v|webm|mkv|avi)$/i.test(p) ? 'video' : MEDIA_RE.test(p) ? 'image' : ''
+  const MEDIA_IN_TEXT = new RegExp('(?:~\\/|\\.{1,2}\\/|\\/)?(?:[\\w@%+,~.-]+\\/)*[\\w@%+,~-][\\w@%+,~.-]*\\.(?:' + MEDIA_EXT + ')(?![\\w\\/-]|\\.\\w)', 'gi')
+  const THUMBS = path.join(ctx.homePath, '.nonla-desk', 'agent-desk', 'thumbs') // screenshots tools handed back, and thumbnails
+  const hashOf = (t) => ctx.crypto.createHash('sha1').update(String(t)).digest('hex').slice(0, 20)
+  const mediaOfUse = (name, input) => {
+    const fp = input && input.file_path
+    if (typeof fp !== 'string' || !mediaType(fp)) return null
+    if (name === 'Read') return [{ path: fp, how: 'read', type: mediaType(fp) }]
+    if (/^(Write|Edit|MultiEdit)$/.test(name)) return [{ path: fp, how: 'made', type: mediaType(fp) }]
+    return null
+  }
+  const mediaOfResult = (st, m, content, cwd, ts) => {
+    const out = m.media ? m.media.slice() : []
+    // a picture in the result (a screenshot a tool returned, it has no file): saved once under THUMBS by tool call
+    if (Array.isArray(content) && m.name !== 'Read') content.forEach((x, i) => {
+      const src = x && x.type === 'image' && x.source
+      if (!src || src.type !== 'base64' || typeof src.data !== 'string' || out.length >= 8) return
+      const ext = /png/.test(src.media_type) ? 'png' : /gif/.test(src.media_type) ? 'gif' : /webp/.test(src.media_type) ? 'webp' : 'jpg'
+      const f = path.join(THUMBS, 'tool-' + hashOf(m.id + ':' + i) + '.' + ext)
+      try { if (!fs.existsSync(f)) { fs.mkdirSync(THUMBS, { recursive: true }); fs.writeFileSync(f, Buffer.from(src.data, 'base64')) } out.push({ path: f, how: 'shot', type: 'image', ts: m.ts }) } catch (e) {}
+    })
+    // a file a command (or any other tool) wrote: a picture or video path in its input or output whose file changed while it ran.
+    // Local agents only (an SSH agent's files would need a round trip per path); listing tools never count.
+    const t0 = Date.parse(m.ts) - 2000, t1 = Date.parse(ts) + 5000
+    if (!out.length && !st.file.startsWith('ssh://') && cwd && t0 && t1 && !/^(Read|Write|Edit|MultiEdit|Glob|Grep|LS|NotebookRead)$/.test(m.name)) {
+      const seen = new Set()
+      for (const mm of ((m.input || '') + '\n' + (m.result || '')).matchAll(MEDIA_IN_TEXT)) {
+        if (out.length >= 8) break
+        let p = mm[0]
+        p = p.startsWith('~/') ? path.join(ctx.homePath, p.slice(2)) : path.resolve(cwd, p)
+        if (seen.has(p)) continue
+        seen.add(p)
+        try { const s = fs.statSync(p); if (s.isFile() && s.mtimeMs >= t0 && s.mtimeMs <= t1) out.push({ path: p, how: 'made', type: mediaType(p), ts: m.ts }) } catch (e) {}
+      }
+    }
+    return out.length ? out : null
+  }
   const parseLine = (st, line) => {
     if (!line || line.startsWith('{"type":"api-request') || line.startsWith('{"type":"attachment')) return
     if (line.startsWith('{"type":"queue-operation"')) {
@@ -346,7 +414,11 @@ module.exports = async function setup(ctx) {
       // a message sent while Claude was working ("Send now"): Claude Code takes it in mid-turn and saves it as an attachment, not a user message
       let a; try { a = JSON.parse(line) } catch (e) { return }
       const at = a && a.type === 'attachment' && (st.side || !a.isSidechain) && a.attachment
-      if (at && at.type === 'queued_command' && (at.commandMode || 'prompt') === 'prompt') { const t = clean(resText(at.prompt)); if (t) addMsg(st, { role: 'user', kind: 'text', text: t.slice(0, 30000), ts: a.timestamp || at.timestamp }) }
+      if (at && at.type === 'queued_command' && (at.commandMode || 'prompt') === 'prompt') {
+        const raw = resText(at.prompt)
+        if (raw.includes('<cross-session-message') && addPeers(st, raw, a.timestamp || at.timestamp)) return // another agent's message that came in mid-turn
+        const t = clean(raw); if (t) addMsg(st, { role: 'user', kind: 'text', text: t.slice(0, 30000), ts: a.timestamp || at.timestamp })
+      }
       return
     }
     if (line.includes('"subtype":"compact_boundary"')) {
@@ -368,11 +440,19 @@ module.exports = async function setup(ctx) {
       st.compact = null
       return
     }
+    // another agent's message that started a turn: Claude Code marks it isMeta and keeps the sender in origin
+    if (o.type === 'user' && o.isMeta && o.origin && o.origin.kind === 'peer' && (st.side || !o.isSidechain)) {
+      if (!(o.message && addPeers(st, resText(o.message.content), o.timestamp)) && o.origin.body) addPeer(st, { from: String(o.origin.from || ''), name: String(o.origin.name || ''), mode: String(o.origin.fromMode || ''), text: String(o.origin.body) }, o.timestamp)
+      return
+    }
     if ((o.type !== 'user' && o.type !== 'assistant') || (o.isSidechain && !st.side) || o.isMeta || !o.message) return // isMeta = text Claude Code injects itself (skill body…)
     // a background task that ended reports back as a user message: see bgNote
     const takeNote = (raw) => o.type === 'user' && typeof raw === 'string' && raw.includes('<task-notification>') && bgNote(st, raw, o.timestamp)
     const c = o.message.content
-    if (typeof c === 'string') { if (takeNote(c)) return; const t = clean(c); if (t) addMsg(st, { role: o.type, kind: 'text', text: t.slice(0, 30000), ts: o.timestamp }); return }
+    // Claude Code's own "[Request interrupted by user]" line after Stop: a quiet "Stopped" line, not a message from you
+    const INTR = /^\s*\[Request interrupted by user[^\]]*\]\s*$/
+    if (o.type === 'user' && (typeof c === 'string' ? INTR.test(c) : Array.isArray(c) && c.length === 1 && c[0].type === 'text' && INTR.test(c[0].text || ''))) { addMsg(st, { role: 'system', kind: 'interrupt', text: '', ts: o.timestamp }); return }
+    if (typeof c === 'string') { if (takeNote(c)) return; if (o.type === 'user' && c.includes('<cross-session-message') && addPeers(st, c, o.timestamp)) return; const t = clean(c); if (t) addMsg(st, { role: o.type, kind: 'text', text: t.slice(0, 30000), ts: o.timestamp }); return }
     if (!Array.isArray(c)) return
     for (const x of c) {
       if (x.type === 'text') {
@@ -381,10 +461,13 @@ module.exports = async function setup(ctx) {
         if (t) addMsg(st, { role: o.type, kind: 'text', text: t.slice(0, 30000), ts: o.timestamp })
       } else if (x.type === 'tool_use') {
         st.tools[x.id] = addMsg(st, { role: 'assistant', kind: 'tool', id: x.id, name: x.name, input: toolInputJson(x.input), summary: summarize(x.input), ts: o.timestamp, result: null, error: false })
+        { const md = mediaOfUse(x.name, x.input); if (md) { for (const it of md) it.ts = o.timestamp; st.tools[x.id].media = md } Object.defineProperty(st.tools[x.id], '_cwd', { value: o.cwd || '', enumerable: false, writable: true }) }
+        if (x.name === 'SendMessage' && x.input) { const to = String(x.input.to || x.input.recipient || ''), t = st.tools[x.id]; if (st.peerNames[to]) t.toName = st.peerNames[to]; t.toCwd = peerCwd(to) }
       } else if (x.type === 'tool_result') {
         const m = st.tools[x.tool_use_id]
         if (m) {
           m.result = resText(x.content).slice(0, 8000); m.error = !!x.is_error
+          if (!m.error) { try { const md = mediaOfResult(st, m, x.content, m._cwd || o.cwd, o.timestamp); if (md) m.media = md } catch (e) {} }
           const am = /agentId:\s*([A-Za-z0-9]+)/.exec(m.result); if (am) st.agentIdx[am[1]] = m
           const tr = o.toolUseResult
           if (tr && typeof tr === 'object' && tr.agentId) m.agentId = tr.agentId
@@ -613,6 +696,7 @@ module.exports = async function setup(ctx) {
   const turnStart = (id, L) => {
     if (busy.has(id)) return
     busy.add(id)
+    L.turnNo = (L.turnNo || 0) + 1 // Stop's fallback must hit the turn it was pressed for, never the next one
     clearTimeout(L.idle)
     ctx.ipc.send('turn-start', { cwd: L.cwd })
     clearInterval(L.poll)
@@ -842,7 +926,10 @@ module.exports = async function setup(ctx) {
     if (!busy.has(id)) return
     stopped.add(id)
     ctl(L, { subtype: 'interrupt' })
-    ctx.setTimeout(() => { if (busy.has(id) && live[id] === L) hardStop(id, cwd) }, 5000)
+    // no answer to the interrupt in 5 s: stop the process. Only if it is still the same turn: after an interrupt Claude Code at once
+    // starts on a message that was waiting (sent while a Stop hook ran, say), and killing that one would stop a turn nobody stopped
+    const turn = L.turnNo
+    ctx.setTimeout(() => { if (busy.has(id) && live[id] === L && L.turnNo === turn) hardStop(id, cwd) }, 5000)
   })
   // What the agent's claude process is running right now: its child processes as a tree (a command that seems stuck is often a git
   // hook, a build or a prompt waiting for input; this shows which). Local: ps here. SSH: one ssh call finds the process on the host.
@@ -1078,12 +1165,24 @@ module.exports = async function setup(ctx) {
       '# Team "' + team.name + '"',
       'You are the agent "' + agentName(cwd, me) + '"' + (me.profile && me.profile.description ? ' (' + me.profile.description + ')' : '') + ', a member of the team "' + team.name + '".',
       mates.length ? 'Other members of the team:\n' + mates.map((k) => '- ' + agentName(k, store[k]) + (store[k].profile && store[k].profile.description ? ' — ' + store[k].profile.description : '') + ' (folder: ' + dirOf(k) + ')').join('\n') : 'You are currently the only member of the team.',
+      mates.length ? 'To ask a member something or hand them work, use the agent_message tool (server agent-desk-schedules): it reaches them even when their session is closed. You can message only members of your own team. The user may move agents between teams while you work: agents_list gives the members as they are now.' : '',
       team.brief ? '\n## Team brief\n' + team.brief : '',
     ].filter(Boolean).join('\n')
     // snapshot off: otherwise Claude Code freezes the prompt at the session's first request and later team edits never arrive
     return ['--append-system-prompt', text, '--system-prompt-snapshot', 'off']
   }
   ctx.ipc.on('load-teams', pushTeams)
+  // The team prompt (who the members are) is a start flag of claude. After a team change, an idle process whose prompt is out of date
+  // is closed at once, so the next message to it (the user's, a scheduled task's or another agent's) starts it with the members as they
+  // are now. A busy one is closed the same way when its turn ends. agent_message and agents_list read the teams at each call either way.
+  const teamStale = async (id, L) => {
+    if (!L || L.closed || busy.has(id) || L.tasks.length || L.rc) return false
+    const want = await teamArgs(L.cwd)
+    return want.length ? !L.sig.includes(JSON.stringify(want[1])) : L.sig.includes('--append-system-prompt')
+  }
+  const teamsChanged = async () => {
+    for (const id of Object.keys(live)) { try { if (await teamStale(id, live[id])) closeLive(id) } catch (e) {} }
+  }
   ctx.ipc.on('team-save', async ({ id, name, brief, color }) => {
     name = String(name || '').trim().slice(0, 60)
     if (!name) return ctx.ipc.send('error', 'The team needs a name')
@@ -1092,7 +1191,7 @@ module.exports = async function setup(ctx) {
     teams[tid] = { name, brief: String(brief || '').slice(0, 20000), color: color || (teams[tid] && teams[tid].color) || null, created: (teams[tid] && teams[tid].created) || Date.now() }
     await ctx.storage.set('teams', JSON.stringify(teams))
     ctx.ipc.send('team-saved', { id: tid })
-    pushTeams()
+    pushTeams(); teamsChanged()
   })
   ctx.ipc.on('team-delete', async ({ id }) => {
     const teams = await getTeams()
@@ -1101,14 +1200,14 @@ module.exports = async function setup(ctx) {
     const store = await getPeople()
     for (const k of Object.keys(store)) if (store[k].team === id) delete store[k].team
     await ctx.storage.set('people', JSON.stringify(store))
-    pushTeams(); pushPeople()
+    pushTeams(); pushPeople(); teamsChanged()
   })
   ctx.ipc.on('set-team', async ({ cwd, team }) => {
     const store = await getPeople()
     if (!store[cwd]) return
     if (team) store[cwd].team = team; else delete store[cwd].team
     await ctx.storage.set('people', JSON.stringify(store))
-    pushPeople()
+    pushPeople(); teamsChanged()
   })
   // Drag & drop in the sidebar: team order + each agent's team and position
   ctx.ipc.on('reorder', async ({ teams: teamOrder, agents }) => {
@@ -1122,10 +1221,13 @@ module.exports = async function setup(ctx) {
       store[a.cwd].order = a.order
     }
     await ctx.storage.set('people', JSON.stringify(store))
-    pushTeams(); pushPeople()
+    pushTeams(); pushPeople(); teamsChanged()
   })
   // Tools the user switched off for this agent: passed as --disallowedTools on every run (local and SSH)
-  const offArgs = (s) => (s && Array.isArray(s.disabledTools) && s.disabledTools.length ? ['--disallowedTools', s.disabledTools.join(',')] : [])
+  // Claude Code's own SendMessage / ListAgents are always off: they reach any running Claude session on the Mac (other teams, Claude
+  // Desktop, terminals) and Agent Desk cannot limit them to a team. Agents talk through agent_message, which keeps to the team.
+  const PEER_TOOLS_OFF = ['SendMessage', 'ListAgents']
+  const offArgs = (s) => { const l = [...new Set([...PEER_TOOLS_OFF, ...(s && Array.isArray(s.disabledTools) ? s.disabledTools : [])])]; return ['--disallowedTools', l.join(',')] }
   // "Auto-compact at" (tokens): the default from Settings, unless the agent's current session has its own (store[cwd].compactWindow:
   // a number, or 'auto'; /clear drops it). Auto = no flag, Claude Code's own window for the model.
   // (never `await` here: a message sent before every handler is registered is lost, and the window asks as soon as it loads)
@@ -1133,7 +1235,9 @@ module.exports = async function setup(ctx) {
   const windowLoaded = Promise.resolve(ctx.storage.get('compactWindow')).then((v) => { defaultWindow = Number(v) || 0 }).catch(() => {})
   const windowOk = (n) => Number.isInteger(n) && n >= 100000 && n <= 1000000
   const effWindow = (s) => { const own = s && s.compactWindow; return own === 'auto' ? 0 : Number(own) || defaultWindow }
-  const windowArgs = (s) => (effWindow(s) ? ['--settings', JSON.stringify({ autoCompactWindow: effWindow(s) })] : [])
+  // crossSessionInbound refuse: no other Claude session on the Mac (Claude Desktop, a terminal) can SendMessage into an agent. Agents talk
+  // to each other with agent_message, which Agent Desk writes into the session itself and keeps within the team.
+  const windowArgs = (s) => ['--settings', JSON.stringify({ crossSessionInbound: 'refuse', ...(effWindow(s) ? { autoCompactWindow: effWindow(s) } : {}) })]
   const windowOf = (args) => { const i = (args || []).indexOf('--settings'); return i >= 0 ? JSON.parse(args[i + 1]).autoCompactWindow || 0 : 0 }
   ctx.ipc.on('tool-toggle', async ({ cwd, tools, off }) => {
     const store = await getPeople()
@@ -1606,6 +1710,67 @@ module.exports = async function setup(ctx) {
     return out
   }
   const imgMime = (f) => { const e = f.split('.').pop().toLowerCase(); return e === 'svg' ? 'image/svg+xml' : e === 'ico' ? 'image/x-icon' : 'image/' + (e === 'jpg' ? 'jpeg' : e) }
+  // Thumbnails for the chat's media strip: 240 px PNGs made with sips (pictures) and Quick Look (a video's frame), cached under THUMBS
+  // by path + mtime. At most two at a time: a chat that opens with forty screenshots must not start forty processes.
+  const thumbQ = []
+  const thumbDoing = {} // output file -> its job's promise
+  let thumbBusy = 0
+  const thumbPump = () => { while (thumbBusy < 2 && thumbQ.length) { thumbBusy++; const j = thumbQ.shift(); j().finally(() => { thumbBusy--; thumbPump() }) } }
+  const thumbJob = (fn) => new Promise((res) => { thumbQ.push(() => Promise.resolve().then(fn).then(res, () => res(false))); thumbPump() })
+  const execQuiet = (bin, args, ms) => new Promise((res) => {
+    let p
+    try { p = ctx.childProcess.spawn(bin, args, { stdio: 'ignore' }) } catch (e) { return res(1) }
+    const t = ctx.setTimeout(() => { try { p.kill('SIGKILL') } catch (e) {} }, ms)
+    p.on('error', () => { clearTimeout(t); res(1) })
+    p.on('close', (c) => { clearTimeout(t); res(c) })
+  })
+  ctx.ipc.on('media-thumb', async ({ path: p, wait }) => {
+    const send = (o) => ctx.ipc.send('media-thumb', { path: p, ...o })
+    if (!p || typeof p !== 'string' || !mediaType(p)) return
+    if (remoteOf(p)) return send({ error: 'remote' })
+    try {
+      // a file that does not exist yet (a Read sent alongside the command that makes the picture) or is still being written: wait for
+      // it, up to 3 minutes, and for its size to settle, instead of answering "no file" for good
+      let s = null
+      // (only for a recent tool: in an old chat a missing file was deleted, and the UI hides it at once)
+      for (let k = 0; k < (wait ? 180 : 1) && !s; k++) { try { s = fs.statSync(p) } catch (e) { if (e.code !== 'ENOENT') throw e; if (wait) await sleep(1000) } }
+      if (!s) return send({ error: 'gone' })
+      for (let k = 0; k < 10 && Date.now() - s.mtimeMs < 1500; k++) { await sleep(1500); s = fs.statSync(p) }
+      if (/\.svg$/i.test(p)) return s.size <= 1048576 ? send({ url: 'data:image/svg+xml;base64,' + fs.readFileSync(p).toString('base64') }) : send({ error: 'too large' })
+      const out = path.join(THUMBS, hashOf(p + ':' + s.mtimeMs + ':' + s.size) + '.png')
+      if (!fs.existsSync(out)) {
+        fs.mkdirSync(THUMBS, { recursive: true })
+        // one job per thumbnail: the same file asked twice at once (Created and Read rows of one picture) must not run two sips on one
+        // output, and each job writes a temp file that is renamed when complete, so a half-written PNG is never served
+        if (!thumbDoing[out]) thumbDoing[out] = thumbJob(async () => {
+          const tmp = out + '.' + ctx.crypto.randomBytes(4).toString('hex') + '.png'
+          try {
+            let src = p
+            if (mediaType(p) === 'video') {
+              const dir = fs.mkdtempSync(path.join(THUMBS, 'ql-'))
+              try {
+                await execQuiet('/usr/bin/qlmanage', ['-t', '-s', '480', '-o', dir, p], 20000)
+                const f = fs.readdirSync(dir).find((x) => x.endsWith('.png'))
+                if (!f) return false
+                const code = await execQuiet('/usr/bin/sips', ['-s', 'format', 'png', '-Z', '240', path.join(dir, f), '--out', tmp], 15000)
+                if (code !== 0) return false
+              } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+            } else if ((await execQuiet('/usr/bin/sips', ['-s', 'format', 'png', '-Z', '240', src, '--out', tmp], 15000)) !== 0) {
+              await sleep(2000) // caught while it was still being written: once more
+              if ((await execQuiet('/usr/bin/sips', ['-s', 'format', 'png', '-Z', '240', src, '--out', tmp], 15000)) !== 0) return false
+            }
+            fs.renameSync(tmp, out)
+            return true
+          } finally { try { fs.rmSync(tmp, { force: true }) } catch (e) {} }
+        }).finally(() => { delete thumbDoing[out] })
+        const ok = await thumbDoing[out]
+        if (!ok || !fs.existsSync(out)) { ctx.log('no thumbnail for ' + p); return send({ error: 'no thumbnail' }) }
+      }
+      send({ url: 'data:image/png;base64,' + fs.readFileSync(out).toString('base64') })
+    } catch (e) { ctx.log('thumbnail failed for ' + p + ': ' + (e && e.message || e)); send({ error: e && e.code === 'ENOENT' ? 'gone' : 'no thumbnail' }) }
+  })
+  // thumbnails and saved screenshots older than 30 days go (a chat that old shows a placeholder, the file itself is untouched)
+  ctx.setTimeout(() => { try { for (const f of fs.readdirSync(THUMBS)) { const fp = path.join(THUMBS, f); try { if (Date.now() - fs.statSync(fp).mtimeMs > 30 * 86400000) fs.rmSync(fp, { recursive: true, force: true }) } catch (e) {} } } catch (e) {} }, 60000)
   ctx.ipc.on('read-image', async ({ path: p }) => {
     const r = remoteOf(p)
     if (r) {
@@ -1862,15 +2027,21 @@ module.exports = async function setup(ctx) {
 
   // ── Scheduled tasks: a prompt sent to an agent at the times its cron lines give, as if you typed it (same session, same chat).
   // The timer lives here, so a task runs only while Agent Desk is open. nextRun is saved BEFORE a run starts: any write to the app
-  // restarts this backend, and a restart must never run a task twice. A time missed while the Mac slept or the app was closed runs
-  // once when it is back (within CATCH_UP_MS), never once per missed time. A task whose agent is replying waits for the turn to end.
-  const TICK_MS = 20000, ON_TIME_MS = 3 * 60000, CATCH_UP_MS = 12 * 3600000, WAIT_MAX_MS = 2 * 3600000, KEEP_RUNS = 30
+  // restarts this backend, and a restart must never run a task twice. Up to ON_TIME_MS late still counts as on time (the Mac waking at
+  // 08:06 runs the 08:00 task). Later than that, the task's "if missed" choice decides: 'run' catches up once (only the latest missed
+  // time, never once per missed time, not when the next run is under SOON_MS away, not past CATCH_UP_MS), 'ask' leaves it for Run now,
+  // 'skip' drops it. A missed time is never silent: the UI gets schedule-missed and notifies. A task whose agent is replying waits for the turn to end.
+  const TICK_MS = 20000, ON_TIME_MS = 15 * 60000, CATCH_UP_MS = 12 * 3600000, SOON_MS = 3600000, WAIT_MAX_MS = 2 * 3600000, KEEP_RUNS = 30
+  const MISSED = ['run', 'ask', 'skip']
+  const missedOf = (t) => (MISSED.includes(t.missed) ? t.missed : t.catchUp === false ? 'ask' : 'run')
+  const hhmm = (ms) => { const d = new Date(ms); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0') }
   let schedTasks = null
   const schedLoaded = Promise.resolve(ctx.storage.get('schedules')).then((v) => {
     let l = []
     try { l = JSON.parse(v || '[]') } catch (e) {}
     schedTasks = Array.isArray(l) ? l.filter((t) => t && t.id && t.cwd) : []
     for (const t of schedTasks) delete t.fresh // runs always continue the agent's current conversation (the per-task "new conversation" mode is gone)
+    for (const t of schedTasks) { t.missed = missedOf(t); delete t.catchUp } // 1.23.4 and before: a catch-up switch (off became "ask")
     // a run that was going when the backend stopped: its turn may have finished, but nothing saw it end
     for (const t of schedTasks) for (const r of t.runs || []) if (r.status === 'running') Object.assign(r, { status: 'error', error: 'Agent Desk restarted during this run', end: r.end || Date.now() })
   }).catch(() => { schedTasks = [] })
@@ -1914,6 +2085,8 @@ module.exports = async function setup(ctx) {
     run.sessionId = after && after.sessionId
     schedSave(); schedPush()
   }
+  // a busy agent missed a team change: close it a moment after its turn ends (askContext runs first), like teamsChanged does for idle ones
+  turnEndHooks.push((id) => { ctx.setTimeout(async () => { try { if (await teamStale(id, live[id])) closeLive(id) } catch (e) {} }, 5000) })
   // the turn a scheduled run started has ended
   turnEndHooks.push((id, cwd, error) => {
     for (const t of schedTasks || []) {
@@ -1935,9 +2108,14 @@ module.exports = async function setup(ctx) {
       const late = now - t.nextRun, due = t.nextRun
       schedPlan(t, now) // saved below, before the run starts
       changed = true
-      if (late <= ON_TIME_MS) schedFire(t, due, 'on time')
-      else if (t.catchUp !== false && late <= CATCH_UP_MS) schedFire(t, due, 'caught up')
-      else schedRun(t, { id: ctx.crypto.randomUUID(), at: now, due, status: 'missed', error: late > CATCH_UP_MS ? 'Agent Desk was closed or the Mac was asleep' : 'Catching up is off for this task' })
+      if (late <= ON_TIME_MS) { schedFire(t, due, 'on time'); continue }
+      const mode = missedOf(t)
+      const miss = (did, error) => { schedRun(t, { id: ctx.crypto.randomUUID(), at: now, due, status: 'missed', did, error }); ctx.ipc.send('schedule-missed', { cwd: t.cwd, name: t.name, due, did, error }) }
+      if (late > CATCH_UP_MS) miss('late', 'Agent Desk was closed or the Mac was asleep for more than 12 hours')
+      else if (mode === 'ask') miss('ask', 'Agent Desk was closed or the Mac was asleep at ' + hhmm(due) + '. Run now to do it')
+      else if (mode === 'skip') miss('skip', 'Agent Desk was closed or the Mac was asleep at ' + hhmm(due) + ', and this task skips missed times')
+      else if (t.nextRun && t.nextRun - now < SOON_MS) miss('soon', 'Not caught up: the next run, at ' + hhmm(t.nextRun) + ', is less than an hour away')
+      else { schedFire(t, due, 'caught up'); ctx.ipc.send('schedule-missed', { cwd: t.cwd, name: t.name, due, did: 'ran' }) }
     }
     if (changed) { await schedSave(); schedPush() }
     for (const t of schedTasks) for (const r of t.runs || []) if (r.status === 'waiting') schedStart(t, r).catch(() => {})
@@ -1955,7 +2133,7 @@ module.exports = async function setup(ctx) {
     return { task: {
       ...(old || { id: ctx.crypto.randomUUID(), createdAt: Date.now(), runs: [] }),
       cwd: String(o.cwd), name: String(o.name || '').trim().slice(0, 80) || autoName(o.prompt), prompt: String(o.prompt).slice(0, 20000), crons,
-      enabled: o.enabled !== false, catchUp: o.catchUp !== false,
+      enabled: o.enabled !== false, missed: MISSED.includes(o.missed) ? o.missed : old ? missedOf(old) : 'run',
       model: typeof o.model === 'string' ? o.model : (old && old.model), effort: typeof o.effort === 'string' ? o.effort : (old && old.effort),
     } }
   }
@@ -2031,17 +2209,93 @@ module.exports = async function setup(ctx) {
       name: { type: 'string', description: 'A short name the user will recognize, e.g. "Morning CI check".' },
       prompt: { type: 'string', description: 'What this agent is told at each run. Write it so it makes sense on its own, without this conversation: say what to do, where, and how to report.' },
       crons: { type: 'array', items: { type: 'string' }, description: CRONS_DOC },
-      catch_up: { type: 'boolean', description: 'Run once when Agent Desk is back if a time was missed while the Mac slept or the app was closed (up to 12 hours late). Default true.' },
+      if_missed: { type: 'string', enum: MISSED, description: 'When a time is missed because the Mac slept or Agent Desk was closed (more than 15 minutes late): "run" (default) runs once when it is back, only for the latest missed time, not when the next run is under an hour away, not past 12 hours late; "ask" only notifies the user, who can run it by hand; "skip" drops it. The user is notified of every missed time either way.' },
       enabled: { type: 'boolean', description: 'Default true.' },
     }, required: ['name', 'prompt', 'crons'] } },
     { name: 'schedule_update', description: 'Change a scheduled task of this agent. Pass its id and only the fields to change (enabled: false pauses it).', inputSchema: { type: 'object', properties: {
-      id: { type: 'string' }, name: { type: 'string' }, prompt: { type: 'string' }, crons: { type: 'array', items: { type: 'string' }, description: CRONS_DOC }, catch_up: { type: 'boolean' }, enabled: { type: 'boolean' },
+      id: { type: 'string' }, name: { type: 'string' }, prompt: { type: 'string' }, crons: { type: 'array', items: { type: 'string' }, description: CRONS_DOC }, if_missed: { type: 'string', enum: MISSED }, enabled: { type: 'boolean' },
     }, required: ['id'] } },
     { name: 'schedule_delete', description: 'Delete a scheduled task of this agent, with its run history.', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
     { name: 'schedule_preview', description: 'Check cron lines without saving: says what is wrong with a line, or gives the next run times. Use it when unsure a cron says what the user wants.', inputSchema: { type: 'object', properties: { crons: { type: 'array', items: { type: 'string' }, description: CRONS_DOC } }, required: ['crons'] } },
   ]
+  // ── Agents messaging each other, on the same server. Claude Code's own SendMessage only reaches a session whose claude process is
+  // running, and Agent Desk closes an idle process after IDLE_MS: a message to an agent that is idle for a while had nowhere to go.
+  // agent_message goes through Agent Desk instead: it starts the other agent's session when it is closed (--resume, its current
+  // conversation) and writes the message into it, like a scheduled task does. The text is wrapped as a <cross-session-message>,
+  // so both chats show it as a message card, and the receiver is told to answer with agent_message too.
+  const AGENT_MSG_MAX = 20000, AGENT_MSG_WINDOW_MS = 10 * 60000, AGENT_MSG_PER_SENDER = 20, AGENT_MSG_PER_PAIR = 8
+  const agentMsgLog = [] // { at, from, to } of recent messages: a guard against two agents answering each other forever
+  const AGENT_TOOLS = [
+    { name: 'agents_list', description: 'List the other members of your team in Agent Desk, the agents you can message with agent_message: name, what they do, folder, and whether each is working, idle, or closed right now (a closed one is started when you message it). The user may move agents between teams at any time: this is the list as it is now.', inputSchema: { type: 'object', properties: {} } },
+    { name: 'agent_message', description: 'Send a message to another member of your team in Agent Desk, by its name (see agents_list). Agents outside your team cannot be messaged. It reaches the agent even when its session is closed or busy: Agent Desk starts it and the message arrives in its current conversation, from you. ' +
+      'Use this rather than SendMessage to talk to another Agent Desk agent. It does not wait for an answer: the other agent answers, if it needs to, by messaging you back the same way, and that arrives as a new message in your chat. ' +
+      'Write the message so it makes sense on its own: what you need, where (files, branches, URLs), and what to send back.', inputSchema: { type: 'object', properties: {
+      to: { type: 'string', description: 'The agent\'s name, as agents_list gives it (or its folder path).' },
+      message: { type: 'string', description: 'The message. Markdown is fine.' },
+    }, required: ['to', 'message'] } },
+  ]
+  const agentState = (cwd, a) => {
+    const sid = a && a.sessionId, L = sid && live[sid]
+    if (!sid) return 'new'
+    if (busy.has(sid) || (running.has(sid) && !L)) return 'working'
+    return L && !L.closed ? 'idle' : 'closed'
+  }
+  const agentMcp = async (name, a, cwd, host, store, text, fail) => {
+    const r = remoteOf(cwd)
+    // Only within a team, read from the store at each call: an agent dragged into or out of a team can (or can no longer) be
+    // messaged at once, even by a session that started before the move. A host's token only reaches that host's agents.
+    const teams = await getTeams()
+    const myTeam = store[cwd].team && teams[store[cwd].team] ? store[cwd].team : ''
+    const reachable = (k) => k !== cwd && !!myTeam && store[k].team === myTeam && (!host || (remoteOf(k) && remoteOf(k).dest === host))
+    const others = Object.keys(store).filter(reachable)
+    const noTeam = 'You are not in a team in Agent Desk, so you cannot message other agents: agents message only members of their own team. The user puts agents in teams in the sidebar.'
+    if (name === 'agents_list') {
+      if (!myTeam) return text(noTeam)
+      return text({ you: agentName(cwd, store[cwd]), team: teams[myTeam].name, note: 'Your team as it is now: the user may move agents between teams, so call this again rather than rely on an older list.', agents: others.map((k) => {
+        const s = store[k], rk = remoteOf(k)
+        return { name: agentName(k, s), ...(s.profile && s.profile.description ? { description: s.profile.description } : {}), folder: rk ? rk.path : dirOf(k), ...(rk ? { host: rk.dest } : {}), state: agentState(k, s) }
+      }) })
+    }
+    if (!myTeam) return fail(noTeam)
+    // name === 'agent_message'
+    const to = String(a.to || '').trim(), body = String(a.message || '').trim()
+    if (!to) return fail('to is empty: give the agent\'s name (agents_list).')
+    if (!body) return fail('message is empty.')
+    if (body.length > AGENT_MSG_MAX) return fail('The message is longer than ' + AGENT_MSG_MAX + ' characters. Shorten it, or write the details to a file and send its path.')
+    const low = to.toLowerCase()
+    const pick = (f) => { const hit = others.filter(f); return hit.length === 1 ? hit[0] : hit.length > 1 ? hit : null }
+    let target = pick((k) => agentName(k, store[k]).toLowerCase() === low) || pick((k) => dirOf(k) === to || (remoteOf(k) && remoteOf(k).path === to)) ||
+      pick((k) => path.basename(remoteOf(k) ? remoteOf(k).path : dirOf(k)).toLowerCase() === low)
+    if (Array.isArray(target)) return fail('Several agents match "' + to.slice(0, 80) + '": ' + target.map((k) => agentName(k, store[k]) + ' (' + dirOf(k) + ')').join(', ') + '. Use the folder path.')
+    if (!target) {
+      if (agentName(cwd, store[cwd]).toLowerCase() === low) return fail('That is you.')
+      const outside = Object.keys(store).some((k) => k !== cwd && agentName(k, store[k]).toLowerCase() === low)
+      return fail((outside ? '"' + to.slice(0, 80) + '" is not in your team "' + teams[myTeam].name + '" (now): agents message only members of their own team.' : 'No agent named "' + to.slice(0, 80) + '" in your team "' + teams[myTeam].name + '"' + (host ? ' on ' + host : '') + '.') +
+        ' Your team: ' + (others.map((k) => agentName(k, store[k])).join(', ') || 'no one else'))
+    }
+    const now = Date.now()
+    while (agentMsgLog.length && now - agentMsgLog[0].at > AGENT_MSG_WINDOW_MS) agentMsgLog.shift()
+    if (agentMsgLog.filter((x) => x.from === cwd).length >= AGENT_MSG_PER_SENDER) return fail('You sent ' + AGENT_MSG_PER_SENDER + ' messages to agents in the last 10 minutes. Wait, or ask the user.')
+    if (agentMsgLog.filter((x) => (x.from === cwd && x.to === target) || (x.from === target && x.to === cwd)).length >= AGENT_MSG_PER_PAIR) return fail('You and ' + agentName(target, store[target]) + ' sent each other ' + AGENT_MSG_PER_PAIR + ' messages in the last 10 minutes: stop here and tell the user where things stand.')
+    const me = agentName(cwd, store[cwd]), them = agentName(target, store[target])
+    const attr = (s) => String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    const msg = '<cross-session-message from="agent-desk:' + agentKeyOf(cwd) + '" from-name="' + attr(me) + '">\n' + body.replace(/<\/?cross-session-message\b[^>]*>/gi, '') + '\n</cross-session-message>\n\n' +
+      '(A message from the agent "' + me + '", sent through Agent Desk. If it needs an answer, send it with the agent_message tool, to: "' + me + '". Not SendMessage: its session may be closed by then.)'
+    const ts = store[target]
+    const was = agentState(target, ts)
+    let error = ''
+    const failSend = (m) => { error = m; ctx.ipc.send('send-done', { cwd: target, error: m }) }
+    ctx.ipc.send('agent-message', { from: cwd, to: target, text: body.slice(0, 300) })
+    try {
+      const l = agentLast[target] || {}
+      await chatSend1({ cwd: target, text: msg, mode: 'bypassPermissions', model: l.model, effort: l.effort }, false, failSend)
+    } catch (e) { failSend('Could not send to Claude: ' + (e && e.message || e)) }
+    if (error) return fail('Could not deliver to ' + them + ': ' + error)
+    agentMsgLog.push({ at: now, from: cwd, to: target })
+    return text('Delivered to ' + them + (was === 'working' ? ' (it is busy: it reads this during its current turn)' : was === 'closed' || was === 'new' ? ' (its session was closed: Agent Desk started it)' : '') + '. It answers with agent_message if needed; that arrives as a new message here.')
+  }
   const schedView = (t) => ({
-    id: t.id, name: t.name, prompt: t.prompt, crons: t.crons, when: CRON.describeAll(t.crons), enabled: !!t.enabled, catch_up: t.catchUp !== false, made_by: t.by === 'agent' ? 'agent' : 'user',
+    id: t.id, name: t.name, prompt: t.prompt, crons: t.crons, when: CRON.describeAll(t.crons), enabled: !!t.enabled, if_missed: missedOf(t), made_by: t.by === 'agent' ? 'agent' : 'user',
     next_runs: t.enabled ? CRON.nextN(t.crons, Date.now(), 5).map(localTime) : [],
     recent_runs: (t.runs || []).slice(0, 5).map((r) => ({ at: localTime(r.at), status: r.status, ...(r.error ? { error: r.error } : {}) })),
   })
@@ -2062,9 +2316,10 @@ module.exports = async function setup(ctx) {
     if (method === 'initialize') return ok({ protocolVersion: (params && params.protocolVersion) || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'agent-desk-schedules', version: '1.0.0' },
       instructions: 'Scheduled tasks of this agent in Agent Desk (the app on the user\'s Mac that runs you). At each time a task\'s cron lines give, Agent Desk sends its prompt to you as a new message, and the run shows in your chat. ' +
         'Use these tools when the user asks you to do something on a schedule, regularly, or at a later time ("every morning", "each weekday at 5pm", "every 30 minutes during work hours"). Times are the Mac\'s local time (' + tzName() + '). ' +
-        'Tasks run only while Agent Desk is open. The user sees every task on the Scheduled page and can change or delete it there.' })
+        'Tasks run only while Agent Desk is open. The user sees every task on the Scheduled page and can change or delete it there. ' +
+        'It also lets you talk to the other agents in Agent Desk: agents_list shows them, agent_message sends one a message even when its session is closed (Agent Desk starts it). Use agent_message, not SendMessage, for those agents.' })
     if (method === 'ping') return ok({})
-    if (method === 'tools/list') return ok({ tools: SCHED_TOOLS })
+    if (method === 'tools/list') return ok({ tools: SCHED_TOOLS.concat(AGENT_TOOLS) })
     if (method !== 'tools/call') return { jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found: ' + method } }
     const text = (o) => ok({ content: [{ type: 'text', text: typeof o === 'string' ? o : JSON.stringify(o, null, 1) }] })
     const fail = (m) => ok({ content: [{ type: 'text', text: m }], isError: true })
@@ -2075,6 +2330,7 @@ module.exports = async function setup(ctx) {
     const r = cwd && remoteOf(cwd)
     // a local token only reaches local agents; a host's token only reaches that host's agents
     if (!cwd || (host ? !r || r.dest !== host : !!r)) return fail('This agent is not in Agent Desk.')
+    if (name === 'agents_list' || name === 'agent_message') return agentMcp(name, a, cwd, host, store, text, fail)
     const mine = schedTasks.filter((t) => t.cwd === cwd)
     const find = () => mine.find((t) => t.id === a.id) || null
     const told = (what, t) => ctx.ipc.send('schedule-by-agent', { cwd, what, name: t.name })
@@ -2098,7 +2354,7 @@ module.exports = async function setup(ctx) {
       const o = {
         cwd, name: a.name !== undefined ? a.name : old && old.name, prompt: a.prompt !== undefined ? a.prompt : old && old.prompt,
         crons: a.crons !== undefined ? (Array.isArray(a.crons) ? a.crons : [a.crons]) : old && old.crons,
-        catchUp: a.catch_up !== undefined ? a.catch_up : old ? old.catchUp : true,
+        missed: MISSED.includes(a.if_missed) ? a.if_missed : typeof a.catch_up === 'boolean' ? (a.catch_up ? 'run' : 'ask') : old ? missedOf(old) : 'run', // catch_up: the tool's field before 1.23.5
         enabled: a.enabled !== undefined ? a.enabled : old ? old.enabled : true,
       }
       if (a.crons !== undefined || !old) { const p = agentCronProblem(o.crons); if (p) return fail(p) }
